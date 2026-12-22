@@ -244,3 +244,51 @@ func TestMediaGapNeedsMatchingTimestamps(t *testing.T) {
 		})
 	}
 }
+
+// A FLAC frame rarely fits one packet. When the first fragment is lost, the rest of
+// the frame is delivered without a header. That must not stop measuring, and the
+// span of the damaged frame counts as missing before the next one.
+func TestMediaGapFragmentedFLAC(t *testing.T) {
+	t.Parallel()
+	const frameTicks, fragments = 4096, 3
+	const frameTime = 85333333 * time.Nanosecond // 4096 samples at 48 kHz
+	tr := trackFromMedia(t, "a=rtpmap:97 FLAC/48000/2")
+	var got []audiostream.Frame
+	c := &Client{cfg: Config{OnFrame: func(f audiostream.Frame) { got = append(got, f) }}}
+	frame := func(i int, lost ...int) time.Duration {
+		t.Helper()
+		got = got[:0]
+		for f := range fragments {
+			if slices.Contains(lost, f) {
+				continue
+			}
+			payload := []byte{0, 1, 2, 3}
+			if f == 0 {
+				payload = flacFrame4096
+			}
+			c.process(tr, rtp.Packet{
+				Header:  rtp.Header{Version: 2, Marker: f == fragments-1, PayloadType: 97, SequenceNumber: uint16(i*fragments + f), Timestamp: uint32(i) * frameTicks, SSRC: 1},
+				Payload: payload,
+			}, time.Unix(1, 0))
+		}
+		if len(got) != 1 {
+			t.Fatalf("frame %d: delivered %d frames, want 1", i, len(got))
+		}
+		return got[0].MediaGap
+	}
+	for i := range 20 {
+		if gap := frame(i); gap != 0 {
+			t.Fatalf("frame %d: MediaGap = %v, want 0", i, gap)
+		}
+	}
+	if gap := frame(20, 0); gap != 0 {
+		t.Errorf("damaged frame: MediaGap = %v, want 0", gap)
+	}
+	if gap := frame(21); gap != frameTime {
+		t.Errorf("after the damaged frame: MediaGap = %v, want %v", gap, frameTime)
+	}
+	// Frame 22 is lost whole.
+	if gap := frame(23); gap != frameTime {
+		t.Errorf("after a lost frame: MediaGap = %v, want %v", gap, frameTime)
+	}
+}

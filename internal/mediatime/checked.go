@@ -61,7 +61,13 @@ type CheckedGap struct {
 // ts, but returns 0 while the length is not confirmed. A new length has to be
 // confirmed again. So does one with which 8 packets in a row begin with a gap,
 // since a relay can change to another source under the same SSRC.
+//
+// samples is 0 for a frame too damaged to tell its length. It says nothing about
+// the length of the others, and its span counts as missing before the next one.
 func (c *CheckedGap) Next(ts, offset, clock, samples, rate uint64) time.Duration {
+	if samples == 0 {
+		return 0
+	}
 	if samples != c.samples || rate != c.rate {
 		*c = CheckedGap{samples: samples, rate: rate}
 	}

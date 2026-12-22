@@ -53,6 +53,13 @@ func TestCheckedGap(t *testing.T) {
 			{n: 1, step: 1024 + 10240, gap: 10240},
 			{n: 60, step: 1024},
 		}},
+		{"an unreadable frame", 48000, aac48, 0, []packets{
+			{n: 100, step: 1024},
+			{n: 1, step: 1024, length: frameLength{0, 48000}},
+			{n: 1, step: 1024, gap: 1024}, // nothing could be decoded from it
+			{n: 10, step: 1024},
+			{n: 1, step: 1024 + 10240, gap: 10240},
+		}},
 		{"the first packets share a stamp", 24000, frameLength{1024, 24000}, 0, []packets{
 			{n: 3},
 			{n: 40, step: 1024},
