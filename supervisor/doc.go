@@ -67,10 +67,11 @@
 // goroutine, including from inside OnFrame. Wait blocks until the supervisor has
 // fully stopped and returns the terminal cause.
 //
-// A source that panics in its own Wait ends the Supervisor. It is closed and gets 5
-// seconds to stop, after which the Supervisor ends all the same. A source whose Wait
-// panics or calls runtime.Goexit again when the Supervisor waits for it to stop is not
-// waited for any longer, since nothing then tells when it has stopped. In these two
-// cases OnFrame can still be called after the Supervisor's Wait has returned. A panic
-// of the source's Stats or Info called through the Supervisor reaches the caller.
+// A source that panics or calls runtime.Goexit in its own Wait ends the Supervisor. It
+// is closed and gets 5 seconds to stop and to report its final stats, after which the
+// Supervisor ends all the same, and Stats and Info are zero unless the source reports
+// them later. A source whose Wait does so while the Supervisor waits for it to stop is
+// not waited for, since nothing then tells when it has stopped. In these two cases
+// OnFrame can still be called after the Supervisor's Wait has returned. A panic of the
+// source's Stats or Info called through the Supervisor reaches the caller.
 package supervisor

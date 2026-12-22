@@ -146,6 +146,10 @@ type Supervisor struct {
 	// state has been emitted and termErr recorded.
 	done chan struct{}
 
+	// inSource is true while the loop is in a call of the live source. Only the run
+	// goroutine uses it.
+	inSource bool
+
 	// mu guards the fields below. It is a leaf lock: a concrete source method
 	// (Stats, Info, Close) is NEVER called while it is held, so it cannot
 	// invert against a source's own lock.
@@ -218,9 +222,9 @@ func (s *Supervisor) run(ctx context.Context) {
 // Goexit just as for a normal return, so the state tells the two apart. It records
 // the panic or audiostream.ErrCallbackExit as the cause, unless a Close came first,
 // cancels the run context, and closes any live source and waits for it to stop
-// (outside mu, per the lock discipline) so an end mid-session does not leak it. After
-// a panic that wait is bounded, see stopSource. It runs before close(done), so a Wait
-// unblocks only after all of that.
+// (outside mu, per the lock discipline) so an end mid-session does not leak it. When
+// the source itself ended the loop that wait is bounded, see stopSource. It runs before
+// close(done), so a Wait unblocks only after all of that.
 func (s *Supervisor) recoverRun(ctx context.Context) {
 	r := recover()
 	err := audiostream.ErrCallbackExit
@@ -245,42 +249,46 @@ func (s *Supervisor) recoverRun(ctx context.Context) {
 	}
 	s.runCancel()
 	if cur != nil {
-		s.stopSource(ctx, cur, r != nil)
+		s.stopSource(ctx, cur)
 		s.clearCurrent()
 	}
 	s.setState(StateChange{State: end, Err: s.termError()})
 }
 
-// stopTimeout bounds the wait for a source that panicked. An orderly stop fits well
+// stopTimeout bounds the wait for a source that failed. An orderly stop fits well
 // within it: the RTSP teardown, the slowest one, can take 2 seconds.
 const stopTimeout = 5 * time.Second
 
 // stopSource closes src, waits until it delivers no more frames, as the run loop does
 // before it ends, and keeps its final stats.
 //
-// A source that panicked may hold a lock for good, and then its Close or Wait never
-// returns. So after a panic the wait ends at stopTimeout and leaves the goroutine
-// behind. The goroutine is also there for a source whose Wait calls runtime.Goexit,
-// which would otherwise cut recoverRun short. When Wait panics or calls runtime.Goexit
-// here too, nothing tells when the source has stopped, and stopSource returns at once.
-func (s *Supervisor) stopSource(ctx context.Context, src audiostream.Source, panicked bool) {
-	stopped, stop := context.WithCancel(context.Background())
+// A source that ended the loop itself, by a panic or by runtime.Goexit, may hold a lock
+// for good, and then its Close, Wait or Stats never returns. So all of that gets no
+// longer than stopTimeout, after which the goroutine is left behind. When OnState ended
+// the loop, the source has not failed, and it is waited for as long as it takes to stop.
+//
+// The goroutine is also there for a source whose Wait calls runtime.Goexit, which would
+// otherwise cut recoverRun short. When Wait panics or calls runtime.Goexit here too,
+// nothing tells when the source has stopped, and it is not waited for.
+func (s *Supervisor) stopSource(ctx context.Context, src audiostream.Source) {
+	waited := make(chan struct{})
+	finished, finish := context.WithCancel(context.Background())
 	go func() {
 		// Deferred, so that a panic or a runtime.Goexit in one step does not skip the
 		// next ones.
-		defer stop()
+		defer finish()
 		defer func() { _ = recover() }()
 		defer s.captureFinal(src)
+		defer close(waited)
 		defer func() { _ = src.Wait(ctx) }()
 		_ = src.Close()
 	}()
-	if !panicked {
-		<-stopped.Done()
-		return
+	if !s.inSource {
+		<-waited
 	}
 	// Not on the run context, which is already cancelled.
-	if s.clk.sleep(stopped, stopTimeout) == nil && s.logger != nil {
-		s.logger.Warn("supervisor: the source did not stop after its panic", "waited", stopTimeout)
+	if s.clk.sleep(finished, stopTimeout) == nil && s.logger != nil {
+		s.logger.Warn("supervisor: gave up on a source that did not stop or report its final stats", "waited", stopTimeout)
 	}
 }
 
@@ -324,10 +332,12 @@ func (s *Supervisor) loop(ctx context.Context) {
 		attempt = 0
 		s.setState(StateChange{State: StateConnected})
 
+		s.inSource = true
 		werr := src.Wait(ctx)
 		// Capture the final session stats and identity BEFORE clearing current,
 		// so the last session's counters survive the reconnect gap (correction 5).
 		s.captureFinal(src)
+		s.inSource = false
 		// Cleared first, so that recoverRun does not close it again if Close panics.
 		s.clearCurrent()
 		_ = src.Close()
@@ -429,10 +439,12 @@ func (s *Supervisor) emit(sc StateChange) {
 	s.onState(sc)
 }
 
-// setCurrent publishes the live source under mu.
+// setCurrent publishes the live source under mu. It drops the snapshot of the session
+// before, so that it is not taken for that of src when src fails to report its own.
 func (s *Supervisor) setCurrent(src audiostream.Source) {
 	s.mu.Lock()
 	s.current = src
+	s.lastStats, s.lastInfo = audiostream.Stats{}, audiostream.SourceInfo{}
 	s.mu.Unlock()
 }
 
@@ -464,9 +476,10 @@ func (s *Supervisor) captureFinal(src audiostream.Source) {
 // more than one goroutine; all callers observe the same cause.
 //
 // The live source has stopped when Wait returns, so OnFrame is not called again. There
-// are two exceptions: a source that panicked and did not stop within 5 seconds, and one
-// whose Wait panics or calls runtime.Goexit again when the supervisor waits for it to
-// stop. Nothing then tells when it has stopped, so the supervisor ends at once.
+// are two exceptions: a source that ended the supervisor by a panic or runtime.Goexit
+// and did not stop within 5 seconds, and one whose Wait panics or calls runtime.Goexit
+// when the supervisor waits for it to stop. Nothing then tells when it has stopped, so
+// the supervisor does not wait for that.
 func (s *Supervisor) Wait(ctx context.Context) error {
 	select {
 	case <-s.done:
