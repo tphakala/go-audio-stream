@@ -34,6 +34,7 @@ type describedTrack struct {
 	// track.acceptPayloadType.
 	payloadType int
 	clockRate   int
+	channels    int
 	media       audiostream.MediaKind
 	aac         *sdp.AACParams
 	// latmDepack is the depacketizer resolveLATMASC built once from an
@@ -204,6 +205,7 @@ func resolveTracks(describeURL string, resp *Response, logger *slog.Logger) (des
 			codec:        codec,
 			payloadType:  dt.PayloadType,
 			clockRate:    dt.ClockRate,
+			channels:     dt.Channels,
 			media:        dt.Media,
 			aac:          dt.AAC,
 			latmDepack:   latmDepack,

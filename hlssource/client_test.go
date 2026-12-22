@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -293,6 +294,48 @@ func TestExtXGapAdvancesAndSignalsLoss(t *testing.T) {
 	if firstAfterGap.SeqGap == 0 {
 		t.Error("frame after gap has SeqGap 0, want > 0")
 	}
+	// MediaGap and the clock must agree: PTS steps by the frame duration plus
+	// whatever MediaGap reports, which is the declared second on that frame only.
+	frameDur := col.frames[1].PTS
+	for i, f := range col.frames {
+		var want time.Duration
+		if i == len(au0) {
+			want = time.Second
+		}
+		if f.MediaGap != want {
+			t.Errorf("frame %d MediaGap = %v, want %v", i, f.MediaGap, want)
+		}
+		if i > 0 && f.PTS != col.frames[i-1].PTS+frameDur+want {
+			t.Errorf("frame %d PTS = %v, want %v after the previous frame", i, f.PTS, frameDur+want)
+		}
+	}
+}
+
+// A playlist can declare more EXT-X-GAP time than a Duration holds (292 years),
+// and no segment of it needs a fetch.
+func TestExtXGapDurationsSaturate(t *testing.T) {
+	col := &collector{}
+	c := &Client{cfg: Config{OnFrame: col.onFrame}}
+	const frameDur = 20 * time.Millisecond
+	for range 2 {
+		for range 200_000 {
+			if err := c.processSegment(mediaSegment{duration: 24 * time.Hour, gap: true}, false); err != nil {
+				t.Fatalf("processSegment: %v", err)
+			}
+		}
+		c.deliverAU([]byte{1}, frameDur, time.Unix(1, 0))
+	}
+	c.deliverAU([]byte{1}, frameDur, time.Unix(1, 0))
+
+	for i, want := range []time.Duration{math.MaxInt64, math.MaxInt64, 0} {
+		f := col.frames[i]
+		if f.MediaGap != want {
+			t.Errorf("frame %d MediaGap = %d, want %d", i, f.MediaGap, want)
+		}
+		if f.PTS != math.MaxInt64 {
+			t.Errorf("frame %d PTS = %d, want it held at the maximum", i, f.PTS)
+		}
+	}
 }
 
 func TestNilOnFrameStillCounts(t *testing.T) {
@@ -425,6 +468,11 @@ func TestLiveWindowDropSignalsSeqGap(t *testing.T) {
 	for i, f := range col.frames {
 		if i != firstAfterDrop && f.SeqGap != 0 {
 			t.Errorf("frame %d SeqGap = %d, want 0", i, f.SeqGap)
+		}
+		// How long the dropped segments were is unknown, so the clock runs on as
+		// if nothing were missing and no length is reported.
+		if want := time.Duration(i) * col.frames[1].PTS; f.PTS != want || f.MediaGap != 0 {
+			t.Errorf("frame %d PTS = %v, MediaGap = %v, want %v and 0", i, f.PTS, f.MediaGap, want)
 		}
 	}
 }

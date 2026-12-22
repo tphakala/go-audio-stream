@@ -62,6 +62,10 @@
 // This source never decodes: it moves PCM or a framed compressed bitstream,
 // nothing else.
 //
+// Frame.PTS counts the samples delivered so far. An HTTP body carries no
+// timestamps or sequence numbers to compare them with, so Frame.RTPTime,
+// Frame.SeqGap and Frame.MediaGap are always 0.
+//
 // Open performs the whole handshake and returns an already-delivering source.
 // Its ctx bounds only the open phase and is divorced from the streaming request
 // (context.WithoutCancel), so cancelling ctx after Open returns does not end the

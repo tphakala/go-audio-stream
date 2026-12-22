@@ -83,8 +83,8 @@ type mediaSegment struct {
 	// segment's index in the playlist. It identifies a segment across reloads so
 	// an already-delivered one is not fetched twice.
 	seq uint64
-	// duration is the EXTINF duration, used to advance the media clock across a
-	// skipped (gap) or missed segment.
+	// duration is the EXTINF duration, by which a skipped (gap) segment advances
+	// the media clock and which it reports as Frame.MediaGap.
 	duration time.Duration
 	// discontinuity is true when EXT-X-DISCONTINUITY preceded this segment: the
 	// demuxer resets its continuity domain before this segment.

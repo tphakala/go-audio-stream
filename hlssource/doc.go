@@ -19,9 +19,14 @@
 // from each access unit's duration (the ADTS frame duration for MPEG-TS, the
 // timescale-derived fMP4 sample duration for CMAF), so it is monotonic from zero;
 // the container timestamp is not used (the MPEG-TS PES timestamp and the fMP4 tfdt
-// are both ignored). A segment skipped by EXT-X-GAP, or segments dropped when
-// the client falls behind the live window, advance the clock by their declared
-// duration and are reported as Frame.SeqGap on the next delivered frame.
+// are both ignored) and Frame.RTPTime is 0. A segment skipped by EXT-X-GAP
+// advances the clock by its declared duration and is reported on the next
+// delivered frame, as one segment in Frame.SeqGap and as that duration in
+// Frame.MediaGap. Segments dropped when the client falls behind the live window
+// are reported as Frame.SeqGap only, and the clock does not advance over them:
+// they are no longer in the playlist, so their durations are unknown. Gap
+// segments before the first playable segment are skipped at Open: the clock does
+// not advance over them and they are not reported.
 //
 // Scope. This source demuxes AAC in an MPEG-TS segment and AAC in an fMP4/CMAF
 // segment (an EXT-X-MAP initialization segment plus .m4s fragments), the two

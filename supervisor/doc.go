@@ -53,6 +53,9 @@
 //     source that resets its presentation clock likewise restarts. Treat a
 //     reconnect (observable via OnState) as a hard boundary for any timestamp or
 //     sequence tracking.
+//   - Frame.MediaGap does not span a reconnect. A new session knows nothing of
+//     the media before it, so a consumer that wants to fill the outage measures
+//     it itself.
 //
 // # Ownership
 //

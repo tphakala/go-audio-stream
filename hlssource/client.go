@@ -72,6 +72,9 @@ type Client struct {
 	lastSeq       uint64
 	mediaPTS      time.Duration
 	pendingSeqGap int
+	// pendingMediaGap is the declared duration of skipped EXT-X-GAP segments,
+	// attached to the next delivered frame like pendingSeqGap.
+	pendingMediaGap time.Duration
 	// pendingDisc carries a continuity break (a live-window drop, an explicit
 	// EXT-X-DISCONTINUITY, or a skipped EXT-X-GAP) to the next real segment, so
 	// the reset is not lost when the break lands on a gap segment the reader does
@@ -673,10 +676,12 @@ func (c *Client) processNewSegments() bool {
 // processSegment downloads and demuxes one segment, delivering its access units.
 // disc resets the demux continuity domain before this segment. A gap segment
 // (EXT-X-GAP) is not fetched: the media clock advances by its declared duration
-// and the loss is signalled on the next delivered frame.
+// and the loss is signalled on the next delivered frame, as one segment in SeqGap
+// and as that duration in MediaGap.
 func (c *Client) processSegment(seg mediaSegment, disc bool) error {
 	if seg.gap {
-		c.mediaPTS += seg.duration
+		c.mediaPTS = addSaturating(c.mediaPTS, seg.duration)
+		c.pendingMediaGap = addSaturating(c.pendingMediaGap, seg.duration)
 		c.pendingSeqGap++
 		return nil
 	}
@@ -819,20 +824,33 @@ func (c *Client) reinitFMP4(initURI string) error {
 	return nil
 }
 
+// addSaturating returns a + b for non-negative durations, held at the longest
+// Duration (292 years). A hostile playlist can pass that without a single fetch, by
+// declaring MaxSegmentsPerPlaylist gap segments of up to a day each.
+func addSaturating(a, b time.Duration) time.Duration {
+	if sum := a + b; sum >= 0 {
+		return sum
+	}
+	return math.MaxInt64
+}
+
 // deliverAU counts one access-unit delivery and hands it to OnFrame. PTS is the
 // running media time before this frame advances it, so the first frame is at PTS
 // 0 and successive PTSs increase by each frame's duration. Any accumulated loss
 // (a gap segment or a window drop) is reported as SeqGap on this frame, then
-// cleared. data aliases reader-owned memory and is valid only during the callback.
+// cleared; the declared duration of the gap segments is reported as MediaGap the
+// same way. data aliases reader-owned memory and is valid only during the callback.
 func (c *Client) deliverAU(data []byte, dur time.Duration, now time.Time) {
 	c.packets.Add(1)
 	c.payload.Add(uint64(len(data)))
 	pts := c.mediaPTS
 	if dur > 0 {
-		c.mediaPTS += dur
+		c.mediaPTS = addSaturating(c.mediaPTS, dur)
 	}
 	seqGap := c.pendingSeqGap
 	c.pendingSeqGap = 0
+	mediaGap := c.pendingMediaGap
+	c.pendingMediaGap = 0
 	if c.cfg.OnFrame == nil {
 		return
 	}
@@ -843,6 +861,7 @@ func (c *Client) deliverAU(data []byte, dur time.Duration, now time.Time) {
 		PTS:        pts,
 		ReceivedAt: now,
 		SeqGap:     seqGap,
+		MediaGap:   mediaGap,
 	})
 }
 

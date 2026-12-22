@@ -74,7 +74,7 @@ func deliverBenchCases(tb testing.TB) []deliverBenchCase {
 		},
 		{
 			name: "g711",
-			c:    &Client{kind: kindG711, law: audiostream.MuLaw, cfg: Config{ClockRate: 8000, OnFrame: noop}},
+			c:    &Client{kind: kindG711, law: audiostream.MuLaw, frameBytes: 2, cfg: Config{ClockRate: 8000, OnFrame: noop}},
 			pkt:  rtp.Packet{Header: rtp.Header{Timestamp: 480}, Payload: udpBytePattern(160)},
 			up:   up,
 		},

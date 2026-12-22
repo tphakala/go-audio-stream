@@ -23,6 +23,14 @@
 //
 // The frame's PTS comes from the RTP timestamp (ModeRTP) or a running sample
 // count (ModePCM), through the same overflow-safe math the other sources use.
+// ModeRTP also reports the packet's RTPTime, SeqGap from sequence-number tracking,
+// and MediaGap from comparing the RTP timestamps with the length of the frames.
+// MediaGap is measured for L16, G.711, G.726 and Opus on its 48000 Hz clock. It is
+// always 0 for AAC, FLAC and an opaque payload, whose frame length this package
+// does not work out. A sender that stalls and then sends the backlog under one
+// late timestamp is reported as a gap, although no media is missing: when the
+// backlog arrives, it looks exactly like one. A ModePCM datagram carries no
+// timestamp or sequence number, so all three are 0.
 // The presentation-time-per-frame and payload kind (from AudioFormat, via
 // PayloadKindFor) let a consumer treat frames uniformly across sources.
 //
