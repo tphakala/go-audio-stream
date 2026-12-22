@@ -2,6 +2,7 @@ package rtsp_test
 
 import (
 	"bytes"
+	"errors"
 	"runtime"
 	"slices"
 	"sync"
@@ -561,12 +562,14 @@ func TestIntegrationUDPControlWatchdogSurvivesIdleControl(t *testing.T) {
 	}
 
 	// Tear down explicitly. The terminal cause may be ErrClosed or, if the media
-	// watchdog wins the race now that injection has stopped, ErrReadTimeout;
-	// both are correct here, so assert only that Wait returns.
+	// watchdog wins the race now that injection has stopped, ErrReadTimeout; both
+	// are correct here.
 	_ = c.Close()
 	select {
 	case err := <-waitErr:
-		t.Logf("Wait = %v", err)
+		if !errors.Is(err, audiostream.ErrClosed) && !errors.Is(err, audiostream.ErrReadTimeout) {
+			t.Errorf("Wait = %v, want ErrClosed or ErrReadTimeout", err)
+		}
 	case <-time.After(testTimeout):
 		t.Fatal("Wait did not return after Close")
 	}
