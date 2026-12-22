@@ -144,6 +144,23 @@ func TestObserveStampBeforeStreamStart(t *testing.T) {
 			[]uint64{4840, 0, 960, 1920, 2880},
 		},
 		{
+			// Measured from the last good stamp, the third and the fourth one are more
+			// than half the range back, which reads as ahead of it.
+			"back by almost half the range, then a little earlier",
+			[]pkt{{1, 1000, 7}, {2, 1010 - 1<<31, 7}, {3, -990 - 1<<31, 7}, {4, -30 - 1<<31, 7}, {5, 930 - 1<<31, 7}},
+			[]uint64{1000, 0, 0, 960, 1920},
+		},
+		{
+			"back by almost half the range, then a late packet",
+			[]pkt{{1, 1000, 7}, {3, 1010 - 1<<31, 7}, {2, 990 - 1<<31, 7}, {4, 1970, 7}},
+			[]uint64{1000, 0, 0, 1970},
+		},
+		{
+			"two bad stamps with a good one between them",
+			[]pkt{{1, 4840, 7}, {2, -2000, 7}, {3, 5800, 7}, {4, -1040, 7}, {5, 6760, 7}},
+			[]uint64{4840, 0, 5800, 0, 6760},
+		},
+		{
 			"a late packet does not confirm a step",
 			[]pkt{{2, 4840, 7}, {3, -2000, 7}, {1, -1040, 7}, {4, 5800, 7}},
 			[]uint64{4840, 0, 0, 5800},

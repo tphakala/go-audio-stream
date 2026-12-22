@@ -11,11 +11,12 @@ type Stream struct {
 	cycles  uint16
 	lastTS  uint32
 	ts64    uint64
-	// early is set while the last accepted packet was stamped before the start of
-	// the 64-bit timeline, and earlyTS is that stamp. ts64 and lastTS keep the
-	// position before it until the next packet shows whether the sender meant it.
-	early   bool
-	earlyTS uint32
+	// earlyPos is negative while the last accepted packet was stamped before the
+	// start of the 64-bit timeline: it is the place of that stamp, earlyTS. ts64 and
+	// lastTS keep the position before it until the next packet shows whether the
+	// sender meant it.
+	earlyPos int64
+	earlyTS  uint32
 
 	received   uint64
 	seqGaps    uint64
@@ -65,7 +66,7 @@ func (s *Stream) Observe(h Header) Update {
 		s.cycles = 0
 		s.lastTS = h.Timestamp
 		s.ts64 = uint64(h.Timestamp)
-		s.early = false
+		s.earlyPos = 0
 		s.seqGaps = 0
 		s.ssrcResets++
 		return Update{Timestamp: s.ts64, SSRCReset: true}
@@ -94,47 +95,45 @@ func (s *Stream) Observe(h Header) Update {
 	}
 
 	s.seqGaps += gap
-	ts, early := s.extendTS(h.Timestamp)
+	// The running value starts at the first packet's raw 32-bit timestamp, so a
+	// stream that begins just after a timestamp wrap can see a stamp from before
+	// everything accumulated so far. It is reported as 0.
+	pos := s.position(h.Timestamp)
+	ts := uint64(max(pos, 0))
 	switch {
 	case dup:
 		s.duplicates++
-	case early && (!s.early || int32(h.Timestamp-s.earlyTS) <= 0):
+	case pos < 0 && (s.earlyPos == 0 || pos <= s.earlyPos):
 		// Either one bad stamp or a clock that stepped back for good. Only a later
 		// stamp than this one, still before the start, shows the second, so keep the
 		// position that the sender returns to after a bad stamp.
-		s.early, s.earlyTS = true, h.Timestamp
-	case early:
+		s.earlyPos, s.earlyTS = pos, h.Timestamp
+	case pos < 0:
 		// The clock did step back: the timeline goes on from that stamp, at 0.
-		ts = uint64(h.Timestamp - s.earlyTS)
-		s.early, s.ts64, s.lastTS = false, ts, h.Timestamp
+		ts = uint64(pos - s.earlyPos)
+		s.earlyPos, s.ts64, s.lastTS = 0, ts, h.Timestamp
 	default:
-		s.early, s.ts64, s.lastTS = false, ts, h.Timestamp
+		s.earlyPos, s.ts64, s.lastTS = 0, ts, h.Timestamp
 	}
 	return Update{Gap: gap, Timestamp: ts, Duplicate: dup}
 }
 
-// extendTS unwraps the raw 32-bit RTP timestamp to 64 bits relative to the
-// Stream's reference timestamp (ts64 and lastTS), handling the 32-bit wrap and
-// small backward steps from reordered or duplicate packets. early reports a
-// stamp from before the start of the timeline, for which ts64 is 0.
-func (s *Stream) extendTS(ts uint32) (ts64 uint64, early bool) {
-	d := ts - s.lastTS // uint32, wraps
-	if d < 0x80000000 {
-		return s.ts64 + uint64(d), false // forward, including 32-bit wrap
+// position unwraps the raw 32-bit RTP timestamp ts to its place on the 64-bit
+// timeline, handling the 32-bit wrap and small backward steps from reordered or
+// duplicate packets. It is negative before the start of the timeline.
+//
+// The place follows from the signed distance to a reference, which is right only
+// within half the 32-bit range. So it is measured from the last accepted timestamp
+// or from the early one, whichever is nearer: after a step back of almost half the
+// range, the next stamps can lie more than that behind the last accepted one.
+func (s *Stream) position(ts uint32) int64 {
+	d := int64(int32(ts - s.lastTS))
+	if s.earlyPos < 0 {
+		if e := int64(int32(ts - s.earlyTS)); max(e, -e) < max(d, -d) {
+			return s.earlyPos + e
+		}
 	}
-
-	// Backward step. Negating a uint32 yields 2^32-d, which for
-	// d >= 2^31 is exactly the backward magnitude. Clamp at zero: the
-	// running value starts at the first packet's raw 32-bit timestamp,
-	// so a stream that begins just after a timestamp wrap can see a
-	// step reaching back further than everything accumulated so far,
-	// and an unsigned subtraction would report that as an enormous
-	// timestamp rather than one near the start of the stream.
-	back := uint64(-d)
-	if back > s.ts64 {
-		return 0, true
-	}
-	return s.ts64 - back, false
+	return int64(s.ts64) + d
 }
 
 // StreamStats is a snapshot of a Stream's cumulative counters.
