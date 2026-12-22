@@ -202,17 +202,19 @@ func TestInBandTwoElementsResendConfig(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	// Two elements that each send a full config (useSameStreamMux 0), the second
-	// one another rate. Each access unit keeps the length of its own config. The
-	// double in-band config parse in one call must also stay memory-safe (the ascBuf
-	// double-buffer swaps into the other backing array each time).
-	payload := append(bytes.Clone(buildInBandTwoSubframes()), buildInBandExplicitRate()...)
+	// one another rate and 960 samples. Each access unit keeps the length of its own
+	// config. The double in-band config parse in one call must also stay memory-safe
+	// (the ascBuf double-buffer swaps into the other backing array each time).
+	second := buildInBandExplicitRate()
+	second[6] |= 0x04 // frameLengthFlag
+	payload := append(bytes.Clone(buildInBandTwoSubframes()), second...)
 	aus, err := d.Depacketize(payload, true, 0)
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
 	wantAUs(t, aus,
 		v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55),
-		AU{Data: []byte{0xDE, 0xAD}, Samples: 1024, SampleRate: 48000})
+		AU{Data: []byte{0xDE, 0xAD}, Samples: 960, SampleRate: 48000})
 }
 
 func TestInBandTrailingPaddingDropped(t *testing.T) {
