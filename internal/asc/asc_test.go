@@ -15,6 +15,7 @@ func TestParse(t *testing.T) {
 		{"implicit SBR names a second rate", "131056e598", 1024, 24000},
 		{"explicit SBR", "2b118800", 1024, 24000},
 		{"explicit SBR, short frames", "2b118a00", 960, 24000},
+		{"explicit SBR and PS", "eb118800", 1024, 24000},
 		{"low delay", "b99100", 512, 48000},
 		{"low delay, short frames", "b994", 480, 48000},
 		{"object type behind an escape", "f8e64000", 512, 48000},
@@ -35,6 +36,17 @@ func TestParse(t *testing.T) {
 				t.Errorf("Parse(%s) = %d, %d, want %d, %d", tc.config, samples, rate, tc.samples, tc.rate)
 			}
 		})
+	}
+}
+
+// The object types with frames of 1024 or 960 samples.
+func TestParseLongFrameTypes(t *testing.T) {
+	t.Parallel()
+	for _, objectType := range []int{1, 2, 3, 4, 6, 7, 17} {
+		config := uint16(objectType<<11 | 6<<7 | 2<<3) // 24 kHz, stereo
+		if samples, rate := Parse([]byte{byte(config >> 8), byte(config)}); samples != 1024 || rate != 24000 {
+			t.Errorf("object type %d: Parse = %d, %d, want 1024, 24000", objectType, samples, rate)
+		}
 	}
 }
 

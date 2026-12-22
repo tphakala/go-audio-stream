@@ -64,8 +64,9 @@ func TestMediaGap(t *testing.T) {
 		{"G726-32", "a=rtpmap:97 G726-32/8000", 8000, 160, make([]byte, 80), nil, 1, true, false},
 		{"Opus", "a=rtpmap:97 opus/48000/2", 48000, 960, opus20ms, []byte{}, 1, true, false},
 		{"MP3", "a=rtpmap:97 MPA/90000", 90000, 2 * 2160, mp3Two, []byte{0}, 2, true, false},
-		{"AAC-hbr", aacMedia("90000/2", "1310"), 90000, 2 * 3840, buildAUHeaders([]byte{1, 2}, []byte{3, 4}), []byte{0}, 2, true, true},
-		{"MP4A-LATM", latmMedia("24000", "40002610"), 24000, 1024, latmV2, []byte{}, 1, true, true},
+		{"AAC-hbr, 960 samples", aacMedia("90000/2", "1314"), 90000, 2 * 3600, buildAUHeaders([]byte{1, 2}, []byte{3, 4}), []byte{0}, 2, true, true},
+		{"AAC-hbr without a config", aacMedia("24000/2", ""), 24000, 2 * 1024, buildAUHeaders([]byte{1, 2}, []byte{3, 4}), []byte{0}, 2, false, true},
+		{"MP4A-LATM, 960 samples", latmMedia("90000", "410026283fc0"), 90000, 2 * 3600, latmV3Payload, []byte{}, 2, true, true},
 		{"FLAC", "a=rtpmap:97 FLAC/48000/2", 48000, 4096, flacFrame4096, []byte{}, 1, true, true},
 		{"FLAC, rate in STREAMINFO", "a=rtpmap:97 FLAC/48000/2\r\na=fmtp:97 streaminfo=" + base64.StdEncoding.EncodeToString(streamInfo),
 			48000, 4096, []byte{0xff, 0xf8, 0xc0, 0x88, 0x00, 0x19}, []byte{}, 1, true, true},
@@ -190,6 +191,7 @@ func TestAccessUnitPTS(t *testing.T) {
 		{"AAC on a clock its rate cannot go with", aacMedia("8000/1", "1408"), aac, 128 * time.Millisecond},
 		{"AAC without a config", aacMedia("16000/1", ""), aac, 64 * time.Millisecond},
 		{"MP4A-LATM on a 90 kHz clock", latmMedia("90000", "410026203fc0"), latmV3Payload, frame24k},
+		{"MP4A-LATM, 960 samples", latmMedia("90000", "410026283fc0"), latmV3Payload, 40 * time.Millisecond},
 		{"MP4A-LATM on a clock its rate cannot go with", latmMedia("8000", "410026203fc0"), latmV3Payload, 128 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

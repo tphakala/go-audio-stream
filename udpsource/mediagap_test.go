@@ -17,7 +17,7 @@ var flacFrame4096 = []byte{0xff, 0xf8, 0xca, 0x88, 0x00, 0x9e}
 // contiguous stream, or a wrong length for a real one.
 func TestMediaGap(t *testing.T) {
 	t.Parallel()
-	aacUnit := buildAACHBR([][]byte{aacAUHeader16(2, 0)}, [][]byte{{1, 2}})
+	aacUnits := buildAACHBR([][]byte{aacAUHeader16(2, 0), aacAUHeader16(2, 0)}, [][]byte{{1, 2}, {3, 4}})
 	opus20ms := []byte{0x78, 1, 2, 3}
 	streamInfo := make([]byte, 34)
 	copy(streamInfo[10:], []byte{0x0b, 0xb8, 0x02}) // 48 kHz
@@ -38,8 +38,8 @@ func TestMediaGap(t *testing.T) {
 		{"G.711 stereo", audiostream.CodecG711{Law: audiostream.MuLaw}, 8000, 2, 160, make([]byte, 2*160), nil, true, false},
 		{"G.726", audiostream.CodecG726{BitRate: audiostream.G726Rate32}, 8000, 1, 160, make([]byte, 80), nil, true, false},
 		{"Opus", audiostream.CodecOpus{}, 48000, 0, 960, opus20ms, []byte{}, true, false},
-		{"AAC", audiostream.CodecAAC{AudioSpecificConfig: []byte{0x13, 0x10}}, 90000, 0, 3840, aacUnit, []byte{0}, true, true},
-		{"AAC without a config", audiostream.CodecAAC{}, 24000, 0, 1024, aacUnit, []byte{0}, false, false},
+		{"AAC, 960 samples", audiostream.CodecAAC{AudioSpecificConfig: []byte{0x13, 0x14}}, 90000, 0, 2 * 3600, aacUnits, []byte{0}, true, true},
+		{"AAC without a config", audiostream.CodecAAC{}, 24000, 0, 2 * 1024, aacUnits, []byte{0}, false, true},
 		{"FLAC", audiostream.CodecFLAC{}, 48000, 0, 4096, flacFrame4096, []byte{}, true, true},
 		{"FLAC, rate in STREAMINFO", audiostream.CodecFLAC{StreamInfo: streamInfo}, 48000, 0, 4096,
 			[]byte{0xff, 0xf8, 0xc0, 0x88, 0x00, 0x19}, []byte{}, true, true},
@@ -68,14 +68,21 @@ func TestMediaGap(t *testing.T) {
 			send := func(step string, seq uint16, ts, ssrc uint32, want time.Duration, wantSeqGap int) {
 				t.Helper()
 				process(seq, ts, ssrc, tc.payload)
-				if len(got) != 1 {
-					t.Fatalf("%s: delivered %d frames, want 1", step, len(got))
+				frames := 1
+				if _, ok := tc.codec.(audiostream.CodecAAC); ok {
+					frames = 2
+				}
+				if len(got) != frames {
+					t.Fatalf("%s: delivered %d frames, want %d", step, len(got), frames)
 				}
 				if !tc.measured {
 					want = 0
 				}
-				if got[0].MediaGap != want || got[0].SeqGap != wantSeqGap {
-					t.Errorf("%s: MediaGap = %v, SeqGap = %d, want %v and %d", step, got[0].MediaGap, got[0].SeqGap, want, wantSeqGap)
+				for i := range got {
+					if got[i].MediaGap != want || got[i].SeqGap != wantSeqGap {
+						t.Errorf("%s, frame %d: MediaGap = %v, SeqGap = %d, want %v and %d", step, i, got[i].MediaGap, got[i].SeqGap, want, wantSeqGap)
+					}
+					want, wantSeqGap = 0, 0 // only the first frame of a packet carries the gaps
 				}
 			}
 

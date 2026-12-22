@@ -24,6 +24,7 @@ func TestFrameLength(t *testing.T) {
 
 		{"wrong CRC", "fff8ca88009f", false, 0, 0},
 		{"cut before the CRC", "fff8ca8800", false, 0, 0},
+		{"cut within the stored rate", "fff87d080003e730", false, 0, 0},
 		{"reserved size", "fff80a8800", true, 0, 0},
 		{"forbidden rate", "fff8cf8800", true, 0, 0},
 		{"size 65536", "fff87a8800ffff", true, 0, 0},
@@ -45,6 +46,29 @@ func TestFrameLength(t *testing.T) {
 				t.Errorf("FrameLength(%x) = %d, %d, want %d, %d", header, samples, rate, tc.samples, tc.rate)
 			}
 		})
+	}
+}
+
+// The codes that stand for a value of their own, from the tables in RFC 9639
+// sections 9.1.1 and 9.1.2.
+func TestFrameLengthCodes(t *testing.T) {
+	t.Parallel()
+	sizes := map[byte]int{
+		1: 192, 2: 576, 3: 1152, 4: 2304, 5: 4608,
+		8: 256, 9: 512, 10: 1024, 11: 2048, 12: 4096, 13: 8192, 14: 16384, 15: 32768,
+	}
+	rates := map[byte]int{
+		1: 88200, 2: 176400, 3: 192000, 4: 8000, 5: 16000, 6: 22050,
+		7: 24000, 8: 32000, 9: 44100, 10: 48000, 11: 96000,
+	}
+	for size, wantSamples := range sizes {
+		for rate, wantRate := range rates {
+			header := []byte{0xff, 0xf8, size<<4 | rate, 0x08, 0x00}
+			samples, got := FrameLength(append(header, crc8(header)), 0)
+			if samples != wantSamples || got != wantRate {
+				t.Errorf("codes %d and %d = %d, %d, want %d, %d", size, rate, samples, got, wantSamples, wantRate)
+			}
+		}
 	}
 }
 

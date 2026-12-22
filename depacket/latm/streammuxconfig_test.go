@@ -197,6 +197,7 @@ var ascOnlyConfigs = []struct {
 	{"sync extension of another type", "40002620adec", "", ErrUnsupportedASC},
 	{"sync extension without SBR", "40002410adca00", "120856e500", nil},
 	{"complete, from FFmpeg", "400024103fc0", "1208", nil},
+	{"ends within the byte of the ASC", "40002411", "", ErrTruncated},
 	{"ends within a later field", "400024103f", "", ErrTruncated},
 	{"ends within the sync extension", "40002620adcb", "", ErrTruncated},
 	{"other data follows", "400024104f", "", ErrUnsupportedMux},
@@ -229,18 +230,26 @@ func TestNewConfigEndsAfterASC(t *testing.T) {
 		})
 	}
 
-	// In-band the payload follows the config, and zeros in it do not end the config.
-	t.Run("not in-band", func(t *testing.T) {
-		t.Parallel()
-		d, err := New(Config{MuxConfigPresent: true})
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		// 40002410 behind a zero bit for useSameStreamMux.
-		if _, err := d.Depacketize([]byte{0x20, 0x00, 0x12, 0x08, 0x00}, true, 0); !errors.Is(err, ErrTruncated) {
-			t.Errorf("err = %v, want ErrTruncated", err)
-		}
-	})
+	// In-band the payload follows the config, so neither zeros nor a sync extension
+	// may be taken for its end. Both are behind a zero bit for useSameStreamMux.
+	for _, tc := range []struct {
+		name, element string
+		err           error
+	}{
+		{"in-band 40002410", "2000120800", ErrTruncated},
+		{"in-band 40002620adcb30", "2000131056e59800", ErrUnsupportedMux},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, err := New(Config{MuxConfigPresent: true})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if _, err := d.Depacketize(unhex(t, tc.element), true, 0); !errors.Is(err, tc.err) {
+				t.Errorf("err = %v, want %v", err, tc.err)
+			}
+		})
+	}
 }
 
 // TestParseStreamMuxConfigRejects covers every ErrUnsupportedMux trigger in

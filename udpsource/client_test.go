@@ -1444,6 +1444,7 @@ func TestRTPAACSecondUnitPTS(t *testing.T) {
 		ticks uint64 // from the first access unit to the second
 	}{
 		{"24 kHz", 90000, []byte{0x13, 0x10}, 3840},
+		{"24 kHz, 960 samples", 90000, []byte{0x13, 0x14}, 3600},
 		// The sender may still stamp in samples, so 1024 is the best guess.
 		{"without a config", 90000, nil, 1024},
 		{"24 kHz on a clock it cannot go with", 8000, []byte{0x13, 0x10}, 1024},
