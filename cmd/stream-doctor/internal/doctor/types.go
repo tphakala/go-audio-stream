@@ -23,6 +23,9 @@ type CapturedFrame struct {
 	// SeqGap is the number of RTP packets lost immediately before this
 	// frame.
 	SeqGap int
+	// MediaGap is the media time missing immediately before this frame, per
+	// audiostream.Frame.MediaGap.
+	MediaGap time.Duration
 }
 
 // CaptureProgress is a lightweight snapshot of the counters accumulated so far

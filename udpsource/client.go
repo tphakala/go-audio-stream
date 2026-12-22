@@ -16,6 +16,7 @@ import (
 	"github.com/tphakala/go-audio-stream/depacket/g726"
 	"github.com/tphakala/go-audio-stream/depacket/opus"
 	"github.com/tphakala/go-audio-stream/internal/mediatime"
+	"github.com/tphakala/go-audio-stream/internal/opustoc"
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
 )
 
@@ -51,7 +52,9 @@ type Client struct {
 	url string
 
 	// Resolved delivery geometry, set during Open and immutable after. kind and
-	// law drive the RTP dispatch; frameBytes and swap the PCM path.
+	// law drive the RTP dispatch; swap is ModePCM's byte order. frameBytes is the
+	// size of one interleaved s16le sample frame (2 * channels), set for ModePCM
+	// and the RTP codecs that deliver PCM, 0 for the rest.
 	kind       codecKind
 	law        audiostream.Law
 	frameBytes int
@@ -138,6 +141,10 @@ type Client struct {
 	// reader goroutine touches it, and processRTP clears it only on an SSRC
 	// reset, never on a plain gap.
 	pendingGap int
+
+	// gap measures Frame.MediaGap for the codecs whose frame length is known. Like
+	// pendingGap it is reader-owned and restarts only on an SSRC reset.
+	gap mediatime.Gap
 
 	// tsBase rebases the RTP timestamp so the first delivered frame is at PTS 0,
 	// as the other sources deliver. Stream.Observe reports the absolute unwrapped
@@ -342,11 +349,12 @@ func (c *Client) resolveFormat() error {
 		}
 		// A PCM codec (G.711, L16, G.726) delivers interleaved s16le, so its
 		// channel count must be known: it is reported in the format descriptor
-		// and, for L16, sizes the whole-frame delivery boundary.
+		// and sizes the sample frames L16 is cut to and MediaGap is counted in.
 		if c.kind == kindG711 || c.kind == kindL16 || c.kind == kindG726 {
 			if c.cfg.Channels <= 0 {
 				return fmt.Errorf("%w: a PCM codec (G.711/L16/G.726) over RTP requires a positive Channels", ErrInvalidConfig)
 			}
+			c.frameBytes = 2 * c.cfg.Channels
 		}
 		// G.726 is single-channel at an 8 kHz clock (RFC 3551/4856). The decoder
 		// holds one adaptive state, so it cannot decode interleaved multi-channel
@@ -357,9 +365,6 @@ func (c *Client) resolveFormat() error {
 		}
 		if c.kind == kindG726 && c.cfg.ClockRate != 8000 {
 			return fmt.Errorf("%w: G.726 requires an 8000 Hz clock, got %d", ErrInvalidConfig, c.cfg.ClockRate)
-		}
-		if c.kind == kindL16 {
-			c.frameBytes = 2 * c.cfg.Channels
 		}
 		// Allocate the resequencer only when opted in, so a disabled ModeRTP source
 		// keeps the immediate zero-alloc path and carries none of the Reorderer's
@@ -605,6 +610,8 @@ func (c *Client) processRTP(pkt rtp.Packet, now time.Time) {
 			c.g726.Reset()
 		}
 		c.pendingGap = 0
+		// The new source has its own timestamps, unrelated to the old position.
+		c.gap = mediatime.Gap{}
 	}
 	// Re-seed the PTS origin on the first packet and on every SSRC change, so the
 	// media timeline starts at 0 and restarts cleanly for a new stream, and publish
@@ -745,7 +752,28 @@ func (c *Client) deliverRTP(pkt rtp.Packet, up rtp.Update, now time.Time) {
 		PTS:        mediatime.PTSFromSamples(c.relTicks(up.Timestamp), c.cfg.ClockRate),
 		ReceivedAt: now,
 		SeqGap:     gap,
+		MediaGap:   c.mediaGap(up.Timestamp, out),
 	})
+}
+
+// mediaGap returns the media missing before the delivered frame out, which
+// starts at ts, or 0 for a codec whose frame length is unknown. Duplicates never
+// get here, so every frame moves the position.
+func (c *Client) mediaGap(ts uint64, out []byte) time.Duration {
+	clock := uint64(c.cfg.ClockRate)
+	var samples int
+	switch c.kind {
+	case kindG711, kindL16, kindG726:
+		samples = len(out) / c.frameBytes
+	case kindOpus:
+		if clock != opustoc.Rate {
+			return 0
+		}
+		samples = opustoc.Samples(out)
+	default:
+		return 0
+	}
+	return c.gap.Next(ts, clock, uint64(samples), clock)
 }
 
 // relTicks rebases an absolute unwrapped RTP timestamp to the media origin

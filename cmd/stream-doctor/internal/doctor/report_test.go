@@ -67,33 +67,47 @@ func TestRenderReportGolden(t *testing.T) {
 	}
 }
 
-// source-filtered is surfaced by both the walkthrough and the markdown report
-// when nonzero, and omitted entirely when zero so the common case (and every
-// non-UDP source, where it is always zero) carries no permanently-zero line.
-func TestCaptureSourceFilteredShown(t *testing.T) {
+// source-filtered and media-gap are surfaced by both the walkthrough and the
+// markdown report when nonzero, and omitted entirely when zero so the common case
+// (and every source that cannot measure them) carries no permanently-zero line.
+func TestCaptureNonzeroOnlyLines(t *testing.T) {
 	t.Parallel()
-	shown := &Report{CaptureShown: true, Reason: EndCompleted, Capture: CaptureStats{SourceFiltered: 3}}
-	var rc strings.Builder
-	renderCapture(&rc, shown)
-	if want := fmt.Sprintf(captureInt, "src-filtered", uint64(3)); !strings.Contains(rc.String(), want) {
-		t.Errorf("walkthrough omits the src-filtered count line %q:\n%s", want, rc.String())
-	}
-	var rp strings.Builder
-	reportCapture(&rp, shown)
-	if !strings.Contains(rp.String(), "source-filtered: 3") {
-		t.Errorf("report omits the source-filtered line:\n%s", rp.String())
-	}
+	for _, tc := range []struct {
+		name    string
+		capture CaptureStats
+		label   string // in the walkthrough
+		key     string // in the report
+		value   string
+	}{
+		{"source filtered", CaptureStats{SourceFiltered: 3}, "src-filtered", "source-filtered", "3"},
+		{"media gap", CaptureStats{MediaGaps: 2, MediaGapTotal: 3020 * time.Millisecond, MediaGapMax: 3 * time.Second},
+			"media gap", "media-gap", "3.020s (count 2, largest 3.000s)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var rc, rp strings.Builder
+			shown := &Report{CaptureShown: true, Reason: EndCompleted, Capture: tc.capture}
+			renderCapture(&rc, shown)
+			if row := fmt.Sprintf(captureStr, tc.label, tc.value); !strings.Contains(rc.String(), row) {
+				t.Errorf("walkthrough omits %q:\n%s", row, rc.String())
+			}
+			reportCapture(&rp, shown)
+			if line := fmt.Sprintf("  %s: %s\n", tc.key, tc.value); !strings.Contains(rp.String(), line) {
+				t.Errorf("report omits %q:\n%s", line, rp.String())
+			}
 
-	zero := &Report{CaptureShown: true, Reason: EndCompleted, Capture: CaptureStats{}}
-	rc.Reset()
-	renderCapture(&rc, zero)
-	if strings.Contains(rc.String(), "src-filtered") {
-		t.Errorf("walkthrough shows src-filtered when zero:\n%s", rc.String())
-	}
-	rp.Reset()
-	reportCapture(&rp, zero)
-	if strings.Contains(rp.String(), "source-filtered") {
-		t.Errorf("report shows source-filtered when zero:\n%s", rp.String())
+			rc.Reset()
+			rp.Reset()
+			zero := &Report{CaptureShown: true, Reason: EndCompleted}
+			renderCapture(&rc, zero)
+			if strings.Contains(rc.String(), tc.label) {
+				t.Errorf("walkthrough shows %s when zero:\n%s", tc.label, rc.String())
+			}
+			reportCapture(&rp, zero)
+			if strings.Contains(rp.String(), tc.key) {
+				t.Errorf("report shows %s when zero:\n%s", tc.key, rp.String())
+			}
+		})
 	}
 }
 

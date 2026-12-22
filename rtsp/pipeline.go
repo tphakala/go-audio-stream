@@ -2,6 +2,7 @@ package rtsp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"log/slog"
 	"maps"
 	"math"
@@ -17,6 +18,9 @@ import (
 	"github.com/tphakala/go-audio-stream/depacket/latm"
 	"github.com/tphakala/go-audio-stream/depacket/mp3"
 	"github.com/tphakala/go-audio-stream/depacket/opus"
+	"github.com/tphakala/go-audio-stream/internal/mediatime"
+	mpahdr "github.com/tphakala/go-audio-stream/internal/mp3"
+	"github.com/tphakala/go-audio-stream/internal/opustoc"
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
 	"github.com/tphakala/go-audio-stream/rtsp/sdp"
 )
@@ -134,6 +138,11 @@ type track struct {
 	// it in the shared deliverOne; G.711, G.726 and L16 fold only past their
 	// onFrame==nil early return, so a nil-callback stream never accumulates.
 	pendingGap int
+	// gap measures Frame.MediaGap for the codecs whose frame length is known.
+	// Reader-owned like pendingGap, and like it restarted only on an SSRC reset:
+	// across a plain gap it must keep its position, since that gap is what it
+	// measures.
+	gap mediatime.Gap
 	// wirePayloadType is the payload type this track has settled on and
 	// wirePTSet says whether it has settled. Until it settles, ptCandidate and
 	// ptRun track the current run of one undeclared type, so a track adopts a
@@ -157,11 +166,13 @@ type track struct {
 	// L16 (deliverL16 byte-swaps) and G.726 (deliverG726 decodes ADPCM). A track
 	// is only ever one codec, so the paths never contend for it.
 	pcmBuf []byte
-	// l16FrameSize is the byte width of one L16 sample-frame (2 * channels), set
-	// by newTrack for a CodecL16 track and 0 otherwise. deliverL16 rejects a
-	// payload that is not a whole number of frames, so a truncated multichannel
-	// packet cannot deliver a half-frame that shifts channel interleaving.
-	l16FrameSize int
+	// pcmFrameSize is the byte width of one delivered s16le sample-frame
+	// (2 * channels), set by newTrack for a CodecL16 or CodecG711 track and 0
+	// otherwise, which reads as mono (the only shape G.726 has). deliverL16
+	// rejects a payload that is not a whole number of frames, so a truncated
+	// multichannel packet cannot deliver a half-frame that shifts channel
+	// interleaving. pcmGap derives the length of a frame from it.
+	pcmFrameSize int
 
 	// seed and hasSeed carry the RTP-Info timestamp origin. Play stores them
 	// on the caller goroutine, potentially while the reader is already
@@ -255,9 +266,10 @@ func newTrack(id int, desc describedTrack, opts SetupOptions, rtcpCh int, logger
 	case audiostream.CodecG711:
 		tr.kind = deliverG711
 		tr.law = codec.Law
+		tr.pcmFrameSize = 2 * desc.channels
 	case audiostream.CodecL16:
 		tr.kind = deliverL16
-		tr.l16FrameSize = 2 * codec.Channels
+		tr.pcmFrameSize = 2 * codec.Channels
 	case audiostream.CodecG726:
 		tr.configureG726(codec, opts.G726Packing, logger)
 	case audiostream.CodecFLAC:
@@ -658,7 +670,11 @@ func (tr *track) deliverOpus(pkt rtp.Packet, up rtp.Update, now time.Time, onFra
 		tr.malformed.Add(1)
 		return
 	}
-	tr.deliverOne(data, pkt, up, now, onFrame)
+	var mediaGap time.Duration
+	if tr.clockRate == opustoc.Rate {
+		mediaGap = tr.mediaGap(up, 0, opustoc.Samples(data), opustoc.Rate)
+	}
+	tr.deliverOne(data, mediaGap, pkt, up, now, onFrame)
 }
 
 // deliverG711 expands companded G.711 into s16le PCM in the reused tr.pcmBuf,
@@ -686,7 +702,7 @@ func (tr *track) deliverG711(pkt rtp.Packet, up rtp.Update, now time.Time, onFra
 		tr.malformed.Add(1)
 		return
 	}
-	tr.deliverOne(buf[:n], pkt, up, now, onFrame)
+	tr.deliverOne(buf[:n], tr.pcmGap(up, n), pkt, up, now, onFrame)
 }
 
 // deliverL16 converts big-endian L16 linear PCM (RFC 3551, network byte order)
@@ -695,10 +711,10 @@ func (tr *track) deliverG711(pkt rtp.Packet, up rtp.Update, now time.Time, onFra
 //
 // A payload that is empty or not a whole number of sample-frames counts as
 // malformed and yields no frame, mirroring the empty-Opus rule. The frame width
-// is 2*channels (tr.l16FrameSize): validating whole frames rather than whole
+// is 2*channels (tr.pcmFrameSize): validating whole frames rather than whole
 // samples means a truncated stereo packet is rejected instead of delivering a
 // half-frame that would shift L/R interleaving for a consumer concatenating
-// frames. A track not built by newTrack has l16FrameSize 0, which falls back to
+// frames. A track not built by newTrack has pcmFrameSize 0, which falls back to
 // whole-sample (mono) validation rather than dividing by zero. malformed is
 // counted before the onFrame==nil check, so the statistic does not depend on a
 // callback being registered, matching deliverAAC and deliverOpus.
@@ -708,7 +724,7 @@ func (tr *track) deliverG711(pkt rtp.Packet, up rtp.Update, now time.Time, onFra
 // slower on this per-packet path, and the manual form is equally alloc-free.
 func (tr *track) deliverL16(pkt rtp.Packet, up rtp.Update, now time.Time, onFrame func(audiostream.Frame)) {
 	n := len(pkt.Payload)
-	frame := max(tr.l16FrameSize, 2)
+	frame := max(tr.pcmFrameSize, 2)
 	if n == 0 || n%frame != 0 {
 		tr.malformed.Add(1)
 		// Retain this packet's gap for the next delivered frame, but only when a
@@ -733,7 +749,7 @@ func (tr *track) deliverL16(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 		dst[i] = src[i+1]
 		dst[i+1] = src[i]
 	}
-	tr.deliverOne(dst[:n], pkt, up, now, onFrame)
+	tr.deliverOne(dst[:n], tr.pcmGap(up, n), pkt, up, now, onFrame)
 }
 
 // deliverG726 runs the ITU-T G.726 ADPCM decoder and delivers one frame of
@@ -755,7 +771,7 @@ func (tr *track) deliverG726(pkt rtp.Packet, up rtp.Update, now time.Time, onFra
 		tr.malformed.Add(1)
 		return
 	}
-	tr.deliverOne(buf[:n], pkt, up, now, onFrame)
+	tr.deliverOne(buf[:n], tr.pcmGap(up, n), pkt, up, now, onFrame)
 }
 
 // deliverFLAC reassembles a FLAC frame across RTP packets and delivers one frame
@@ -785,7 +801,7 @@ func (tr *track) deliverFLAC(pkt rtp.Packet, up rtp.Update, now time.Time, onFra
 		// completes the frame.
 		return
 	}
-	tr.deliverOne(frame, pkt, up, now, onFrame)
+	tr.deliverOne(frame, 0, pkt, up, now, onFrame)
 }
 
 // deliverMP3 strips the RFC 2250 MPEG audio header and delivers each whole MPEG
@@ -825,8 +841,19 @@ func (tr *track) deliverMP3(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 			PTS:        tr.ptsOf(up.Timestamp + uint64(frames[i].RTPOffset)),
 			ReceivedAt: now,
 			SeqGap:     gap,
+			MediaGap:   tr.mp3Gap(up, &frames[i]),
 		})
 	}
+}
+
+// mp3Gap returns the media missing before f. The frame's length comes from its
+// own MPEG header, which the depacketizer has already accepted once.
+func (tr *track) mp3Gap(up rtp.Update, f *mp3.Frame) time.Duration {
+	h, err := mpahdr.Parse(binary.BigEndian.Uint32(f.Data))
+	if err != nil {
+		return 0
+	}
+	return tr.mediaGap(up, f.RTPOffset, h.SamplesPerFrame, h.SampleRate)
 }
 
 // deliverRaw delivers the undecoded RTP payload as one frame. It is the
@@ -835,7 +862,7 @@ func (tr *track) deliverMP3(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 // and an AAC fmtp whose field widths are invalid.
 func (tr *track) deliverRaw(pkt rtp.Packet, up rtp.Update, now time.Time, onFrame func(audiostream.Frame)) {
 	tr.pendingGap += up.Gap
-	tr.deliverOne(pkt.Payload, pkt, up, now, onFrame)
+	tr.deliverOne(pkt.Payload, 0, pkt, up, now, onFrame)
 }
 
 // deliverOne delivers a single-frame codec's payload, shared by Opus, G.711,
@@ -852,7 +879,10 @@ func (tr *track) deliverRaw(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 // packet) the counter cannot grow unbounded: a stranded gap is retained only
 // across consecutive no-frame packets and drains on the next delivered frame,
 // exactly as deliverAAC/deliverLATM drain on the first completed AU.
-func (tr *track) deliverOne(data []byte, pkt rtp.Packet, up rtp.Update, now time.Time, onFrame func(audiostream.Frame)) {
+//
+// mediaGap is the frame's MediaGap, which the caller measures because only it
+// knows how long the frame is; a codec whose frame length is unknown passes 0.
+func (tr *track) deliverOne(data []byte, mediaGap time.Duration, pkt rtp.Packet, up rtp.Update, now time.Time, onFrame func(audiostream.Frame)) {
 	gap := tr.pendingGap
 	tr.pendingGap = 0
 	if onFrame == nil {
@@ -865,7 +895,25 @@ func (tr *track) deliverOne(data []byte, pkt rtp.Packet, up rtp.Update, now time
 		PTS:        tr.ptsOf(up.Timestamp),
 		ReceivedAt: now,
 		SeqGap:     gap,
+		MediaGap:   mediaGap,
 	})
+}
+
+// mediaGap returns the media missing before a frame of samples at rate Hz that
+// starts offset ticks into its packet. A packet whose sequence number did not
+// advance reports nothing.
+func (tr *track) mediaGap(up rtp.Update, offset uint32, samples, rate int) time.Duration {
+	ts := up.Timestamp + uint64(offset)
+	if up.Duplicate {
+		tr.gap.Repeat(ts, tr.clockRate, uint64(samples), uint64(rate))
+		return 0
+	}
+	return tr.gap.Next(ts, tr.clockRate, uint64(samples), uint64(rate))
+}
+
+// pcmGap returns the media missing before a frame of n bytes of s16le PCM.
+func (tr *track) pcmGap(up rtp.Update, n int) time.Duration {
+	return tr.mediaGap(up, 0, n/max(tr.pcmFrameSize, 2), int(tr.clockRate))
 }
 
 // maxPTSSeconds is the largest whole-second count a time.Duration holds. A
@@ -942,6 +990,8 @@ func (tr *track) resetDepacketizer(onSSRCChange bool) {
 		// track: AAC and the single-frame codecs (Opus, G.711, G.726, L16, raw) all use
 		// the accumulator, and none of them owns a tr.latm.
 		tr.pendingGap = 0
+		// The new source has its own timestamps, unrelated to the old position.
+		tr.gap = mediatime.Gap{}
 	}
 	if tr.aac != nil {
 		tr.aac.Reset()

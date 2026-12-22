@@ -146,6 +146,10 @@ func reportCapture(b *strings.Builder, r *Report) {
 		fmt.Fprintf(b, "  source-filtered: %d\n", c.SourceFiltered)
 	}
 	fmt.Fprintf(b, "  max-gap: %d\n", c.MaxGap)
+	// Shown only when nonzero, like source-filtered: most sources never have one.
+	if c.MediaGaps > 0 {
+		fmt.Fprintf(b, "  media-gap: %s\n", mediaGapCell(&c))
+	}
 	fmt.Fprintf(b, "  bitrate: %.1f kbit/s\n", c.Bitrate/1000)
 	if c.WireBytes > 0 {
 		fmt.Fprintf(b, "  wire-bitrate: %.1f kbit/s\n", c.WireBitrate/1000)

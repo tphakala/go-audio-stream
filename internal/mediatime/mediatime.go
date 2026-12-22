@@ -1,9 +1,9 @@
-// Package mediatime holds the overflow-safe presentation-time math for the audio
-// sources. Both an RTP timestamp (a sample count at the media clock rate) and a
-// running PCM sample count map to a presentation time the same way, through one
-// split-seconds helper. udpsource computes its PTS through it; the older rtsp
-// and httpsource clients still carry their own equivalent copies of this
-// arithmetic and can be migrated onto this helper incrementally.
+// Package mediatime holds the overflow-safe media-time math for the audio
+// sources. Gap measures the media missing between the frames of an RTP stream.
+// PTSFromSamples computes presentation times: an RTP timestamp (a sample count
+// at the media clock rate) and a running PCM sample count map to one the same
+// way, through one split-seconds helper. The rtsp client still carries its own
+// equivalent copy of that arithmetic for its PTS.
 package mediatime
 
 import (

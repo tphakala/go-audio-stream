@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -73,9 +74,9 @@ func TestComputeStatsLossAndGap(t *testing.T) {
 	t.Parallel()
 	lib := audiostream.TrackStats{Packets: 490, PayloadBytes: 62720, SeqGaps: 10, Malformed: 4, SSRCResets: 2, SourceFiltered: 7}
 	frames := []CapturedFrame{
-		{RTPTime: 0, SeqGap: 0},
-		{RTPTime: 1, SeqGap: 3},
-		{RTPTime: 2, SeqGap: 1},
+		{RTPTime: 0, SeqGap: 0, MediaGap: 20 * time.Millisecond},
+		{RTPTime: 1, SeqGap: 3, MediaGap: 3 * time.Second},
+		{RTPTime: 2, SeqGap: 1, MediaGap: 20 * time.Millisecond},
 	}
 	stats := computeStats(frames, &lib, 16000, time.Second, time.Time{})
 	if stats.Lost != 10 {
@@ -96,6 +97,19 @@ func TestComputeStatsLossAndGap(t *testing.T) {
 	}
 	if stats.MaxGap != 3 {
 		t.Errorf("MaxGap = %d, want 3", stats.MaxGap)
+	}
+	if stats.MediaGaps != 3 || stats.MediaGapTotal != 3040*time.Millisecond || stats.MediaGapMax != 3*time.Second {
+		t.Errorf("media gaps = %d, total %v, largest %v, want 3, 3.04s, 3s", stats.MediaGaps, stats.MediaGapTotal, stats.MediaGapMax)
+	}
+}
+
+// Each gap is the peer's claim and can be as long as a Duration holds.
+func TestComputeStatsMediaGapTotalSaturates(t *testing.T) {
+	t.Parallel()
+	frames := []CapturedFrame{{MediaGap: math.MaxInt64}, {MediaGap: time.Second}}
+	stats := computeStats(frames, &audiostream.TrackStats{}, 16000, time.Second, time.Time{})
+	if stats.MediaGapTotal != math.MaxInt64 {
+		t.Errorf("MediaGapTotal = %v, want it held at the maximum", stats.MediaGapTotal)
 	}
 }
 

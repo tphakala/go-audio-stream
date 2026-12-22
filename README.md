@@ -104,15 +104,9 @@ long-running soak testing, not core functionality.
   interface: each source registers `OnFrame` at construction, so delivery is
   race-free no matter how early the peer starts sending.
 - **Frame delivery**: each frame carries its track ID, a presentation time, the
-  raw RTP timestamp, the local receive time, and the count of packets lost
-  immediately before it. From the RTSP source the presentation time is unwrapped
-  from the RTP clock, the RTP timestamp is the packet's, and the lost-packet
-  count comes from sequence-number tracking. The HTTP progressive source has no
-  RTP clock: it derives the presentation time from the running delivered-sample
-  count and reports the RTP timestamp and the lost-packet count as 0. The raw
-  UDP source mirrors whichever it resembles: `ModeRTP` carries the packet's RTP
-  timestamp and sequence-derived loss like the RTSP source, `ModePCM` derives
-  the presentation time from the delivered-sample count like the HTTP source.
+  raw RTP timestamp, the local receive time, the number of packets lost before
+  it, and the media time missing before it even when no packet was lost. How each
+  source produces them is in its package documentation.
   Per-track receive statistics are available through `Stats`: accepted packets,
   payload bytes (compressed audio) and wire bytes (network bandwidth), sequence
   gaps, duplicates, malformed drops, SSRC resets, the wall-clock time of the last

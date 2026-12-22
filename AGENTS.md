@@ -63,7 +63,8 @@ depacket/{aac,latm,opus,g711,g726,mp3,flac}   RTP payload to frames, one Depacke
 packet/{l16,opus,flac}                        Send-side inverses of the above (no RTP header or clock)
 
 internal/             adts, adtsframe, mp3, mp4 (framers/parsers); httpauth (Basic/Digest);
-                      mediatime (overflow-safe PTS math); urltarget (credential-safe URL handling);
+                      mediatime (overflow-safe PTS and media-gap math); opustoc (Opus packet length);
+                      urltarget (credential-safe URL handling);
                       testserver (scripted in-process RTSP and UDP servers, tests only)
 cmd/stream-doctor/    Diagnostic CLI, its own module (own go.mod, replace => ../..); release binaries
 rules/rules.go        gocritic ruleguard matchers (build tag `ruleguard`, lint-only)
@@ -71,7 +72,7 @@ tools/tools.go        Anchors lint-only deps for `go mod tidy`
 testdata/fixtures/    Scrubbed, committed protocol fixtures
 ```
 
-Frame production differs by source and consumers rely on it: RTSP and `udpsource` `ModeRTP` take PTS from the unwrapped RTP clock and report `SeqGap` from sequence tracking; `httpsource` and `ModePCM` derive PTS from the delivered-sample count and report RTPTime and SeqGap as 0; `hlssource` accumulates PTS from access-unit durations and reports dropped or `EXT-X-GAP` segments as `SeqGap`. Keep that consistent when touching a source.
+Frame production differs by source and consumers rely on it: RTSP and `udpsource` `ModeRTP` take PTS from the unwrapped RTP clock and report `SeqGap` from sequence tracking; `httpsource` and `ModePCM` derive PTS from the delivered-sample count and report RTPTime and SeqGap as 0; `hlssource` accumulates PTS from access-unit durations and reports dropped or `EXT-X-GAP` segments as `SeqGap`. `MediaGap` is measured from RTP timestamps for the codecs whose frame length the library works out (L16, G.711, G.726, Opus, MP3), and from the declared duration of `EXT-X-GAP` segments; everywhere else it is 0. Keep that consistent when touching a source.
 
 A depacketizer carries reassembly state for one RTP stream and is not safe for concurrent use. Depacketizers return raw access units plus relative tick offsets; the caller (pipeline) owns clocks, PTS and `Frame` construction.
 
@@ -113,7 +114,7 @@ Releases are tag-driven (`v*.*.*` triggers `release.yml`, which cross-builds str
 - Package docs are real documentation and are kept in sync with behaviour: each source's `doc.go` states its scope, terminal causes and what is out of scope. Update it, and the README Status section, whenever scope changes. Doc claims that are false for some transport or source are defects.
 - Deliberately coarse behaviour is documented where it is implemented (Receiver Reports carry no jitter or fraction-lost, only AAC-hbr among RFC 3640 modes, AAC PTS interpolation assumes 1024 samples per frame). Do not paper over these; either fix them or keep the note accurate.
 - Comments explain why (the protocol quirk, the failure being avoided), cite the RFC or spec section where one applies, and match the surrounding density.
-- Adding a codec touches: a `Codec*` variant in `codec.go`, `PayloadKindFor` in `format.go`, SDP mapping in `rtsp/sdp/codec.go`, a depacketizer under `depacket/`, delivery in `rtsp/pipeline.go` and `udpsource`, tests and a fuzz target, `stream-doctor` reporting, and the README coverage list.
+- Adding a codec touches: a `Codec*` variant in `codec.go`, `PayloadKindFor` in `format.go`, SDP mapping in `rtsp/sdp/codec.go`, a depacketizer under `depacket/`, delivery in `rtsp/pipeline.go` and `udpsource` (with the frame length for `MediaGap` if it can be worked out), tests and a fuzz target, `stream-doctor` reporting, and the README coverage list.
 - Adding a source means implementing `audiostream.Source`, a compile-time assertion for it (see `httpsource/source_assert_test.go`), the read-idle watchdog returning `ErrReadTimeout`, credential-stripped `Info`, and a note in `supervisor` docs if it has per-session state a consumer must know about.
 - Commits follow Conventional Commits with a scope: `feat(rtsp): ...`, `fix(hlssource): ...`, `chore: ...`.
 

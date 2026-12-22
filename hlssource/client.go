@@ -72,6 +72,9 @@ type Client struct {
 	lastSeq       uint64
 	mediaPTS      time.Duration
 	pendingSeqGap int
+	// pendingMediaGap is the declared duration of skipped EXT-X-GAP segments,
+	// attached to the next delivered frame like pendingSeqGap.
+	pendingMediaGap time.Duration
 	// pendingDisc carries a continuity break (a live-window drop, an explicit
 	// EXT-X-DISCONTINUITY, or a skipped EXT-X-GAP) to the next real segment, so
 	// the reset is not lost when the break lands on a gap segment the reader does
@@ -123,9 +126,10 @@ var _ audiostream.Source = (*Client)(nil)
 // MPEG-TS demuxer (tsDemux) and the fMP4/CMAF demuxer (fmp4Demux) satisfy it. A
 // call to demux processes one whole segment, delivering each AAC access unit to
 // onAU in order with its duration; discontinuity requests a continuity-domain
-// reset before the segment (a no-op for the self-contained fMP4 fragments). end
-// flushes any buffered trailing frame at true stream end, or when this demuxer is
-// retired mid-stream on an initialization-segment change. audioSpecificConfig
+// reset before the segment (a no-op for the self-contained fMP4 fragments), and
+// resetDomain does that reset on its own, flushing any buffered trailing frame. end
+// flushes that frame at true stream end, or when this demuxer is retired
+// mid-stream on an initialization-segment change. audioSpecificConfig
 // returns the resolved AAC configuration once known, by reference: it is the
 // demuxer's own slice, so a caller that hands it outside the package copies it
 // first. gapCount is the running count of lost or unparsable audio for THIS
@@ -133,6 +137,7 @@ var _ audiostream.Source = (*Client)(nil)
 // final count (see syncMalformed).
 type segmentDemuxer interface {
 	demux(seg []byte, discontinuity bool, onAU func(au []byte, dur time.Duration)) error
+	resetDomain(onAU func(au []byte, dur time.Duration))
 	end(onAU func(au []byte, dur time.Duration))
 	audioSpecificConfig() []byte
 	gapCount() uint64
@@ -646,6 +651,7 @@ func (c *Client) processNewSegments() bool {
 				gap = math.MaxInt
 			}
 			missed := int(gap)
+			c.breakDomain()
 			c.pendingSeqGap += missed
 			c.pendingDisc = true
 			if c.cfg.Logger != nil {
@@ -670,13 +676,29 @@ func (c *Client) processNewSegments() bool {
 	return delivered
 }
 
+// breakDomain ends the demuxer's continuity domain just before a loss is recorded.
+// The demuxer may still hold a frame back, waiting for a header to confirm it, and
+// that frame comes from before the loss: flushed later, it would carry the loss and
+// be timed after it. A loss that directly follows another finds nothing to flush.
+func (c *Client) breakDomain() {
+	if c.pendingDisc {
+		return
+	}
+	now := time.Now()
+	c.demux.resetDomain(func(au []byte, dur time.Duration) { c.deliverAU(au, dur, now) })
+	c.syncMalformed()
+}
+
 // processSegment downloads and demuxes one segment, delivering its access units.
 // disc resets the demux continuity domain before this segment. A gap segment
 // (EXT-X-GAP) is not fetched: the media clock advances by its declared duration
-// and the loss is signalled on the next delivered frame.
+// and the loss is signalled on the next delivered frame, as one segment in SeqGap
+// and as that duration in MediaGap.
 func (c *Client) processSegment(seg mediaSegment, disc bool) error {
 	if seg.gap {
-		c.mediaPTS += seg.duration
+		c.breakDomain()
+		c.mediaPTS = addSaturating(c.mediaPTS, seg.duration)
+		c.pendingMediaGap = addSaturating(c.pendingMediaGap, seg.duration)
 		c.pendingSeqGap++
 		return nil
 	}
@@ -819,20 +841,33 @@ func (c *Client) reinitFMP4(initURI string) error {
 	return nil
 }
 
+// addSaturating returns a + b for non-negative durations, held at the longest
+// Duration (292 years). A hostile playlist can pass that without a single fetch, by
+// declaring MaxSegmentsPerPlaylist gap segments of up to a day each.
+func addSaturating(a, b time.Duration) time.Duration {
+	if sum := a + b; sum >= 0 {
+		return sum
+	}
+	return math.MaxInt64
+}
+
 // deliverAU counts one access-unit delivery and hands it to OnFrame. PTS is the
 // running media time before this frame advances it, so the first frame is at PTS
 // 0 and successive PTSs increase by each frame's duration. Any accumulated loss
 // (a gap segment or a window drop) is reported as SeqGap on this frame, then
-// cleared. data aliases reader-owned memory and is valid only during the callback.
+// cleared; the declared duration of the gap segments is reported as MediaGap the
+// same way. data aliases reader-owned memory and is valid only during the callback.
 func (c *Client) deliverAU(data []byte, dur time.Duration, now time.Time) {
 	c.packets.Add(1)
 	c.payload.Add(uint64(len(data)))
 	pts := c.mediaPTS
 	if dur > 0 {
-		c.mediaPTS += dur
+		c.mediaPTS = addSaturating(c.mediaPTS, dur)
 	}
 	seqGap := c.pendingSeqGap
 	c.pendingSeqGap = 0
+	mediaGap := c.pendingMediaGap
+	c.pendingMediaGap = 0
 	if c.cfg.OnFrame == nil {
 		return
 	}
@@ -843,6 +878,7 @@ func (c *Client) deliverAU(data []byte, dur time.Duration, now time.Time) {
 		PTS:        pts,
 		ReceivedAt: now,
 		SeqGap:     seqGap,
+		MediaGap:   mediaGap,
 	})
 }
 

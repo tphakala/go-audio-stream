@@ -112,6 +112,7 @@ func (s *frameSink) onFrame(f audiostream.Frame) {
 			PTS:        f.PTS,
 			ReceivedAt: f.ReceivedAt,
 			SeqGap:     f.SeqGap,
+			MediaGap:   f.MediaGap,
 		})
 		s.bytes += len(f.Data)
 		return

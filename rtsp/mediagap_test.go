@@ -1,0 +1,123 @@
+package rtsp
+
+import (
+	"bytes"
+	"testing"
+	"time"
+
+	audiostream "github.com/tphakala/go-audio-stream"
+	"github.com/tphakala/go-audio-stream/rtsp/rtp"
+)
+
+// Every codec goes through the same script, from the SDP to the delivered frame:
+// a codec wired with the wrong frame length or unit reports a gap on a contiguous
+// stream, or a wrong length for a real one.
+func TestMediaGap(t *testing.T) {
+	t.Parallel()
+	// 128 kbps at 48 kHz, so that a frame is a whole number of 90 kHz ticks.
+	mp3At48k := append([]byte{0xFF, 0xFB, 0x94, 0x00}, make([]byte, 380)...)
+	mp3Two := mpaRTPPayload(0, bytes.Repeat(mp3At48k, 2))
+	opus20ms := []byte{0x78, 1, 2, 3}
+
+	for _, tc := range []struct {
+		name     string
+		media    string // attributes of the m= section, all on payload type 97
+		clock    uint32
+		ticks    uint32 // length of one packet
+		payload  []byte
+		rejected []byte // a payload the codec rejects, nil when it rejects none
+		frames   int    // per packet
+		measured bool
+	}{
+		{"L16 stereo", "a=rtpmap:97 L16/48000/2", 48000, 480, make([]byte, 4*480), make([]byte, 6), 1, true},
+		{"PCMA mono", "a=rtpmap:97 PCMA/8000", 8000, 160, make([]byte, 160), nil, 1, true},
+		{"PCMU stereo", "a=rtpmap:97 PCMU/8000/2", 8000, 160, make([]byte, 2*160), nil, 1, true},
+		{"G726-32", "a=rtpmap:97 G726-32/8000", 8000, 160, make([]byte, 80), nil, 1, true},
+		{"Opus", "a=rtpmap:97 opus/48000/2", 48000, 960, opus20ms, []byte{}, 1, true},
+		{"MP3", "a=rtpmap:97 MPA/90000", 90000, 2 * 2160, mp3Two, []byte{0}, 2, true},
+		{"AAC-hbr", "a=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=fmtp:97 mode=AAC-hbr;config=1408;sizelength=13;indexlength=3;indexdeltalength=3",
+			16000, 1024, buildAUHeaders([]byte{1, 2, 3, 4}), nil, 1, false},
+		{"FLAC", "a=rtpmap:97 FLAC/48000/2", 48000, 4096, []byte{0xff, 0xf8, 1, 2}, nil, 1, false},
+		{"unknown codec", "a=rtpmap:97 X-UNKNOWN/8000", 8000, 160, make([]byte, 160), nil, 1, false},
+		{"Opus on a 90 kHz clock", "a=rtpmap:97 opus/90000/2", 90000, 1800, opus20ms, nil, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dr, err := resolveTracks("rtsp://cam/s", &Response{
+				Body: []byte("v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=x\r\nt=0 0\r\nm=audio 0 RTP/AVP 97\r\n" + tc.media + "\r\n"),
+			}, nil)
+			if err != nil {
+				t.Fatalf("resolveTracks: %v", err)
+			}
+			tr := newTrack(0, dr.described[0], SetupOptions{}, 1, nil)
+			var got []audiostream.Frame
+			c := &Client{cfg: Config{OnFrame: func(f audiostream.Frame) { got = append(got, f) }}}
+
+			process := func(seq uint16, ts, ssrc uint32, payload []byte) {
+				got = got[:0]
+				c.process(tr, rtp.Packet{
+					Header:  rtp.Header{Version: 2, Marker: true, PayloadType: 97, SequenceNumber: seq, Timestamp: ts, SSRC: ssrc},
+					Payload: payload,
+				}, time.Unix(1, 0))
+			}
+			send := func(step string, seq uint16, ts, ssrc uint32, want time.Duration, wantSeqGap int) {
+				t.Helper()
+				process(seq, ts, ssrc, tc.payload)
+				if len(got) != tc.frames {
+					t.Fatalf("%s: delivered %d frames, want %d", step, len(got), tc.frames)
+				}
+				if !tc.measured {
+					want = 0
+				}
+				for i := range got {
+					if got[i].MediaGap != want || got[i].SeqGap != wantSeqGap {
+						t.Errorf("%s, frame %d: MediaGap = %v, SeqGap = %d, want %v and %d", step, i, got[i].MediaGap, got[i].SeqGap, want, wantSeqGap)
+					}
+					want, wantSeqGap = 0, 0 // only the first frame of a packet carries the gaps
+				}
+			}
+
+			ts := -tc.ticks // the second packet starts on the 32-bit wrap
+			send("first", 1, ts, 1, 0, 0)
+			ts += tc.ticks
+			send("contiguous across the wrap", 2, ts, 1, 0, 0)
+			ts += tc.ticks + tc.clock/2
+			send("500 ms dropped by the sender", 3, ts, 1, 500*time.Millisecond, 0)
+			send("the same packet again", 3, ts, 1, 0, 0)
+			ts += tc.ticks
+			send("contiguous after the duplicate", 4, ts, 1, 0, 0)
+
+			// The sender restarts its sequence numbers but not its timestamps. These
+			// frames are delivered, so the packet that catches up misses nothing.
+			for seq := range uint16(4) {
+				ts += tc.ticks
+				send("restarted sequence numbers", seq+1, ts, 1, 0, 0)
+			}
+
+			packet := time.Duration(tc.ticks) * time.Second / time.Duration(tc.clock)
+			// The span of a packet that delivered nothing is missing, whether its
+			// payload was rejected or the sender never sent it.
+			ts += tc.ticks
+			seq := uint16(5)
+			if tc.rejected != nil {
+				process(seq, ts, 1, tc.rejected)
+				if len(got) != 0 {
+					t.Fatalf("rejected payload delivered %d frames, want 0", len(got))
+				}
+				seq++
+			}
+			ts += tc.ticks
+			send("after a packet without a frame", seq, ts, 1, packet, 0)
+			seq += 2
+			ts += 2 * tc.ticks
+			send("after a lost packet", seq, ts, 1, packet, 1)
+
+			ts += 3 * tc.clock
+			send("new SSRC", 100, ts, 2, 0, 0)
+			// Only a hole tells whether measuring moved on to the new source: against
+			// the old position its frames just look early.
+			ts += tc.ticks + tc.clock/2
+			send("500 ms dropped after the new SSRC", 101, ts, 2, 500*time.Millisecond, 0)
+		})
+	}
+}

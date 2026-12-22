@@ -55,7 +55,7 @@ func singleFrameCases() []singleFrameCase {
 		return tr
 	}
 	l16 := newTrackFor(deliverL16, 48000, 0)
-	l16.l16FrameSize = 2
+	l16.pcmFrameSize = 2
 
 	ts := uint32(480)
 	return []singleFrameCase{

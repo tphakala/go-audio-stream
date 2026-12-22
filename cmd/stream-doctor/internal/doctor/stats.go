@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"math"
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
@@ -45,6 +46,14 @@ type CaptureStats struct {
 	// MaxGap is the largest single sequence-number gap observed across
 	// frames.
 	MaxGap int
+	// MediaGaps is the number of frames with media missing before them (from the
+	// library Frame.MediaGap), MediaGapTotal the time missing in all and
+	// MediaGapMax the longest single gap. They count a sender that skips media
+	// without losing a packet, Opus DTX included. A gap before nearly every frame
+	// points at a sender that declares the wrong clock rate or channel count.
+	MediaGaps     int
+	MediaGapTotal time.Duration
+	MediaGapMax   time.Duration
 	// LossRatio is Lost / (Packets + Lost); 0 when the denominator is 0.
 	LossRatio float64
 	// Bitrate is Bytes*8 / Elapsed seconds, in bit/s.
@@ -109,6 +118,15 @@ func computeStats(frames []CapturedFrame, lib *audiostream.TrackStats, clockRate
 	for _, f := range frames {
 		if f.SeqGap > stats.MaxGap {
 			stats.MaxGap = f.SeqGap
+		}
+		if f.MediaGap > 0 {
+			stats.MediaGaps++
+			stats.MediaGapMax = max(stats.MediaGapMax, f.MediaGap)
+			stats.MediaGapTotal += f.MediaGap
+			if stats.MediaGapTotal < 0 {
+				// The gaps are the peer's claims, so their sum can wrap.
+				stats.MediaGapTotal = math.MaxInt64
+			}
 		}
 	}
 

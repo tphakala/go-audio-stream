@@ -27,4 +27,26 @@ type Frame struct {
 	// SeqGap is the number of RTP packets lost immediately before
 	// this frame, derived from sequence number tracking.
 	SeqGap int
+	// MediaGap is the media time missing immediately before this frame on the
+	// sender's own timeline, also when no packet was lost. It says that there is
+	// no media for this span, not that media was lost: Opus discontinuous
+	// transmission (DTX) produces the same value during silence. Fill the span
+	// with silence and do not count it as loss. Lost packets normally show up in
+	// both SeqGap and MediaGap, so do not add the two together.
+	//
+	// It is measured against all the media delivered so far, repeated packets
+	// aside, and not against the previous frame alone. A consumer that inserts
+	// MediaGap of silence before each frame therefore stays aligned with the
+	// sender even when its timestamps jitter. In return, a gap that follows
+	// overlapping timestamps is reported short by the overlap, normally at most
+	// about half a second.
+	//
+	// It is never negative. 0 means that nothing is missing or that the gap was
+	// not measured: not every source and codec can tell, and the package
+	// documentation of each source lists what it measures.
+	//
+	// The value comes from the peer and can be hours long, so bound it before
+	// allocating. A sender that declares the wrong clock rate or channel count
+	// makes it wrong, possibly on every frame.
+	MediaGap time.Duration
 }

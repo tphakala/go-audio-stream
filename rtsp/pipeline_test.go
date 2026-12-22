@@ -576,8 +576,8 @@ func TestDeliverL16StereoWholeFrames(t *testing.T) {
 	if tr.kind != deliverL16 {
 		t.Fatalf("kind = %d, want deliverL16", tr.kind)
 	}
-	if tr.l16FrameSize != 4 {
-		t.Fatalf("l16FrameSize = %d, want 4 for stereo", tr.l16FrameSize)
+	if tr.pcmFrameSize != 4 {
+		t.Fatalf("pcmFrameSize = %d, want 4 for stereo", tr.pcmFrameSize)
 	}
 
 	// 6 bytes = 1.5 stereo frames: rejected as malformed, no frame.
@@ -1235,6 +1235,9 @@ func TestZeroAllocSteadyStateDelivery(t *testing.T) {
 	l16Tr.baseSet.Store(true)
 	l16Pkt := rtp.Packet{Header: rtp.Header{Timestamp: 0}, Payload: make([]byte, 320)}
 
+	mp3Tr := newMP3Track()
+	mp3Pkt := rtp.Packet{Header: rtp.Header{Timestamp: 0}, Payload: mpaRTPPayload(0, mp3Frame())}
+
 	cases := []struct {
 		name string
 		tr   *track
@@ -1251,6 +1254,7 @@ func TestZeroAllocSteadyStateDelivery(t *testing.T) {
 		{name: "g711", tr: g711Tr, pkt: g711Pkt, maxAlloc: 0},
 		{name: "raw", tr: rawTr, pkt: rawPkt, maxAlloc: 0},
 		{name: "l16", tr: l16Tr, pkt: l16Pkt, maxAlloc: 0},
+		{name: "mp3", tr: mp3Tr, pkt: mp3Pkt, maxAlloc: 0},
 	}
 	for _, tc := range cases {
 		tc.tr.deliver(tc.pkt, rtp.Update{Timestamp: 0}, now, noop) // pre-warm reusable buffers
