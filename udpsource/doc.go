@@ -35,9 +35,10 @@
 // PayloadKindFor) let a consumer treat frames uniformly across sources.
 //
 // A read-idle watchdog (Config.ReadIdle) ends the stream with
-// audiostream.ErrReadTimeout when no accepted datagram arrives within the
-// window; it is implemented with a per-read socket deadline, so there is no
-// separate watchdog goroutine. An optional Config.SourceIP restricts accepted
+// audiostream.ErrReadTimeout when no accepted datagram arrives on
+// Config.ListenAddr within the window; RTCP on a separate port does not count. It
+// is implemented with a per-read socket deadline, so there is no separate
+// watchdog goroutine. An optional Config.SourceIP restricts accepted
 // datagrams to one sender IP, and traffic from any other address does not keep
 // the stream alive; by default any sender on the bound port is accepted.
 //

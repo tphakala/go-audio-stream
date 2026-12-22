@@ -17,8 +17,8 @@ import (
 const handling = -1
 
 // Clock records when the current wait for the peer began. Call Start before the
-// first use and before sharing the Clock; everything else is safe from any
-// goroutine and allocates nothing.
+// first use and before sharing the Clock. Every other method is safe from any
+// goroutine, and only Expired allocates, one timer for each call.
 type Clock struct {
 	// origin keeps the monotonic reading a bare UnixNano would lose; since is the
 	// time after origin, so an atomic can carry it.
