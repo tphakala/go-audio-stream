@@ -2,6 +2,7 @@ package adtsframe
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 	"time"
 
@@ -195,6 +196,51 @@ func TestStreamBuffersAcrossFeeds(t *testing.T) {
 		if !bytes.Equal(got[i], aus[i]) {
 			t.Errorf("AU %d mismatch under cross-feed buffering", i)
 		}
+	}
+}
+
+// A frame was received with the feed that completed it, not with the one that
+// confirmed it.
+func TestReceivedAt(t *testing.T) {
+	a, _ := adtsFrame(1, 40)
+	b, _ := adtsFrame(2, 40)
+	for _, tc := range []struct {
+		name  string
+		feeds [][]byte // the i-th is received at second i
+		eof   bool
+		want  []int64
+	}{
+		{"confirmed by the next feed", [][]byte{a, slices.Concat(b, a[:adts.MinHeaderLen])}, false, []int64{0, 1}},
+		{"confirmed two feeds later", [][]byte{a, b[:3], b[3:]}, true, []int64{0, 2}},
+		{"completed by the next feed", [][]byte{a[:20], slices.Concat(a[20:], b)}, true, []int64{1, 1}},
+		{"held back until the end", [][]byte{a}, true, []int64{0}},
+		// Garbage follows the held frame, so it was a false sync.
+		{"a false sync held back", [][]byte{a, slices.Concat(make([]byte, adts.MinHeaderLen), b)}, true, []int64{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStream(0)
+			var got []int64
+			drain := func() {
+				for {
+					if _, _, ok := s.NextFrame(); !ok {
+						return
+					}
+					got = append(got, s.ReceivedAt().Unix())
+				}
+			}
+			for i, p := range tc.feeds {
+				s.FeedAt(p, time.Unix(int64(i), 0))
+				drain()
+				s.Compact()
+			}
+			if tc.eof {
+				s.SetEOF()
+				drain()
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("frames received at %v s, want %v s", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -23,7 +23,7 @@ func FuzzFMP4Demux(f *testing.F) {
 			t.Fatalf("newFMP4Demux on the fixed init: %v", err)
 		}
 		delivered := 0
-		_ = d.demux(frag, false, func(au []byte, dur time.Duration) {
+		_ = d.demux(frag, time.Time{}, false, func(au []byte, dur time.Duration, _ time.Time) {
 			delivered++
 			if delivered > len(frag)+16 {
 				t.Fatal("demux delivered more samples than the input can hold")
@@ -35,6 +35,6 @@ func FuzzFMP4Demux(f *testing.F) {
 				t.Fatalf("demux delivered a negative duration %v", dur)
 			}
 		})
-		d.end(func([]byte, time.Duration) {})
+		d.end(func([]byte, time.Duration, time.Time) {})
 	})
 }

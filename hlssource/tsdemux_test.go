@@ -12,7 +12,7 @@ import (
 func collectAUs(t *testing.T, d *tsDemux, seg []byte, discontinuity bool) [][]byte {
 	t.Helper()
 	var got [][]byte
-	if err := d.demux(seg, discontinuity, func(au []byte, _ time.Duration) {
+	if err := d.demux(seg, time.Time{}, discontinuity, func(au []byte, _ time.Duration, _ time.Time) {
 		got = append(got, bytes.Clone(au))
 	}); err != nil {
 		t.Fatalf("demux: %v", err)
@@ -25,7 +25,7 @@ func TestTSDemuxDeliversAccessUnitsAndASC(t *testing.T) {
 	seg := buildTSSegment(stream, 0x1000, 0x0100)
 	d := newTSDemux()
 	got := collectAUs(t, d, seg, false)
-	d.end(func(au []byte, _ time.Duration) {
+	d.end(func(au []byte, _ time.Duration, _ time.Time) {
 		got = append(got, bytes.Clone(au))
 	})
 	if len(got) != len(aus) {
@@ -46,10 +46,10 @@ func TestTSDemuxFrameDuration(t *testing.T) {
 	seg := buildTSSegment(stream, 0x1000, 0x0100)
 	d := newTSDemux()
 	var dur time.Duration
-	if err := d.demux(seg, false, func(_ []byte, du time.Duration) { dur = du }); err != nil {
+	if err := d.demux(seg, time.Time{}, false, func(_ []byte, du time.Duration, _ time.Time) { dur = du }); err != nil {
 		t.Fatalf("demux: %v", err)
 	}
-	d.end(func(_ []byte, du time.Duration) {
+	d.end(func(_ []byte, du time.Duration, _ time.Time) {
 		if du > 0 {
 			dur = du
 		}
@@ -71,7 +71,7 @@ func TestTSDemuxSplitAcrossSegments(t *testing.T) {
 	d := newTSDemux()
 	got := collectAUs(t, d, full[:half], false)
 	got = append(got, collectAUs(t, d, full[half:], false)...)
-	d.end(func(au []byte, _ time.Duration) { got = append(got, bytes.Clone(au)) })
+	d.end(func(au []byte, _ time.Duration, _ time.Time) { got = append(got, bytes.Clone(au)) })
 	if len(got) != len(aus) {
 		t.Fatalf("delivered %d AUs across the split, want %d", len(got), len(aus))
 	}
@@ -89,7 +89,7 @@ func TestTSDemuxAdaptationFieldSkipped(t *testing.T) {
 	seg := buildTSSegment(stream, 0x1000, 0x0100)
 	d := newTSDemux()
 	got := collectAUs(t, d, seg, false)
-	d.end(func(au []byte, _ time.Duration) { got = append(got, bytes.Clone(au)) })
+	d.end(func(au []byte, _ time.Duration, _ time.Time) { got = append(got, bytes.Clone(au)) })
 	if len(got) != len(aus) {
 		t.Fatalf("delivered %d AUs, want %d", len(got), len(aus))
 	}
@@ -101,7 +101,7 @@ func TestTSDemuxResyncsPastLeadingGarbage(t *testing.T) {
 	garbled := append([]byte{0x00, 0x11, 0x22, 0x47, 0x99}, seg...)
 	d := newTSDemux()
 	got := collectAUs(t, d, garbled, false)
-	d.end(func(au []byte, _ time.Duration) { got = append(got, bytes.Clone(au)) })
+	d.end(func(au []byte, _ time.Duration, _ time.Time) { got = append(got, bytes.Clone(au)) })
 	if len(got) != len(aus) {
 		t.Fatalf("delivered %d AUs after leading garbage, want %d", len(got), len(aus))
 	}
@@ -109,7 +109,7 @@ func TestTSDemuxResyncsPastLeadingGarbage(t *testing.T) {
 
 func TestTSDemuxNoSyncIsMalformed(t *testing.T) {
 	d := newTSDemux()
-	err := d.demux(make([]byte, 200), false, func([]byte, time.Duration) {})
+	err := d.demux(make([]byte, 200), time.Time{}, false, func([]byte, time.Duration, time.Time) {})
 	if !errors.Is(err, ErrMalformedSegment) {
 		t.Errorf("no-sync segment = %v, want ErrMalformedSegment", err)
 	}
@@ -119,7 +119,7 @@ func TestTSDemuxNonAACIsUnsupportedCodec(t *testing.T) {
 	stream, _ := adtsStream(1, 40)
 	seg := buildTSSegmentType(stream, 0x1000, 0x0100, streamTypeMP3a)
 	d := newTSDemux()
-	err := d.demux(seg, false, func([]byte, time.Duration) {})
+	err := d.demux(seg, time.Time{}, false, func([]byte, time.Duration, time.Time) {})
 	if !errors.Is(err, ErrUnsupportedCodec) {
 		t.Errorf("MP3 stream_type = %v, want ErrUnsupportedCodec", err)
 	}
@@ -131,7 +131,7 @@ func TestTSDemuxVideoOnlyYieldsNoAudio(t *testing.T) {
 	stream, _ := adtsStream(1, 40)
 	seg := buildTSSegmentType(stream, 0x1000, 0x0100, 0x1B)
 	d := newTSDemux()
-	if err := d.demux(seg, false, func([]byte, time.Duration) {}); err != nil {
+	if err := d.demux(seg, time.Time{}, false, func([]byte, time.Duration, time.Time) {}); err != nil {
 		t.Fatalf("video-only demux errored: %v", err)
 	}
 	if d.audioSpecificConfig() != nil {
@@ -145,7 +145,7 @@ func TestTSDemuxScrambledIsUnsupported(t *testing.T) {
 	// Set transport_scrambling_control on the first audio packet (after PAT+PMT).
 	seg[2*tsPacketLen+3] |= 0x40
 	d := newTSDemux()
-	err := d.demux(seg, false, func([]byte, time.Duration) {})
+	err := d.demux(seg, time.Time{}, false, func([]byte, time.Duration, time.Time) {})
 	if !errors.Is(err, ErrUnsupportedPlaylist) {
 		t.Errorf("scrambled packet = %v, want ErrUnsupportedPlaylist", err)
 	}
@@ -160,7 +160,7 @@ func TestTSDemuxPMTSpansPackets(t *testing.T) {
 	seg = append(seg, tsPESPackets(0x0100, buildPES(stream))...)
 	d := newTSDemux()
 	got := collectAUs(t, d, seg, false)
-	d.end(func(au []byte, _ time.Duration) { got = append(got, bytes.Clone(au)) })
+	d.end(func(au []byte, _ time.Duration, _ time.Time) { got = append(got, bytes.Clone(au)) })
 	if len(got) != len(aus) {
 		t.Fatalf("delivered %d AUs with a multi-packet PMT, want %d", len(got), len(aus))
 	}
@@ -182,7 +182,7 @@ func TestTSDemuxPESHeaderSpansPackets(t *testing.T) {
 	seg = append(seg, tsPESPackets(0x0100, pes)...)
 	d := newTSDemux()
 	got := collectAUs(t, d, seg, false)
-	d.end(func(au []byte, _ time.Duration) { got = append(got, bytes.Clone(au)) })
+	d.end(func(au []byte, _ time.Duration, _ time.Time) { got = append(got, bytes.Clone(au)) })
 	if len(got) != len(aus) {
 		t.Fatalf("delivered %d AUs with a spanning PES header, want %d", len(got), len(aus))
 	}
@@ -219,7 +219,7 @@ func TestTSDemuxGapCountAccumulatesAcrossReset(t *testing.T) {
 func TestTSDemuxResetAllocatesNothing(t *testing.T) {
 	d := newTSDemux()
 	allocs := testing.AllocsPerRun(100, func() {
-		d.resetDomain(func([]byte, time.Duration) { t.Error("an empty demuxer delivered a frame") })
+		d.resetDomain(func([]byte, time.Duration, time.Time) { t.Error("an empty demuxer delivered a frame") })
 	})
 	if allocs != 0 {
 		t.Errorf("a reset allocates %v times, want 0", allocs)
@@ -238,7 +238,7 @@ func TestTSDemuxDropsPESWithBadStartCode(t *testing.T) {
 	seg[2*tsPacketLen+6] = 0xFF
 	d := newTSDemux()
 	got := collectAUs(t, d, seg, false)
-	d.end(func(au []byte, _ time.Duration) { got = append(got, au) })
+	d.end(func(au []byte, _ time.Duration, _ time.Time) { got = append(got, au) })
 	if len(got) != 0 {
 		t.Errorf("delivered %d AUs from a PES with a broken start code, want 0", len(got))
 	}
@@ -254,7 +254,7 @@ func TestTSDemuxDiscontinuityResetsAndFlushes(t *testing.T) {
 	d := newTSDemux()
 	got := collectAUs(t, d, seg1, false)
 	got = append(got, collectAUs(t, d, seg2, true)...) // discontinuity before seg2
-	d.end(func(au []byte, _ time.Duration) { got = append(got, bytes.Clone(au)) })
+	d.end(func(au []byte, _ time.Duration, _ time.Time) { got = append(got, bytes.Clone(au)) })
 	want := append(slices.Clone(au1), au2...)
 	if len(got) != len(want) {
 		t.Fatalf("delivered %d AUs across a discontinuity, want %d", len(got), len(want))
@@ -310,7 +310,7 @@ func TestTSDemuxContinuityCounterGapCountsLoss(t *testing.T) {
 	clean := tsSegmentCC(stream, 0x1000, 0x0100, -1, -1)
 	dc := newTSDemux()
 	gotClean := collectAUs(t, dc, clean, false)
-	dc.end(func(au []byte, _ time.Duration) { gotClean = append(gotClean, bytes.Clone(au)) })
+	dc.end(func(au []byte, _ time.Duration, _ time.Time) { gotClean = append(gotClean, bytes.Clone(au)) })
 	if len(gotClean) != len(aus) {
 		t.Fatalf("clean segment delivered %d AUs, want %d", len(gotClean), len(aus))
 	}
@@ -321,7 +321,7 @@ func TestTSDemuxContinuityCounterGapCountsLoss(t *testing.T) {
 	gapped := tsSegmentCC(stream, 0x1000, 0x0100, 2, -1)
 	dg := newTSDemux()
 	gotGapped := collectAUs(t, dg, gapped, false)
-	dg.end(func(au []byte, _ time.Duration) { gotGapped = append(gotGapped, bytes.Clone(au)) })
+	dg.end(func(au []byte, _ time.Duration, _ time.Time) { gotGapped = append(gotGapped, bytes.Clone(au)) })
 	if len(gotGapped) == 0 {
 		t.Fatal("gapped segment delivered no AUs; the framer should resync and keep delivering")
 	}
@@ -367,14 +367,14 @@ func TestTSDemuxDuplicateContinuityCounterIsDropped(t *testing.T) {
 
 	dc := newTSDemux()
 	cleanAUs := collectAUs(t, dc, assemble(-1), false)
-	dc.end(func(au []byte, _ time.Duration) { cleanAUs = append(cleanAUs, bytes.Clone(au)) })
+	dc.end(func(au []byte, _ time.Duration, _ time.Time) { cleanAUs = append(cleanAUs, bytes.Clone(au)) })
 	if dc.gapCount() != 0 {
 		t.Fatalf("clean segment gapCount = %d, want 0", dc.gapCount())
 	}
 
 	dd := newTSDemux()
 	dupAUs := collectAUs(t, dd, assemble(2), false)
-	dd.end(func(au []byte, _ time.Duration) { dupAUs = append(dupAUs, bytes.Clone(au)) })
+	dd.end(func(au []byte, _ time.Duration, _ time.Time) { dupAUs = append(dupAUs, bytes.Clone(au)) })
 	if dd.gapCount() != 0 {
 		t.Errorf("duplicate-packet segment gapCount = %d, want 0 (a duplicate is not a loss)", dd.gapCount())
 	}
@@ -440,11 +440,11 @@ func TestTSDemuxAdaptationOnlyDiscontinuityIndicatorSuppressesLossCount(t *testi
 
 	dAnnounced := newTSDemux()
 	_ = collectAUs(t, dAnnounced, build(true), false)
-	dAnnounced.end(func([]byte, time.Duration) {})
+	dAnnounced.end(func([]byte, time.Duration, time.Time) {})
 
 	dBare := newTSDemux()
 	_ = collectAUs(t, dBare, build(false), false)
-	dBare.end(func([]byte, time.Duration) {})
+	dBare.end(func([]byte, time.Duration, time.Time) {})
 
 	if got, want := dAnnounced.gapCount(), dBare.gapCount()-1; got != want {
 		t.Errorf("adaptation-only announced-discontinuity gapCount = %d, want %d (one fewer than the bare drop %d)",
@@ -463,12 +463,12 @@ func TestTSDemuxDiscontinuityIndicatorSuppressesLossCount(t *testing.T) {
 	gapOnly := tsSegmentCC(stream, 0x1000, 0x0100, 2, -1)
 	dGap := newTSDemux()
 	_ = collectAUs(t, dGap, gapOnly, false)
-	dGap.end(func([]byte, time.Duration) {})
+	dGap.end(func([]byte, time.Duration, time.Time) {})
 
 	gapWithDisc := tsSegmentCC(stream, 0x1000, 0x0100, 2, 2)
 	dDisc := newTSDemux()
 	_ = collectAUs(t, dDisc, gapWithDisc, false)
-	dDisc.end(func([]byte, time.Duration) {})
+	dDisc.end(func([]byte, time.Duration, time.Time) {})
 
 	if got, want := dDisc.gapCount(), dGap.gapCount()-1; got != want {
 		t.Errorf("gapCount with discontinuity_indicator = %d, want %d (one fewer than the bare-hole %d)",

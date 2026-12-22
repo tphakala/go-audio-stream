@@ -466,8 +466,9 @@ func (c *Client) Format() audiostream.AudioFormat {
 
 // Wait blocks until the stream ends and returns the terminal cause: ErrStreamEnded
 // on an orderly end, audiostream.ErrClosed after Close, ctx.Err() if ctx
-// cancels first, audiostream.ErrReadTimeout on watchdog expiry, or
-// ErrConnectionClosed (wrapping the cause) on connection loss. The first cause
+// cancels first, audiostream.ErrReadTimeout on watchdog expiry,
+// ErrConnectionClosed (wrapping the cause) on connection loss, or
+// audiostream.ErrCallbackExit when OnFrame called runtime.Goexit. The first cause
 // wins. After Wait returns, OnFrame will not be called again. Do not call Wait
 // from inside OnFrame; it deadlocks.
 func (c *Client) Wait(ctx context.Context) error {
@@ -559,9 +560,14 @@ func (c *Client) termError() error {
 // the loop (an OnFrame callback, above all) into shutdown, so such a panic
 // becomes a clean stream end rather than a process crash. When the loop ends it
 // performs the terminal teardown and, as its final act, closes done.
+//
+// ErrCallbackExit is recorded without a condition, because recover cannot see
+// runtime.Goexit. Every other end of the loop has recorded its cause by then, and
+// the first cause wins.
 func (c *Client) reader() {
 	defer close(c.done)
 	defer c.teardown()
+	defer c.initiateShutdown(audiostream.ErrCallbackExit)
 	defer c.recoverReader()
 	c.readLoop()
 }
@@ -687,11 +693,8 @@ func (c *Client) emitFrame(data []byte, pts time.Duration, now time.Time) {
 		return
 	}
 	// The watchdog runs on its own goroutine, so without this it would take a
-	// callback longer than ReadIdle for a silent peer. The wait resumes in a defer
-	// because a callback can end this goroutine (runtime.Goexit), and then only
-	// the watchdog is left to end the source.
+	// callback longer than ReadIdle for a silent peer.
 	c.idle.Handling()
-	defer c.idle.Waiting()
 	c.cfg.OnFrame(audiostream.Frame{
 		TrackID:    0,
 		Data:       data,
@@ -700,6 +703,7 @@ func (c *Client) emitFrame(data []byte, pts time.Duration, now time.Time) {
 		ReceivedAt: now,
 		SeqGap:     0,
 	})
+	c.idle.Waiting()
 }
 
 // byteSwap writes the little-endian image of a big-endian s16 buffer into

@@ -503,8 +503,9 @@ func (c *Client) Close() error {
 // common causes are audiostream.ErrClosed after Close, ctx.Err() if ctx
 // cancels first, ErrServerTeardown on a server TEARDOWN,
 // audiostream.ErrReadTimeout on watchdog expiry, ErrRequestTimeout when a
-// request went unanswered, and ErrConnectionClosed (wrapping the cause) on
-// connection loss. The list is not exhaustive: a framing or marshalling
+// request went unanswered, ErrConnectionClosed (wrapping the cause) on
+// connection loss, and audiostream.ErrCallbackExit when a callback ended its
+// goroutine with runtime.Goexit. The list is not exhaustive: a framing or marshalling
 // failure surfaces the wire layer's own error. After Wait returns, OnFrame
 // will not be called again.
 func (c *Client) Wait(ctx context.Context) error {
@@ -557,7 +558,7 @@ func (c *Client) Stats() audiostream.Stats {
 		// nil check is load-bearing. Loading before the CapturedAt stamp below
 		// keeps CapturedAt at least every surfaced ReceivedAt, so the report age
 		// CapturedAt.Sub(SenderClock.ReceivedAt) is non-negative.
-		if sc := tr.srClock.Load(); sc != nil {
+		if sc := tr.reception().clock; sc != nil {
 			ts.SenderClock = *sc // value copy: the snapshot never aliases internal state.
 		}
 		m[tr.id] = ts

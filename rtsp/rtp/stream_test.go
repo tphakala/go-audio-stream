@@ -1,6 +1,7 @@
 package rtp_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
@@ -104,5 +105,65 @@ func TestObserveBackwardTimestampBeforeStreamStartClampsToZero(t *testing.T) {
 	}
 	if got.Timestamp > 1<<32 {
 		t.Errorf("Timestamp = %d underflowed past the 32-bit range", got.Timestamp)
+	}
+}
+
+// A stamp before the start of the timeline is reported as 0. One bad stamp, also
+// on every packet of a fragmented unit, costs nothing after that, and a clock that
+// stepped back for good goes on from there with the sender's own spacing.
+func TestObserveStampBeforeStreamStart(t *testing.T) {
+	t.Parallel()
+	type pkt struct {
+		seq  uint16
+		ts   int64
+		ssrc uint32
+	}
+	for _, tc := range []struct {
+		name string
+		pkts []pkt
+		want []uint64
+	}{
+		{
+			"one bad stamp",
+			[]pkt{{1, 3880, 7}, {2, 4840, 7}, {3, -2000, 7}, {4, 5800, 7}, {5, 6760, 7}},
+			[]uint64{3880, 4840, 0, 5800, 6760},
+		},
+		{
+			"the same bad stamp on three packets",
+			[]pkt{{1, 4840, 7}, {2, -2000, 7}, {3, -2000, 7}, {4, -2000, 7}, {5, 5800, 7}},
+			[]uint64{4840, 0, 0, 0, 5800},
+		},
+		{
+			"followed by an earlier one",
+			[]pkt{{1, 4840, 7}, {2, -2000, 7}, {3, -3000, 7}, {4, 5800, 7}},
+			[]uint64{4840, 0, 0, 5800},
+		},
+		{
+			"a permanent step",
+			[]pkt{{1, 4840, 7}, {2, -2000, 7}, {3, -1040, 7}, {4, -80, 7}, {5, 880, 7}},
+			[]uint64{4840, 0, 960, 1920, 2880},
+		},
+		{
+			"a late packet does not confirm a step",
+			[]pkt{{2, 4840, 7}, {3, -2000, 7}, {1, -1040, 7}, {4, 5800, 7}},
+			[]uint64{4840, 0, 0, 5800},
+		},
+		{
+			"a new source starts afresh",
+			[]pkt{{1, 4840, 7}, {2, -2000, 7}, {1, 1000, 8}, {2, -1040, 8}, {3, 1960, 8}},
+			[]uint64{4840, 0, 1000, 0, 1960},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var s rtp.Stream
+			got := make([]uint64, 0, len(tc.pkts))
+			for _, p := range tc.pkts {
+				got = append(got, s.Observe(hdr(p.seq, uint32(p.ts), p.ssrc)).Timestamp)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("Timestamp = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

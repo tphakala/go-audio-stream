@@ -14,7 +14,7 @@ import (
 func collectFMP4(t *testing.T, d *fmp4Demux, frag []byte) [][]byte {
 	t.Helper()
 	var got [][]byte
-	if err := d.demux(frag, false, func(au []byte, _ time.Duration) {
+	if err := d.demux(frag, time.Time{}, false, func(au []byte, _ time.Duration, _ time.Time) {
 		got = append(got, bytes.Clone(au))
 	}); err != nil {
 		t.Fatalf("demux: %v", err)
@@ -45,7 +45,7 @@ func TestFMP4DemuxDeliversSamplesAndDurations(t *testing.T) {
 	frag := buildFragment(1, samples, 1024)
 	var durs []time.Duration
 	got := [][]byte{}
-	if err := d.demux(frag, false, func(au []byte, dur time.Duration) {
+	if err := d.demux(frag, time.Time{}, false, func(au []byte, dur time.Duration, _ time.Time) {
 		got = append(got, bytes.Clone(au))
 		durs = append(durs, dur)
 	}); err != nil {
@@ -68,7 +68,7 @@ func TestFMP4DemuxDeliversSamplesAndDurations(t *testing.T) {
 	}
 	// end() is a no-op; it must deliver nothing.
 	extra := 0
-	d.end(func([]byte, time.Duration) { extra++ })
+	d.end(func([]byte, time.Duration, time.Time) { extra++ })
 	if extra != 0 {
 		t.Errorf("end() delivered %d frames, want 0 (fMP4 end is a no-op)", extra)
 	}
@@ -128,7 +128,7 @@ func TestFMP4DemuxShortMdatCountsGap(t *testing.T) {
 	// Truncate the mdat payload so the declared 30-byte sample overruns.
 	frag = frag[:len(frag)-20]
 	before := d.gapCount()
-	if err := d.demux(frag, false, func([]byte, time.Duration) {}); err != nil {
+	if err := d.demux(frag, time.Time{}, false, func([]byte, time.Duration, time.Time) {}); err != nil {
 		t.Fatalf("demux returned a fatal error on a short mdat: %v", err)
 	}
 	if d.gapCount() <= before {

@@ -417,6 +417,33 @@ func TestUDPSlowCallback(t *testing.T) {
 	h.stop()
 }
 
+// A callback that ends the receive goroutine, as t.FailNow in a consumer's test
+// does, ends the session and does not just silence the track.
+func TestUDPGoexitInCallbackEndsSession(t *testing.T) {
+	h := newRecvHarness(t, harnessOpts{})
+	h.c.cfg.OnFrame = func(audiostream.Frame) { runtime.Goexit() }
+	h.start()
+	h.sendRTP(buildTestRTP(96, 1, 1, 0xABCD, []byte{1}))
+	h.c.udpWG.Wait()
+	if err := h.c.termError(); !errors.Is(err, audiostream.ErrCallbackExit) {
+		t.Errorf("termErr = %v, want ErrCallbackExit", err)
+	}
+	h.cleanup()
+}
+
+// The RTCP receiver runs no callback and its end is not the session's: a failed
+// read there must not be taken for a callback that ended its goroutine.
+func TestUDPRTCPReadErrorKeepsSession(t *testing.T) {
+	h := newRecvHarness(t, harnessOpts{})
+	h.startRTCP()
+	_ = h.m.rtcpConn.Close()
+	h.c.udpWG.Wait()
+	if err := h.c.termError(); err != nil {
+		t.Errorf("termErr = %v, want none", err)
+	}
+	h.stop()
+}
+
 // The media watchdog anchors to the last accepted-from-peer datagram, not to
 // wall clock at each read, so foreign-source traffic cannot hold a dead session
 // open while accepted traffic keeps it alive.

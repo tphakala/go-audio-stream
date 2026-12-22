@@ -2,6 +2,7 @@ package udpsource
 
 import (
 	"bytes"
+	"math"
 	"testing"
 	"time"
 
@@ -305,6 +306,22 @@ func TestDeliverRTPSingleFrameMalformedRetains(t *testing.T) {
 	}
 	if c.pendingGap != 0 {
 		t.Errorf("pendingGap = %d after drain, want 0", c.pendingGap)
+	}
+}
+
+// TestPendingGapSaturates covers a stranded gap past what an int holds, which a
+// hostile sender reaches on a 32-bit build: it is reported as the largest SeqGap
+// and does not wrap.
+func TestPendingGapSaturates(t *testing.T) {
+	got := 0
+	c := &Client{
+		kind: kindOpus, pendingGap: math.MaxInt,
+		cfg: Config{ClockRate: 48000, OnFrame: func(f audiostream.Frame) { got = f.SeqGap }},
+	}
+	c.deliverRTP(rtp.Packet{}, rtp.Update{Gap: 10}, time.Unix(1, 0)) // malformed, delivers no frame
+	c.deliverRTP(rtp.Packet{Payload: []byte{0x78}}, rtp.Update{}, time.Unix(1, 0))
+	if got != math.MaxInt {
+		t.Errorf("SeqGap = %d, want %d", got, math.MaxInt)
 	}
 }
 

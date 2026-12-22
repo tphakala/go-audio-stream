@@ -44,6 +44,20 @@ func (c *Clock) Handling() {
 	c.handling = true
 }
 
+// Exclude leaves the last d out of the current wait: the source spent that time on
+// something other than waiting, and the peer showed no sign of life that would
+// start the wait over. d must not be negative.
+func (c *Clock) Exclude(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// A wait that started over meanwhile is shorter than d, and none of it counts.
+	if now := time.Now(); now.Sub(c.since) > d {
+		c.since = c.since.Add(d)
+	} else {
+		c.since = now
+	}
+}
+
 // Deadline returns when the wait will have lasted window, which must be positive.
 // It carries a monotonic reading. While the source is handling input there is no
 // wait to bound, so it is a full window from now.

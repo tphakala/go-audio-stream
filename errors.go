@@ -11,6 +11,11 @@ var ErrClosed = errors.New("audiostream: session closed")
 // consumer should reconnect.
 var ErrReadTimeout = errors.New("audiostream: read timeout")
 
+// ErrCallbackExit is returned when a callback ended the goroutine it ran on
+// with runtime.Goexit, which t.FailNow calls. Nothing can be delivered after
+// that, so the source has shut down.
+var ErrCallbackExit = errors.New("audiostream: a callback ended its goroutine")
+
 // ErrRedirect is the sentinel a *RedirectError matches under errors.Is, so a
 // caller can test for a redirect without recovering the target. Use errors.As
 // to recover the *RedirectError and read its Location.

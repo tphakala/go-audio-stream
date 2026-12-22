@@ -322,6 +322,7 @@ func TestDefaultRetryable(t *testing.T) {
 		context.DeadlineExceeded,
 		audiostream.ErrClosed,
 		audiostream.ErrRedirect,
+		audiostream.ErrCallbackExit,
 		&audiostream.RedirectError{Location: "rtsp://elsewhere/stream"},
 	}
 	for _, err := range terminal {
@@ -779,6 +780,30 @@ func TestOnStatePanicRecovered(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "recovered panic in OnState callback") {
 		t.Errorf("logger output = %q, want it to record the recovered OnState panic", buf.String())
+	}
+}
+
+// TestOnStateGoexitBecomesFailed covers an OnState that ends the supervising
+// goroutine, as t.FailNow in a consumer's test does, first while a source is live
+// and then again in the report of that failure: Wait still returns the cause, and
+// the live source is closed.
+func TestOnStateGoexitBecomesFailed(t *testing.T) {
+	t.Parallel()
+	src := newFakeSource(1)
+	src.block = make(chan struct{})
+	ff := &fakeFactory{steps: []*factoryStep{{src: src}}}
+	s := newWithClock(Config{Factory: ff.make, OnState: func(sc StateChange) {
+		if sc.State != StateConnecting {
+			runtime.Goexit()
+		}
+	}}, newFakeClock())
+
+	mustWait(t, s, audiostream.ErrCallbackExit)
+	if s.State() != StateFailed {
+		t.Errorf("State = %v, want Failed", s.State())
+	}
+	if got := src.closeCount.Load(); got != 1 {
+		t.Errorf("live source Close count = %d, want 1", got)
 	}
 }
 

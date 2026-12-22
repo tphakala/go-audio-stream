@@ -73,8 +73,9 @@ type Config struct {
 	// session, whatever the other tracks and the RTCP sockets receive. Zero or
 	// negative disables it. Such a frame or datagram counts even if this client
 	// then drops it: the watchdog answers "is the peer still sending", not "is the
-	// audio still usable". Time spent inside a callback does not count as silence,
-	// and a step of the system clock does not matter.
+	// audio still usable". Time spent inside a callback or on answering a request
+	// from the server does not count as silence, and a step of the system clock does
+	// not matter. A request itself is no sign of life.
 	ReadIdle time.Duration
 	// TLSConfig is used for rtsps. Nil means verified TLS with the URL host as
 	// the server name, unless InsecureTLS is set. A non-nil config is cloned;
@@ -86,10 +87,11 @@ type Config struct {
 	InsecureTLS bool
 	// UserAgent is sent on every request. Zero uses DefaultUserAgent.
 	UserAgent string
-	// OnFrame receives every delivered frame on the reader goroutine. It must
-	// not block and must not call Describe, Setup, Play, or Wait (Close, Stats,
-	// SessionInfo and Info are the callback-safe ones). Frame.Data is valid only
-	// for the duration of the call.
+	// OnFrame receives every delivered frame on the delivery goroutine: the reader
+	// goroutine in TCP mode, or the per-track UDP receive goroutine in UDP mode,
+	// where two tracks can call it at the same time. It must not block and must not
+	// call Describe, Setup, Play, or Wait (Close, Stats, SessionInfo and Info are the
+	// callback-safe ones). Frame.Data is valid only for the duration of the call.
 	//
 	// Nil is allowed: packets are still parsed and counted in Stats, they are
 	// simply not delivered. That is the shape a caller wants for a track it

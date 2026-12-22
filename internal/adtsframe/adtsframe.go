@@ -12,6 +12,7 @@
 package adtsframe
 
 import (
+	"cmp"
 	"time"
 
 	"github.com/tphakala/go-audio-stream/internal/adts"
@@ -40,6 +41,11 @@ type Stream struct {
 	// can synthesize the AudioSpecificConfig without reparsing. It is the zero
 	// header until the first frame is delivered.
 	hdr adts.Header
+	// fedAt is the time given to the last FeedAt. frameAt is when the last byte of
+	// the most recently delivered frame was fed, and wholeAt is the same for a
+	// frame that NextFrame holds back until a header confirms it, zero while there
+	// is none.
+	fedAt, wholeAt, frameAt time.Time
 }
 
 // NewStream returns a Stream whose buffer is pre-allocated to sizeHint bytes, so
@@ -58,6 +64,17 @@ func (s *Stream) Reset() { *s = Stream{buf: s.buf[:0]} }
 
 // Feed appends freshly read bytes to the buffer.
 func (s *Stream) Feed(p []byte) { s.buf = append(s.buf, p...) }
+
+// FeedAt is Feed for a caller that needs ReceivedAt: at is when p was received.
+func (s *Stream) FeedAt(p []byte, at time.Time) {
+	s.Feed(p)
+	s.fedAt = at
+}
+
+// ReceivedAt returns when the last byte of the most recently delivered frame was
+// received. For a frame that NextFrame held back, that is before the feed that
+// released it.
+func (s *Stream) ReceivedAt() time.Time { return s.frameAt }
 
 // NextFrame returns the next deliverable raw access unit (its ADTS header
 // stripped) and its presentation duration, or ok=false when the buffer holds no
@@ -92,11 +109,14 @@ func (s *Stream) NextFrame() (data []byte, dur time.Duration, ok bool) {
 			}
 			s.synced = true
 		} else if !s.synced && !s.ended {
-			// The first sync cannot be confirmed yet and more bytes may arrive.
+			// The first sync cannot be confirmed yet and more bytes may arrive. The
+			// frame may stay held for several feeds; the first of them completed it.
+			s.wholeAt = cmp.Or(s.wholeAt, s.fedAt)
 			return nil, 0, false
 		}
 		frame := s.buf[s.off : s.off+h.FrameLen]
 		s.off += h.FrameLen
+		s.frameAt, s.wholeAt = cmp.Or(s.wholeAt, s.fedAt), time.Time{}
 		if h.NumRawBlocks > 0 {
 			// Multi-block ADTS: the fixed header gives no per-block boundary, so
 			// the access units cannot be separated without a full decode. Drop
@@ -144,10 +164,12 @@ func (s *Stream) Finish() {
 // counter.
 func (s *Stream) GapCount() uint64 { return s.gaps }
 
-// discard advances past n unusable bytes and counts one gap.
+// discard advances past n unusable bytes and counts one gap. A held frame among
+// them was a false sync, whose time must not pass to the next frame.
 func (s *Stream) discard(n int) {
 	s.off += n
 	s.gaps++
+	s.wholeAt = time.Time{}
 }
 
 // dropUnsynced discards a run with no header, keeping only a short tail that may

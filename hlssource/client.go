@@ -118,18 +118,24 @@ const schemeHTTPS = "https"
 // delivers it. Data is a private copy, since the framer buffer it aliased is
 // reused as the reader continues.
 type pendingAU struct {
-	data []byte
-	dur  time.Duration
+	data   []byte
+	dur    time.Duration
+	readAt time.Time
 }
 
 // Client satisfies the root package's source-agnostic capture contract.
 var _ audiostream.Source = (*Client)(nil)
 
+// onAUFunc takes one demuxed access unit, its duration, and when the segment that
+// completed it was read. For a frame the demuxer held back, that is not the segment
+// being demuxed when it comes out.
+type onAUFunc func(au []byte, dur time.Duration, readAt time.Time)
+
 // segmentDemuxer is the boundary the reader loop depends on, abstracting the
 // per-container demuxer so client.go never names a concrete type. Both the
 // MPEG-TS demuxer (tsDemux) and the fMP4/CMAF demuxer (fmp4Demux) satisfy it. A
-// call to demux processes one whole segment, delivering each AAC access unit to
-// onAU in order with its duration; discontinuity requests a continuity-domain
+// call to demux processes one whole segment, which was read at readAt, delivering
+// each AAC access unit to onAU in order; discontinuity requests a continuity-domain
 // reset before the segment (a no-op for the self-contained fMP4 fragments), and
 // resetDomain does that reset on its own, flushing any buffered trailing frame. end
 // flushes that frame at true stream end, or when this demuxer is retired
@@ -140,9 +146,9 @@ var _ audiostream.Source = (*Client)(nil)
 // demuxer; the source's malformed counter is that plus every retired demuxer's
 // final count (see syncMalformed).
 type segmentDemuxer interface {
-	demux(seg []byte, discontinuity bool, onAU func(au []byte, dur time.Duration)) error
-	resetDomain(onAU func(au []byte, dur time.Duration))
-	end(onAU func(au []byte, dur time.Duration))
+	demux(seg []byte, readAt time.Time, discontinuity bool, onAU onAUFunc) error
+	resetDomain(onAU onAUFunc)
+	end(onAU onAUFunc)
 	audioSpecificConfig() []byte
 	gapCount() uint64
 }
@@ -249,8 +255,8 @@ func (c *Client) openHandshake(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if derr := d.demux(body, false, func(au []byte, dur time.Duration) {
-		c.pending = append(c.pending, pendingAU{data: bytes.Clone(au), dur: dur})
+	if derr := d.demux(body, time.Now(), false, func(au []byte, dur time.Duration, readAt time.Time) {
+		c.pending = append(c.pending, pendingAU{data: bytes.Clone(au), dur: dur, readAt: readAt})
 	}); derr != nil {
 		return derr
 	}
@@ -296,11 +302,6 @@ func (c *Client) buildDemuxer(ctx context.Context, seg mediaSegment) (segmentDem
 // buildDemuxer) and by the mid-stream replacement path (reinitFMP4), so a change
 // to how an init is fetched (a byte-range check, a conditional GET, an init size
 // cap distinct from the media one) lands once rather than in two places.
-//
-// It deliberately stops at the bytes and does not build the demuxer, because the
-// two callers differ in what happens between the two steps: reinitFMP4 stamps
-// the read-idle watchdog on a successful init read and Open does not, having no
-// watchdog running yet. That asymmetry stays at the call sites.
 func (c *Client) fetchInitSegment(ctx context.Context, initURI string) ([]byte, error) {
 	return c.get(ctx, initURI, c.cfg.MaxSegmentBytes, ErrSegmentTooLarge)
 }
@@ -416,6 +417,10 @@ func tlsConfigFor(cfg *Config, _ *target) *tls.Config {
 // ErrRequestTimeout, the caller context error, or ErrConnectionClosed, a
 // non-success status to a *StatusError (ErrBadStatus), and an over-cap body to
 // tooLarge.
+//
+// Every successful read is a sign of life, whatever it was for, so the read-idle
+// watchdog is stamped here and no fetch can be forgotten. During Open that does no
+// harm: Open sets the clock again before it starts the watchdog.
 func (c *Client) get(ctx context.Context, rawURL string, limit int, tooLarge error) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
@@ -443,6 +448,7 @@ func (c *Client) get(ctx context.Context, rawURL string, limit int, tooLarge err
 	if rerr != nil {
 		return nil, c.classifyRequestErr(ctx, reqCtx, rerr)
 	}
+	c.stampRead()
 	return body, nil
 }
 
@@ -506,8 +512,9 @@ func (c *Client) Format() audiostream.AudioFormat {
 
 // Wait blocks until the stream ends and returns the terminal cause: ErrStreamEnded
 // on an orderly VOD end, audiostream.ErrClosed after Close, ctx.Err() if ctx
-// cancels first, audiostream.ErrReadTimeout on watchdog expiry, or a playlist,
-// segment, or connection error. The first cause wins. After Wait returns, OnFrame
+// cancels first, audiostream.ErrReadTimeout on watchdog expiry, a playlist,
+// segment, or connection error, or audiostream.ErrCallbackExit when a callback
+// called runtime.Goexit. The first cause wins. After Wait returns, OnFrame
 // will not be called again. Do not call Wait from inside OnFrame; it deadlocks.
 func (c *Client) Wait(ctx context.Context) error {
 	select {
@@ -582,9 +589,14 @@ func (c *Client) termError() error {
 // reader is the single reader goroutine. A deferred recover funnels a panic (an
 // OnFrame callback above all) into shutdown; when the loop ends it joins the
 // watchdog and, as its final act, closes done.
+//
+// ErrCallbackExit is recorded without a condition, because recover cannot see
+// runtime.Goexit. Every other end of the loop has recorded its cause by then, and
+// the first cause wins.
 func (c *Client) reader() {
 	defer close(c.done)
 	defer c.teardown()
+	defer c.initiateShutdown(audiostream.ErrCallbackExit)
 	defer c.recoverReader()
 	c.deliverPending()
 	c.runSegments()
@@ -599,9 +611,8 @@ func (c *Client) recoverReader() {
 
 // deliverPending delivers the first segment's access units, demuxed during Open.
 func (c *Client) deliverPending() {
-	now := time.Now()
 	for _, au := range c.pending {
-		c.deliverAU(au.data, au.dur, now)
+		c.deliverAU(au.data, au.dur, au.readAt)
 	}
 	c.pending = nil
 	c.syncMalformed() // publish any discards from the Open-phase demux
@@ -617,7 +628,7 @@ func (c *Client) runSegments() {
 			return
 		}
 		if c.media.endList {
-			c.demux.end(func(au []byte, dur time.Duration) { c.deliverAU(au, dur, time.Now()) })
+			c.demux.end(c.deliverAU)
 			c.syncMalformed()
 			c.initiateShutdown(ErrStreamEnded)
 			return
@@ -630,7 +641,6 @@ func (c *Client) runSegments() {
 			c.initiateShutdown(err)
 			return
 		}
-		c.stampRead()
 		c.media, c.mediaURL = media, mediaURL
 	}
 }
@@ -680,8 +690,7 @@ func (c *Client) processNewSegments() bool {
 // that frame comes from before the loss: flushed later, it would carry the loss and
 // be timed after it.
 func (c *Client) breakDomain() {
-	now := time.Now()
-	c.demux.resetDomain(func(au []byte, dur time.Duration) { c.deliverAU(au, dur, now) })
+	c.demux.resetDomain(c.deliverAU)
 	c.syncMalformed()
 }
 
@@ -719,11 +728,7 @@ func (c *Client) processSegment(seg mediaSegment, disc bool) error {
 	if err != nil {
 		return err
 	}
-	c.stampRead()
-	now := time.Now()
-	derr := c.demux.demux(body, disc, func(au []byte, dur time.Duration) {
-		c.deliverAU(au, dur, now)
-	})
+	derr := c.demux.demux(body, time.Now(), disc, c.deliverAU)
 	c.syncMalformed()
 	return derr
 }
@@ -767,11 +772,6 @@ func (c *Client) reinitFMP4(initURI string) error {
 	if err != nil {
 		return err
 	}
-	// A successful init read is new bytes off the network: stamp the read-idle
-	// watchdog so a slow init fetch cannot starve it before the segment that
-	// follows stamps its own read. This is the caller-side half of the asymmetry
-	// fetchInitSegment's doc describes (Open has no watchdog to stamp yet).
-	c.stampRead()
 	d, err := newFMP4Demux(initBody)
 	if err != nil {
 		return err
@@ -798,8 +798,7 @@ func (c *Client) reinitFMP4(initURI string) error {
 
 	// Validation is complete; from here nothing can fail, so the swap happens in
 	// full or not at all.
-	now := time.Now()
-	c.demux.end(func(au []byte, dur time.Duration) { c.deliverAU(au, dur, now) })
+	c.demux.end(c.deliverAU)
 	c.malformedBase += c.demux.gapCount()
 	c.demux = d
 	c.initURI = initURI
@@ -830,12 +829,12 @@ func (c *Client) reinitFMP4(initURI string) error {
 		c.cfg.Logger.Info("hlssource: initialization segment changed; audio configuration updated",
 			"url", c.url, "asc", hex.EncodeToString(asc))
 	}
-	c.idle.Handling() // both as in deliverAU
-	defer c.idle.Waiting()
+	c.idle.Handling() // as in deliverAU
 	c.cfg.OnCodecUpdate(audiostream.CodecUpdate{
 		TrackID: 0,
 		Codec:   audiostream.CodecAAC{AudioSpecificConfig: bytes.Clone(asc)},
 	})
+	c.idle.Waiting()
 	return nil
 }
 
@@ -854,8 +853,9 @@ func addSaturating(a, b time.Duration) time.Duration {
 // 0 and successive PTSs increase by each frame's duration. Any accumulated loss
 // (a gap segment or a window drop) is reported as SeqGap on this frame, then
 // cleared; the declared duration of the gap segments is reported as MediaGap the
-// same way. data aliases reader-owned memory and is valid only during the callback.
-func (c *Client) deliverAU(data []byte, dur time.Duration, now time.Time) {
+// same way. readAt is when the segment that completed the access unit was read. data
+// aliases reader-owned memory and is valid only during the callback.
+func (c *Client) deliverAU(data []byte, dur time.Duration, readAt time.Time) {
 	c.packets.Add(1)
 	c.payload.Add(uint64(len(data)))
 	pts := c.mediaPTS
@@ -874,20 +874,18 @@ func (c *Client) deliverAU(data []byte, dur time.Duration, now time.Time) {
 	// The watchdog runs on its own goroutine, so without this it would take a
 	// callback longer than ReadIdle for a silent peer. One segment read is
 	// followed by all of its frames, so a consumer that plays them in real time
-	// spends most of the session here. The wait resumes in a defer because a
-	// callback can end this goroutine (runtime.Goexit), and then only the watchdog
-	// is left to end the source.
+	// spends most of the session here.
 	c.idle.Handling()
-	defer c.idle.Waiting()
 	c.cfg.OnFrame(audiostream.Frame{
 		TrackID:    0,
 		Data:       data,
 		RTPTime:    0,
 		PTS:        pts,
-		ReceivedAt: now,
+		ReceivedAt: readAt,
 		SeqGap:     seqGap,
 		MediaGap:   mediaGap,
 	})
+	c.idle.Waiting()
 }
 
 // reloadDelayFor computes the RFC 8216 reload cadence: one target duration after

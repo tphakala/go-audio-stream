@@ -19,7 +19,10 @@
 // from each access unit's duration (the ADTS frame duration for MPEG-TS, the
 // timescale-derived fMP4 sample duration for CMAF), so it is monotonic from zero;
 // the container timestamp is not used (the MPEG-TS PES timestamp and the fMP4 tfdt
-// are both ignored) and Frame.RTPTime is 0. A segment skipped by EXT-X-GAP
+// are both ignored) and Frame.RTPTime is 0. Frame.ReceivedAt is when the segment
+// that completed the access unit was read: an MPEG-TS access unit can be held back
+// until more data or the end of its run confirms it, and is then delivered later
+// than that. A segment skipped by EXT-X-GAP
 // advances the clock by its declared duration and is reported on the next
 // delivered frame, as one segment in Frame.SeqGap and as that duration in
 // Frame.MediaGap. Segments dropped when the client falls behind the live window

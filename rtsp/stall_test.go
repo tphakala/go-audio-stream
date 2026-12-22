@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"runtime"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -65,9 +66,9 @@ func stallPacket(t *testing.T, i int, mediaTime time.Duration) []byte {
 }
 
 // stallSession is a playing session over net.Pipe inside a synctest bubble. The
-// server side reads all the time, because a pipe has no buffer and a keepalive
-// would block the client otherwise. The fields the server goroutine writes may
-// be read once served is closed.
+// server side of playInBubble reads all the time, because a pipe has no buffer and
+// a keepalive would block the client otherwise. The fields the server goroutine
+// writes may be read once served is closed.
 type stallSession struct {
 	client     *rtsp.Client
 	server     *testserver.ServerConn
@@ -83,8 +84,15 @@ type stallSession struct {
 const stallDialToPlay = 9 * time.Second
 
 // playInBubble starts a session whose server advertises a session timeout of
-// timeout seconds.
+// timeout seconds and then serves the client until it leaves.
 func playInBubble(t *testing.T, timeout int, cfg *rtsp.Config) *stallSession {
+	t.Helper()
+	return playThen(t, timeout, cfg, (*stallSession).serve)
+}
+
+// playThen starts a session like playInBubble whose server runs then once it has
+// answered PLAY.
+func playThen(t *testing.T, timeout int, cfg *rtsp.Config, then func(*stallSession)) *stallSession {
 	t.Helper()
 	clientEnd, serverEnd := net.Pipe()
 	// A failing test must not leave a goroutine parked on the pipe: the bubble
@@ -96,8 +104,14 @@ func playInBubble(t *testing.T, timeout int, cfg *rtsp.Config) *stallSession {
 	s := &stallSession{server: testserver.NewConn(t, serverEnd), served: make(chan struct{})}
 	go func() {
 		defer close(s.served)
-		defer func() { _ = serverEnd.Close() }()
-		s.serve(t, timeout)
+		if _, err := s.server.Handshake(testserver.HandshakeConfig{
+			SDP: stallSDP, SessionID: testSessionID, SessionTimeout: timeout,
+		}); err != nil {
+			t.Errorf("handshake: %v", err)
+			_ = serverEnd.Close()
+			return
+		}
+		then(s)
 	}()
 
 	cfg.URL = "rtsp://camera.test/stream"
@@ -123,14 +137,8 @@ func (s *stallSession) sinceStart(times []time.Time) []time.Duration {
 
 // serve runs the server side until the client leaves: it answers keepalives and
 // notes when they and the Receiver Reports arrive.
-func (s *stallSession) serve(t *testing.T, timeout int) {
-	t.Helper()
-	if _, err := s.server.Handshake(testserver.HandshakeConfig{
-		SDP: stallSDP, SessionID: testSessionID, SessionTimeout: timeout,
-	}); err != nil {
-		t.Errorf("handshake: %v", err)
-		return
-	}
+func (s *stallSession) serve() {
+	defer func() { _ = s.server.Close() }()
 	for {
 		req, frame, err := s.server.ReadAny()
 		switch {
@@ -343,6 +351,100 @@ func TestSlowCallbackDoesNotEndSession(t *testing.T) {
 		if frames != 2 {
 			t.Errorf("delivered %d frames, want 2", frames)
 		}
+	})
+}
+
+// askingSession starts a session that ends after readIdle of silence and whose
+// server does nothing after PLAY, so that the test decides when it sends a request
+// and when it reads the answer.
+func askingSession(t *testing.T, readIdle time.Duration, onFrame func(audiostream.Frame)) *stallSession {
+	t.Helper()
+	s := playThen(t, 600, &rtsp.Config{ReadIdle: readIdle, OnFrame: onFrame}, func(*stallSession) {})
+	<-s.served
+	return s
+}
+
+func (s *stallSession) ask(t *testing.T) {
+	t.Helper()
+	if _, err := s.server.SendServerRequest("OPTIONS", "rtsp://camera.test/stream", nil); err != nil {
+		t.Errorf("server request: %v", err)
+	}
+}
+
+// readAnswers reads the client's answers until the client sends a request, its
+// TEARDOWN, and then hangs up.
+func (s *stallSession) readAnswers() {
+	for {
+		if _, err := s.server.ReadResponse(); err != nil {
+			_ = s.server.Close()
+			return
+		}
+	}
+}
+
+// wantTimeoutAt waits for the watchdog and checks that it ended the session
+// exactly at after Play.
+func (s *stallSession) wantTimeoutAt(t *testing.T, at time.Duration) {
+	t.Helper()
+	// Bounded, because a watchdog that never fires would keep fake time running.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if err := s.client.Wait(ctx); !errors.Is(err, audiostream.ErrReadTimeout) {
+		t.Errorf("Wait = %v, want ErrReadTimeout", err)
+	}
+	if got := time.Since(s.start); got != at {
+		t.Errorf("session ended %v after Play, want %v", got, at)
+	}
+}
+
+// Time the client spends on a blocked answer is not silence from the peer. There
+// are 1.5 s of silence, 2 s in which nobody reads the answer, and 0.4 s more of
+// silence: a frame that comes then is in time for a ReadIdle of 2 s. The answer
+// ends before the first Receiver Report is due at 5 s, because a goroutine that
+// waits for the write lock would stop fake time.
+func TestBlockedAnswerIsNotSilence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		frames := 0
+		s := askingSession(t, 2*time.Second, func(audiostream.Frame) { frames++ })
+		time.Sleep(1500 * time.Millisecond)
+		s.ask(t)
+		time.Sleep(2 * time.Second)
+		go s.readAnswers()
+		time.Sleep(400 * time.Millisecond)
+		s.write(t, stallPacket(t, 0, 0))
+		s.wantTimeoutAt(t, 5900*time.Millisecond)
+		if frames != 1 {
+			t.Errorf("delivered %d frames, want 1", frames)
+		}
+	})
+}
+
+// A peer that sends requests and no media is dead for a consumer, so its requests
+// do not restart the wait.
+func TestServerRequestIsNoSignOfLife(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := askingSession(t, 8*time.Second, nil)
+		go s.readAnswers()
+		for range 2 {
+			time.Sleep(3 * time.Second)
+			s.ask(t)
+		}
+		s.wantTimeoutAt(t, 8*time.Second)
+	})
+}
+
+// A callback that ends the reader goroutine, as t.FailNow in a consumer's test
+// does, ends the session with a cause, also without a watchdog.
+func TestGoexitInCallbackEndsSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := playInBubble(t, 120, &rtsp.Config{OnFrame: func(audiostream.Frame) { runtime.Goexit() }})
+		s.write(t, stallPacket(t, 0, 0))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if err := s.client.Wait(ctx); !errors.Is(err, audiostream.ErrCallbackExit) {
+			t.Errorf("Wait = %v, want ErrCallbackExit", err)
+		}
+		<-s.served
 	})
 }
 

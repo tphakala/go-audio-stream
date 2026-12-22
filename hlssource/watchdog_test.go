@@ -94,10 +94,10 @@ func TestSlowCallbackIsNotIdle(t *testing.T) {
 	})
 }
 
-// TestWatchdogSurvivesGoexitInCallback covers a callback that ends the reader
-// goroutine, as t.FailNow in a consumer's test does. Nothing reports a terminal
-// cause then, so only the watchdog can release Wait.
-func TestWatchdogSurvivesGoexitInCallback(t *testing.T) {
+// TestGoexitInCallbackEndsStream covers a callback that ends the reader goroutine,
+// as t.FailNow in a consumer's test does: Wait returns the cause at once and does
+// not need the watchdog for it.
+func TestGoexitInCallbackEndsStream(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		onFrame       func(audiostream.Frame)
@@ -111,8 +111,8 @@ func TestWatchdogSurvivesGoexitInCallback(t *testing.T) {
 				c := startMem(t, memServer(), false, tc.onFrame, tc.onCodecUpdate)
 				ctx, cancel := context.WithTimeout(t.Context(), 10*memReadIdle)
 				defer cancel()
-				if err := c.Wait(ctx); !errors.Is(err, audiostream.ErrReadTimeout) {
-					t.Errorf("Wait = %v, want ErrReadTimeout", err)
+				if err := c.Wait(ctx); !errors.Is(err, audiostream.ErrCallbackExit) {
+					t.Errorf("Wait = %v, want ErrCallbackExit", err)
 				}
 			})
 		})
@@ -175,22 +175,26 @@ func TestSilentServerIsIdle(t *testing.T) {
 
 // TestFetchesRestartTheWait covers a slow server and no callbacks, so that only
 // the fetches can restart the wait. Each of them is needed: without the
-// initialization segment, the segment or a reload that brings nothing new, the
-// others are too far apart for ReadIdle.
+// initialization segment, the segment or either request of a reload that brings
+// nothing new, the others are too far apart for ReadIdle. A reload makes two,
+// because this server answers it with a master playlist.
 func TestFetchesRestartTheWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		const variant = "/audio.m3u8"
 		origin := memServer()
 		// The same configuration as before, which is no codec change.
 		origin.segments[initURL2] = buildInitSegment(wantASC, 44100, trackInit2)
+		origin.segments[variant] = []byte(buildMediaPlaylist(10, 1, false, []segSpec{{uri: fragRel1, duration: 10}}))
 		origin.playlist = func(int) (string, int) {
-			return buildMediaPlaylist(10, 1, false, []segSpec{{uri: fragRel1, duration: 10}}), http.StatusOK
+			return "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\naudio.m3u8\n", http.StatusOK
 		}
 		var last signOfLife
-		serve := silentAfter(origin, memPlaylist, 2, last.mark)
+		serve := silentAfter(origin, variant, 2, last.mark)
 		c := startMem(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == memPlaylist {
+			switch r.URL.Path {
+			case memPlaylist, variant:
 				time.Sleep(6 * time.Second) // on top of the wait between reloads
-			} else {
+			default:
 				time.Sleep(15 * time.Second)
 			}
 			serve(w, r)

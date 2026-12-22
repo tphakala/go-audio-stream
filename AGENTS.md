@@ -33,7 +33,7 @@ A change that violates one is wrong even if tests pass.
 3. **Frame data is borrowed.** `Frame.Data` aliases library memory and is valid only for the `OnFrame` call. Never hand a consumer a slice you will reuse without saying so, and never retain one past the callback in library code.
 4. **Delivery is configured at construction.** `OnFrame` and `OnCodecUpdate` are `Config` fields, not methods on `Source`, so delivery is race-free however early the peer sends. Do not add a registration method.
 5. **Concurrency contract of `Source`.** `Close`, `Stats` and `Info` are safe from any goroutine, including from inside `OnFrame`. `Wait` must never be called from inside `OnFrame` (it deadlocks the reader it waits on). `Close` is idempotent. After `Wait` returns, `OnFrame` is never called again. A `Client` owns a socket and a goroutine and must be released with `Close`.
-6. **Typed terminal causes.** `Wait` returns `audiostream.ErrClosed` after `Close`, the caller's `ctx.Err()` if it cancels first, `audiostream.ErrReadTimeout` when the read-idle watchdog expires, and protocol causes as typed errors matchable with `errors.Is`/`errors.As`. The first cause wins. Redirects surface as `*audiostream.RedirectError` (matches `ErrRedirect`). Never return an opaque string error where a sentinel applies.
+6. **Typed terminal causes.** `Wait` returns `audiostream.ErrClosed` after `Close`, the caller's `ctx.Err()` if it cancels first, `audiostream.ErrReadTimeout` when the read-idle watchdog expires, `audiostream.ErrCallbackExit` when a callback ended its goroutine with `runtime.Goexit`, and protocol causes as typed errors matchable with `errors.Is`/`errors.As`. The first cause wins. Redirects surface as `*audiostream.RedirectError` (matches `ErrRedirect`). Never return an opaque string error where a sentinel applies.
 7. **Parsers are total and capped.** Anything parsed from the network (SDP, RTP, RTCP, RTSP messages, interleaved framing, Transport and Session headers, WAV/ADTS/MP3/TS/fMP4 framing, m3u8) never panics, never allocates unbounded memory from a peer-controlled length, and returns a typed error on bad input. New parsers get a fuzz target and an entry in `task fuzz`.
 8. **Bounded waits.** Every wait, retry and resync loop is bounded or wakes on `Close`. Open-phase `ctx` bounds only the open (`httpsource.Open`, `udpsource.Open`, `hlssource.Open` detach the stream from it); `Close` ends the stream.
 9. **Credentials never leak.** `SourceInfo.URL` and every error, log line and `stream-doctor` report strip userinfo. URL parsing is shared through `internal/urltarget`; use it rather than re-parsing. Basic credentials over plaintext http are refused unless explicitly allowed.
@@ -46,7 +46,8 @@ A change that violates one is wrong even if tests pass.
 doc.go, source.go     Package doc; Source and SourceInfo (the source-agnostic contract)
 frame.go, format.go   Frame; AudioFormat, PayloadKind, PayloadKindFor
 codec.go, media.go    Sealed Codec sum type (CodecAAC, CodecOpus, ...); Law, G726BitRate, G726Packing
-stats.go, errors.go   TrackStats, SenderClock, Stats; ErrClosed, ErrReadTimeout, ErrRedirect, RedirectError
+stats.go, errors.go   TrackStats, SenderClock, Stats; ErrClosed, ErrReadTimeout, ErrCallbackExit, ErrRedirect,
+                      RedirectError
 
 rtsp/                 RTSP client. Wire layer (message, request, transport, status, auth, controlurl)
                       is pure; session layer (client, describe, setup, play, reader, keepalive, udp,

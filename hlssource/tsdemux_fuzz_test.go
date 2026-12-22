@@ -20,7 +20,7 @@ func FuzzTSDemux(f *testing.F) {
 	f.Fuzz(func(t *testing.T, seg []byte) {
 		d := newTSDemux()
 		delivered := 0
-		checkAU := func(au []byte, dur time.Duration) {
+		checkAU := func(au []byte, dur time.Duration, _ time.Time) {
 			// A delivered access unit is the ADTS payload with its header stripped,
 			// so it cannot be re-parsed as a frame; assert the invariants that do
 			// hold for every AU the framer yields. adts.Parse rejects a frame no
@@ -34,12 +34,12 @@ func FuzzTSDemux(f *testing.F) {
 				t.Fatalf("demux delivered an access unit with non-positive duration %v", dur)
 			}
 		}
-		_ = d.demux(seg, false, func(au []byte, dur time.Duration) {
+		_ = d.demux(seg, time.Time{}, false, func(au []byte, dur time.Duration, readAt time.Time) {
 			delivered++
 			if delivered > len(seg)+16 {
 				t.Fatal("demux delivered more access units than the input can hold")
 			}
-			checkAU(au, dur)
+			checkAU(au, dur, readAt)
 		})
 		d.end(checkAU)
 		// Once any frame has been delivered the resolved AudioSpecificConfig is a

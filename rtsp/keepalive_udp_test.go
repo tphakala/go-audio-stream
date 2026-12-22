@@ -56,7 +56,7 @@ func decodeUDPReceiverReport(t *testing.T, payload []byte) (reporterSSRC, blockS
 
 // sendReceiverReportsUDP must emit one RTCP Receiver Report datagram per
 // non-discard track, addressed to that track's resolved RTCP peer, built from
-// the same atomic snapshot the interleaved sendReceiverReports reads.
+// the same reception state the interleaved sendReceiverReports reads.
 func TestKeepaliveUDPSendReceiverReportsEmitsDatagram(t *testing.T) {
 	t.Parallel()
 	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -72,9 +72,7 @@ func TestKeepaliveUDPSendReceiverReportsEmitsDatagram(t *testing.T) {
 	defer func() { _ = m.Close() }()
 	m.rtcpPeer, _ = peer.LocalAddr().(*net.UDPAddr)
 
-	tr := &track{id: 0}
-	tr.senderSSRC.Store(0x0BADF00D)
-	tr.rrHighestSeq.Store(101)
+	tr := &track{id: 0, rr: reception{ssrc: 0x0BADF00D, highestSeq: 101}}
 
 	c := &Client{
 		cfg:          Config{Timeout: 2 * time.Second},

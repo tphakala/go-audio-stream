@@ -27,13 +27,14 @@ type SourceInfo struct {
 // ctx.Err() when it cancels first, and an error matching ErrReadTimeout
 // when the source's configured read-idle watchdog expired, so a
 // supervisor gets the same "peer went quiet" signal from every source.
-// Protocol-specific causes (for example rtsp.ErrServerTeardown) surface
+// A callback that ends its goroutine with runtime.Goexit ends the source
+// with ErrCallbackExit. Protocol-specific causes (for example rtsp.ErrServerTeardown) surface
 // as themselves; the contract is that they are typed and matchable with
 // errors.Is and errors.As, not that the list is closed.
 //
 // Close, Stats and Info are safe from any goroutine, including from
 // inside the OnFrame callback. Wait must NOT be called from inside
-// OnFrame: OnFrame runs on the reader goroutine and Wait blocks until
+// OnFrame: OnFrame runs on the delivery goroutine and Wait blocks until
 // that goroutine has stopped delivering, so calling Wait from the
 // callback deadlocks permanently.
 type Source interface {
