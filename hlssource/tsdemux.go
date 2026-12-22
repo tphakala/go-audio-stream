@@ -51,7 +51,7 @@ type tsDemux struct {
 	framer *adtsframe.Stream
 	asc    []byte
 	// accumGaps carries the framer discard count across continuity-domain resets,
-	// which replace the framer, so gapCount reports a running total for Stats.
+	// which clear the framer, so gapCount reports a running total for Stats.
 	accumGaps uint64
 
 	// audioCC is the continuity_counter of the last payload-bearing packet seen on
@@ -250,15 +250,15 @@ func (d *tsDemux) end(onAU func(au []byte, dur time.Duration)) {
 }
 
 // resetContinuity flushes any complete trailing frame from the current framer,
-// then starts a fresh framer and PES-assembly state. It preserves the acquired
+// then resets the framer and the PES-assembly state. It preserves the acquired
 // PAT/PMT/audio PID, so it is the reset for a mid-segment continuity break (a
 // dropped or spliced TS packet) where the mux is unchanged but the audio bytes
-// are no longer contiguous. The retiring framer's discard count is folded into
-// accumGaps so Stats keeps a running total across the reset.
+// are no longer contiguous. The framer's discard count is folded into accumGaps
+// first, so Stats keeps a running total across the reset.
 func (d *tsDemux) resetContinuity(onAU func(au []byte, dur time.Duration)) {
 	d.end(onAU)
 	d.accumGaps += d.framer.GapCount()
-	d.framer = adtsframe.NewStream(tsPacketLen * 8)
+	d.framer.Reset()
 	d.pesHdrSkip = 0
 	d.pesDropping = false
 }

@@ -9,39 +9,44 @@
 package idle
 
 import (
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
-// handling is the since value while the source is not waiting for the peer.
-const handling = -1
-
 // Clock records when the current wait for the peer began. Call Start before the
-// first use and before sharing the Clock. Every other method is safe from any
-// goroutine, and only Expired allocates, one timer for each call.
+// first use. Every method is safe from any goroutine.
+//
+// Waiting and remaining read the time while they hold the lock. So of two
+// overlapping calls of Waiting the later reading stays, and a wait is never
+// measured from the start of the one before it, however long the scheduler pauses
+// a goroutine.
 type Clock struct {
-	// origin keeps the monotonic reading a bare UnixNano would lose; since is the
-	// time after origin, so an atomic can carry it.
-	origin time.Time
-	since  atomic.Int64
+	mu       sync.Mutex
+	since    time.Time // when the current wait began
+	handling bool      // the source is not waiting for the peer
 }
 
 // Start sets the clock going with a wait that begins now.
-func (c *Clock) Start() {
-	c.origin = time.Now()
-	c.since.Store(0)
-}
+func (c *Clock) Start() { c.Waiting() }
 
 // Waiting starts the wait over: the source waits for the peer from now on. Call
 // it when the peer has shown a sign of life and when a callback has returned.
-func (c *Clock) Waiting() { c.since.Store(int64(time.Since(c.origin))) }
+func (c *Clock) Waiting() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.since, c.handling = time.Now(), false
+}
 
 // Handling suspends the wait until the next call of Waiting.
-func (c *Clock) Handling() { c.since.Store(handling) }
+func (c *Clock) Handling() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.handling = true
+}
 
-// Deadline returns when the wait will have lasted window. It carries a monotonic
-// reading. While the source is handling input there is no wait to bound, so it is
-// a full window from now.
+// Deadline returns when the wait will have lasted window, which must be positive.
+// It carries a monotonic reading. While the source is handling input there is no
+// wait to bound, so it is a full window from now.
 func (c *Clock) Deadline(window time.Duration) time.Time {
 	// In this order a pause between the two clock readings can only make the
 	// deadline late, never early.
@@ -75,19 +80,11 @@ func (c *Clock) Expired(window time.Duration, stop <-chan struct{}) bool {
 // while the source is handling input. It subtracts the time already waited rather
 // than adding window to a point in time, which would wrap for a window near the
 // largest Duration.
-//
-// It measures again when since changed meanwhile. A goroutine that the scheduler
-// pauses after loading since would otherwise measure a wait that has started over
-// from the start of the previous one, and find it expired.
 func (c *Clock) remaining(window time.Duration) time.Duration {
-	for {
-		since := c.since.Load()
-		if since == handling {
-			return window
-		}
-		rem := window - (time.Since(c.origin) - time.Duration(since))
-		if c.since.Load() == since {
-			return rem
-		}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.handling {
+		return window
 	}
+	return window - time.Since(c.since)
 }

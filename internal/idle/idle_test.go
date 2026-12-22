@@ -2,7 +2,9 @@ package idle
 
 import (
 	"math"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -49,6 +51,40 @@ func TestDeadlineIsMonotonic(t *testing.T) {
 			t.Errorf("deadline %q has no monotonic reading", s)
 		}
 	}
+}
+
+// A wait never counts from before a call of Waiting that has returned, also when
+// other goroutines call it at the same time.
+func TestOverlappingWaits(t *testing.T) {
+	const window = time.Hour
+	var c Clock
+	c.Start()
+	stop := make(chan struct{})
+	var others sync.WaitGroup
+	for range 2 * runtime.GOMAXPROCS(0) {
+		others.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					c.Waiting()
+				}
+			}
+		})
+	}
+	for start := time.Now(); time.Since(start) < 50*time.Millisecond && !t.Failed(); {
+		before := time.Now()
+		c.Waiting()
+		if early := before.Add(window).Sub(c.Deadline(window)); early > 0 {
+			t.Errorf("the wait counts from %v before the call", early)
+		}
+		if left := c.remaining(window); left > window {
+			t.Errorf("%v left of a window of %v", left, window)
+		}
+	}
+	close(stop)
+	others.Wait()
 }
 
 // Edges a window can reach: the largest one, which callers use for "never", one

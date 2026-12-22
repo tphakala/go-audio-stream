@@ -72,7 +72,7 @@ type Client struct {
 	pending       []pendingAU
 	lastSeq       uint64
 	mediaPTS      time.Duration
-	pendingSeqGap int
+	pendingSeqGap uint64
 	// pendingMediaGap is the declared duration of skipped EXT-X-GAP segments,
 	// attached to the next delivered frame like pendingSeqGap.
 	pendingMediaGap time.Duration
@@ -648,14 +648,8 @@ func (c *Client) processNewSegments() bool {
 		if !delivered && seg.seq > c.lastSeq+1 {
 			// The live window advanced past the next expected segment: the
 			// intervening segments were dropped. Signal the loss and mark a
-			// continuity break for the resumed stream. Clamp before the int
-			// conversion so a huge (or hostile) media-sequence jump cannot report
-			// a negative SeqGap.
-			gap := seg.seq - c.lastSeq - 1
-			if gap > uint64(math.MaxInt) {
-				gap = math.MaxInt
-			}
-			missed := int(gap)
+			// continuity break for the resumed stream.
+			missed := seg.seq - c.lastSeq - 1
 			c.breakDomain()
 			c.pendingSeqGap += missed
 			c.pendingDisc = true
@@ -684,11 +678,8 @@ func (c *Client) processNewSegments() bool {
 // breakDomain ends the demuxer's continuity domain just before a loss is recorded.
 // The demuxer may still hold a frame back, waiting for a header to confirm it, and
 // that frame comes from before the loss: flushed later, it would carry the loss and
-// be timed after it. A loss that directly follows another finds nothing to flush.
+// be timed after it.
 func (c *Client) breakDomain() {
-	if c.pendingDisc {
-		return
-	}
 	now := time.Now()
 	c.demux.resetDomain(func(au []byte, dur time.Duration) { c.deliverAU(au, dur, now) })
 	c.syncMalformed()
@@ -871,7 +862,9 @@ func (c *Client) deliverAU(data []byte, dur time.Duration, now time.Time) {
 	if dur > 0 {
 		c.mediaPTS = addSaturating(c.mediaPTS, dur)
 	}
-	seqGap := c.pendingSeqGap
+	// The media sequence can jump further than an int holds, on a 32-bit build
+	// already when a stream numbers its segments by time and then restarts.
+	seqGap := int(min(c.pendingSeqGap, math.MaxInt))
 	c.pendingSeqGap = 0
 	mediaGap := c.pendingMediaGap
 	c.pendingMediaGap = 0
