@@ -3,15 +3,16 @@ package aac_test
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/tphakala/go-audio-stream/depacket/aac"
 )
 
 // hbrConfig is the ubiquitous AAC-hbr configuration: 13-bit AU-size,
-// 3-bit AU-Index and AU-Index-delta, 1024 samples per frame.
+// 3-bit AU-Index and AU-Index-delta.
 func hbrConfig() aac.Config {
-	return aac.Config{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024}
+	return aac.Config{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3}
 }
 
 // auHeader16 packs one AAC-hbr AU-header into 16 bits, big-endian: the
@@ -60,11 +61,8 @@ func TestSingleAU(t *testing.T) {
 	if len(aus) != 1 {
 		t.Fatalf("AU count = %d, want 1", len(aus))
 	}
-	if !bytes.Equal(aus[0].Data, data) {
-		t.Errorf("Data = % x, want % x", aus[0].Data, data)
-	}
-	if aus[0].RTPOffset != 0 {
-		t.Errorf("RTPOffset = %d, want 0", aus[0].RTPOffset)
+	if !bytes.Equal(aus[0], data) {
+		t.Errorf("AU = % x, want % x", aus[0], data)
 	}
 }
 
@@ -85,15 +83,15 @@ func TestMultiAU(t *testing.T) {
 	if len(aus) != 2 {
 		t.Fatalf("AU count = %d, want 2", len(aus))
 	}
-	if !bytes.Equal(aus[0].Data, d0) || aus[0].RTPOffset != 0 {
-		t.Errorf("AU0 = % x @ %d, want % x @ 0", aus[0].Data, aus[0].RTPOffset, d0)
+	if !bytes.Equal(aus[0], d0) {
+		t.Errorf("AU0 = % x, want % x", aus[0], d0)
 	}
-	if !bytes.Equal(aus[1].Data, d1) || aus[1].RTPOffset != 1024 {
-		t.Errorf("AU1 = % x @ %d, want % x @ 1024", aus[1].Data, aus[1].RTPOffset, d1)
+	if !bytes.Equal(aus[1], d1) {
+		t.Errorf("AU1 = % x, want % x", aus[1], d1)
 	}
 }
 
-func TestThreeAUOffsets(t *testing.T) {
+func TestThreeAUs(t *testing.T) {
 	t.Parallel()
 	d := newDepacketizer(t)
 	blocks := [][]byte{{0xA1, 0xA2}, {0xB1, 0xB2}, {0xC1, 0xC2}}
@@ -105,14 +103,8 @@ func TestThreeAUOffsets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
-	want := []uint32{0, 1024, 2048}
-	if len(aus) != 3 {
-		t.Fatalf("AU count = %d, want 3", len(aus))
-	}
-	for i, au := range aus {
-		if au.RTPOffset != want[i] {
-			t.Errorf("AU%d RTPOffset = %d, want %d", i, au.RTPOffset, want[i])
-		}
+	if !slices.EqualFunc(aus, blocks, bytes.Equal) {
+		t.Errorf("AUs = % x, want % x", aus, blocks)
 	}
 }
 
@@ -179,12 +171,10 @@ func TestHugeAUHeadersLength(t *testing.T) {
 func TestConfigRejection(t *testing.T) {
 	t.Parallel()
 	bad := []aac.Config{
-		{SizeLength: 0, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024},
-		{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 0},
-		{SizeLength: 32, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024},
-		{SizeLength: 33, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024},
-		{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 100000},
-		{SizeLength: 13, IndexLength: -1, IndexDeltaLength: 3, SamplesPerFrame: 1024},
+		{SizeLength: 0, IndexLength: 3, IndexDeltaLength: 3},
+		{SizeLength: 32, IndexLength: 3, IndexDeltaLength: 3},
+		{SizeLength: 33, IndexLength: 3, IndexDeltaLength: 3},
+		{SizeLength: 13, IndexLength: -1, IndexDeltaLength: 3},
 	}
 	for i, cfg := range bad {
 		if _, err := aac.New(cfg); !errors.Is(err, aac.ErrConfigInvalid) {

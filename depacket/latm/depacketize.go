@@ -29,22 +29,15 @@ func readMuxSlot(payload []byte, offset int) (data []byte, next int, err error) 
 	return payload[offset : offset+length], offset + length, nil
 }
 
-// subFrameLayout validates the retained numSubFrames against MaxSubFrames and
-// returns the per-subframe RTP tick increment: Config.SamplesPerFrame when
-// nonzero, otherwise the ASC-derived frame length. The out-of-band and in-band
-// paths compute this identically once a StreamMuxConfig is in hand, so they
-// share it. The cap guard is a structural no-op today (numSubFrames is a 6-bit
-// field, so numSubFrames+1 tops out at exactly MaxSubFrames), kept as defensive
-// coding against the named constant.
-func (d *Depacketizer) subFrameLayout() (frameLenTicks uint32, err error) {
+// checkSubFrames validates the retained numSubFrames against MaxSubFrames, for
+// both the out-of-band and the in-band path. It is a structural no-op today
+// (numSubFrames is a 6-bit field, so numSubFrames+1 tops out at exactly
+// MaxSubFrames), kept as defensive coding against the named constant.
+func (d *Depacketizer) checkSubFrames() error {
 	if d.smc.numSubFrames+1 > MaxSubFrames {
-		return 0, fmt.Errorf("%w: numSubFrames %d exceeds cap", ErrUnsupportedMux, d.smc.numSubFrames)
+		return fmt.Errorf("%w: numSubFrames %d exceeds cap", ErrUnsupportedMux, d.smc.numSubFrames)
 	}
-	frameLenTicks = uint32(d.cfg.SamplesPerFrame)
-	if frameLenTicks == 0 {
-		frameLenTicks = d.frameLength
-	}
-	return frameLenTicks, nil
+	return nil
 }
 
 // Depacketize processes one RTP payload and returns the access units it carries,
@@ -52,12 +45,9 @@ func (d *Depacketizer) subFrameLayout() (frameLenTicks uint32, err error) {
 // unit for the single-subframe case, numSubFrames+1 for a multi-subframe one),
 // but RFC 3016 permits more than one AudioMuxElement per payload, and every
 // element is now consumed rather than the first alone with the rest silently
-// dropped. Each AU's RTPOffset accumulates across the whole payload: within an
-// element it is the subframe index times the per-frame RTP tick count
-// (Config.SamplesPerFrame when nonzero, otherwise the ASC-derived frame length),
-// and each element continues from the tick span of the ones before it. A wholly
-// zero trailing remainder is treated as byte-alignment or RTP padding and
-// dropped. A malformed leading (first) element returns a sentinel error with no
+// dropped. The access units follow each other without a break, across elements
+// too. A wholly zero trailing remainder is treated as byte-alignment or RTP
+// padding and dropped. A malformed leading (first) element returns a sentinel error with no
 // access units; a malformed trailing element delivers the complete leading
 // elements and stops. More than MaxMuxElements elements delivers the leading
 // MaxMuxElements and drops the rest (a bound against a crafted payload; legitimate
@@ -66,14 +56,14 @@ func (d *Depacketizer) subFrameLayout() (frameLenTicks uint32, err error) {
 //
 // A limitation of consuming several elements in one call: an inline config change
 // mid-payload (a second in-band element with useSameStreamMux==0 carrying a
-// different StreamMuxConfig) is honored for that element's access units, but a
-// caller reading AudioSpecificConfig once after Depacketize returns sees only the
-// last element's config. A config change mid-RTP-packet is pathological and this
-// keeps the callback contract simple.
+// different StreamMuxConfig) is honored for that element's access units, their
+// length included, but a caller reading AudioSpecificConfig once after Depacketize
+// returns sees only the last element's config. A config change mid-RTP-packet is
+// pathological and this keeps the callback contract simple.
 //
 // marker and rtpTime are accepted for signature parity with the AAC depacketizer;
 // LATM does not fragment across packets, so they are unused by the transform (the
-// caller owns the absolute clock).
+// caller owns the clock).
 //
 // This package covers both out-of-band (Config.MuxConfigPresent == false,
 // payload starts directly at PayloadLengthInfo, byte-aligned) and in-band
@@ -81,31 +71,27 @@ func (d *Depacketizer) subFrameLayout() (frameLenTicks uint32, err error) {
 // byte-aligned).
 func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) ([]AU, error) {
 	_ = marker  // LATM does not fragment across packets; unused by the transform.
-	_ = rtpTime // relative offsets only; the caller owns the absolute clock.
+	_ = rtpTime // the caller owns the clock.
 
 	if d.cfg.MuxConfigPresent {
 		return d.depacketizeInBand(payload)
 	}
 	// Defensive: New always sets haveSMC on out-of-band success, so this is
 	// structurally unreachable here, like the numSubFrames cap guard in
-	// subFrameLayout.
+	// checkSubFrames.
 	if !d.haveSMC {
 		return nil, ErrNoConfig
 	}
-	frameLenTicks, err := d.subFrameLayout()
-	if err != nil {
+	if err := d.checkSubFrames(); err != nil {
 		return nil, err
 	}
 
 	// RFC 3016 permits more than one AudioMuxElement per RTP payload. The common
 	// case is exactly one, exiting at the first `offset >= len(payload)` below
-	// before the padding scan or the tick accumulator ever run, so the
-	// single-element hot path is unchanged. elemBaseTicks continues each element's
-	// RTPOffset from the end of the previous one (out-of-band shares one fixed
-	// StreamMuxConfig, so frameLenTicks is constant across elements).
+	// before the padding scan ever runs, so the single-element hot path is
+	// unchanged.
 	d.aus = d.aus[:0]
 	offset := 0
-	var elemBaseTicks uint32
 	for elem := 0; ; elem++ {
 		if elem >= MaxMuxElements {
 			// The leading elements are valid audio; deliver them and stop rather
@@ -116,7 +102,7 @@ func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) 
 			return d.aus, nil
 		}
 		auMark := len(d.aus)
-		for i := 0; i <= d.smc.numSubFrames; i++ {
+		for range d.smc.numSubFrames + 1 {
 			data, next, rerr := readMuxSlot(payload, offset)
 			if rerr != nil {
 				if elem == 0 {
@@ -129,9 +115,8 @@ func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) 
 				return d.aus, nil
 			}
 			offset = next
-			d.aus = append(d.aus, AU{Data: data, RTPOffset: elemBaseTicks + uint32(i)*frameLenTicks})
+			d.aus = append(d.aus, AU{Data: data, Samples: d.samples, SampleRate: d.sampleRate})
 		}
-		elemBaseTicks += uint32(d.smc.numSubFrames+1) * frameLenTicks
 
 		if offset >= len(payload) {
 			break // payload exhausted: the common single-element exit
@@ -175,12 +160,9 @@ func (d *Depacketizer) depacketizeInBand(payload []byte) ([]AU, error) {
 	// One RTP payload may carry more than one AudioMuxElement (RFC 3016). The
 	// common case is exactly one, breaking at the first `br.pos >= len` below
 	// before the padding scan runs, so the single-element hot path is unchanged.
-	// d.aus and d.inBandData are reset once and appended across every element;
-	// elemBaseTicks continues each element's RTPOffset from the previous one, and
-	// frameLenTicks is recomputed per element since an inline config may change it.
+	// d.aus and d.inBandData are reset once and appended across every element.
 	d.aus = d.aus[:0]
 	d.inBandData = d.inBandData[:0]
-	var elemBaseTicks uint32
 	for elem := 0; ; elem++ {
 		if elem >= MaxMuxElements {
 			// Deliver the leading elements and stop; nil error for the same reason
@@ -189,8 +171,7 @@ func (d *Depacketizer) depacketizeInBand(payload []byte) ([]AU, error) {
 			return d.aus, nil
 		}
 		auMark := len(d.aus)
-		span, err := d.depacketizeInBandElement(br, elemBaseTicks)
-		if err != nil {
+		if err := d.depacketizeInBandElement(br); err != nil {
 			if elem == 0 {
 				return nil, err
 			}
@@ -200,7 +181,6 @@ func (d *Depacketizer) depacketizeInBand(payload []byte) ([]AU, error) {
 			d.aus = d.aus[:auMark]
 			return d.aus, nil
 		}
-		elemBaseTicks += span
 
 		if br.pos >= len(payload)*8 {
 			break // payload exhausted: the common single-element exit
@@ -213,59 +193,53 @@ func (d *Depacketizer) depacketizeInBand(payload []byte) ([]AU, error) {
 }
 
 // depacketizeInBandElement parses one in-band AudioMuxElement from br, appending
-// its access units to d.aus (backed by d.inBandData) with each RTPOffset based at
-// baseTicks, and returns this element's total RTP tick span for the next
-// element's base. It reads the leading useSameStreamMux bit and, when 0, the
-// inline StreamMuxConfig (retained); useSameStreamMux==1 requires a previously
-// retained config. It leaves br byte-aligned at the element's end. On any error
+// its access units to d.aus (backed by d.inBandData). It reads the leading
+// useSameStreamMux bit and, when 0, the inline StreamMuxConfig (retained);
+// useSameStreamMux==1 requires a previously retained config. It leaves br byte-aligned at the element's end. On any error
 // it returns the sentinel and leaves the partial appends for the caller to roll
 // back; br is left wherever the failure occurred.
-func (d *Depacketizer) depacketizeInBandElement(br *bitReader, baseTicks uint32) (spanTicks uint32, err error) {
+func (d *Depacketizer) depacketizeInBandElement(br *bitReader) error {
 	useSameStreamMux, ok := br.read(1)
 	if !ok {
-		return 0, ErrTruncated
+		return ErrTruncated
 	}
 	if useSameStreamMux == 0 {
-		smc, asc, frameLength, perr := parseStreamMuxConfigBits(br, d.ascBuf)
+		smc, config, perr := parseStreamMuxConfigBits(br, d.ascBuf, false)
 		if perr != nil {
-			return 0, perr
+			return perr
 		}
-		d.smc = smc
-		// asc was packed into d.ascBuf's backing array. Recycle the previously
-		// active buffer as the next parse's scratch and promote asc to active, so
+		// config was packed into d.ascBuf's backing array. Recycle the previously
+		// active buffer as the next parse's scratch and promote config to active, so
 		// the two never share a backing array. A parse that fails above leaves d.asc
 		// untouched, so the in-place mutation extractBitsInto performed on the
 		// scratch buffer cannot corrupt the retained config.
 		d.ascBuf = d.asc
-		d.asc = asc
-		d.frameLength = frameLength
-		d.haveSMC = true
+		d.setConfig(smc, config)
 	} else if !d.haveSMC {
-		return 0, ErrNoConfig
+		return ErrNoConfig
 	}
 
-	frameLenTicks, err := d.subFrameLayout()
-	if err != nil {
-		return 0, err
+	if err := d.checkSubFrames(); err != nil {
+		return err
 	}
 
-	for i := 0; i <= d.smc.numSubFrames; i++ {
+	for range d.smc.numSubFrames + 1 {
 		length := 0
 		for {
 			b, ok := br.read(8)
 			if !ok {
-				return 0, ErrTruncated
+				return ErrTruncated
 			}
 			length += int(b)
 			if length > MaxMuxSlotBytes {
-				return 0, ErrPayloadOverflow
+				return ErrPayloadOverflow
 			}
 			if b != 0xFF {
 				break
 			}
 		}
 		if br.pos+length*8 > len(br.buf)*8 {
-			return 0, ErrPayloadOverflow
+			return ErrPayloadOverflow
 		}
 
 		start := len(d.inBandData)
@@ -273,9 +247,9 @@ func (d *Depacketizer) depacketizeInBandElement(br *bitReader, baseTicks uint32)
 		data := d.inBandData[start:]
 		br.pos += length * 8
 
-		d.aus = append(d.aus, AU{Data: data, RTPOffset: baseTicks + uint32(i)*frameLenTicks})
+		d.aus = append(d.aus, AU{Data: data, Samples: d.samples, SampleRate: d.sampleRate})
 	}
 	br.byteAlign()
 
-	return uint32(d.smc.numSubFrames+1) * frameLenTicks, nil
+	return nil
 }

@@ -17,7 +17,7 @@
 // frames reassembled across packets and delivered compressed) are framed by
 // reusing the library's existing depacketizers; an unrecognized codec is passed
 // through opaquely. Because a raw RTP stream carries no SDP fmtp, the AAC-hbr
-// AU-header widths come from Config.AAC. ModePCM treats each datagram as
+// AU-header widths and the AudioSpecificConfig come from Config.AAC. ModePCM treats each datagram as
 // interleaved 16-bit PCM at the configured rate and channel count, delivering
 // the whole-sample-frame prefix and byte-swapping a big-endian source to s16le.
 //
@@ -26,8 +26,9 @@
 // ModeRTP also reports the packet's RTPTime, SeqGap from sequence-number tracking,
 // and MediaGap from comparing the RTP timestamps with the length of the frames.
 // MediaGap is measured for L16, G.711, G.726 and Opus on its 48000 Hz clock. It is
-// always 0 for AAC, FLAC and an opaque payload, whose frame length this package
-// does not work out. A sender that stalls and then sends the backlog under one
+// also measured for FLAC, and for AAC with an AudioSpecificConfig, once the
+// timestamps have agreed with the frame length for about a second; until then, and
+// when they never do, it is 0. It is always 0 for an opaque payload. A sender that stalls and then sends the backlog under one
 // late timestamp is reported as a gap, although no media is missing: when the
 // backlog arrives, it looks exactly like one. A ModePCM datagram carries no
 // timestamp or sequence number, so all three are 0.
@@ -42,8 +43,8 @@
 // datagrams to one sender IP, and traffic from any other address does not keep
 // the stream alive; by default any sender on the bound port is accepted.
 //
-// Scope: this version frames G.711, L16, Opus, and AAC over raw RTP and raw s16
-// PCM datagrams. By default an out-of-order datagram is dropped and surfaces only as
+// Scope: this version frames G.711, G.726, L16, Opus, AAC, and FLAC over raw RTP
+// and raw s16 PCM datagrams. By default an out-of-order datagram is dropped and surfaces only as
 // a sequence gap, not delivered late for the consumer to reorder. That loss is
 // non-corrupting: G.711, L16, and Opus each carry a self-contained payload with its
 // own timestamp, so a dropped datagram is a dropped frame, not a desynchronized

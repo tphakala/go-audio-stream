@@ -74,6 +74,8 @@ tasks:
       - go test -run '^$' -fuzz '^FuzzParseSession$' -fuzztime=2m ./rtsp
       - go test -run '^$' -fuzz '^FuzzParse$' -fuzztime=2m ./internal/adts
       - go test -run '^$' -fuzz '^FuzzStream$' -fuzztime=2m ./internal/adtsframe
+      - go test -run '^$' -fuzz '^FuzzParse$' -fuzztime=2m ./internal/asc
+      - go test -run '^$' -fuzz '^FuzzFrameLength$' -fuzztime=2m ./internal/flac
       - go test -run '^$' -fuzz '^FuzzParsePlaylist$' -fuzztime=2m ./hlssource
       - go test -run '^$' -fuzz '^FuzzTSDemux$' -fuzztime=2m ./hlssource
       - go test -run '^$' -fuzz '^FuzzParseRTPInfoEntry$' -fuzztime=2m ./rtsp

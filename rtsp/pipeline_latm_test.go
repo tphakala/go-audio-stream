@@ -10,7 +10,7 @@ import (
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
 )
 
-// LATM test vectors shared with depacket/latm (docs/plans/2026-07-23-phase2-latm-plan.md).
+// LATM test vectors shared with depacket/latm.
 
 // latmV1 is the out-of-band StreamMuxConfig vector V1: AAC-LC, 44.1 kHz,
 // stereo, one subframe, frameLengthType 0. Decodes to ASC 12 10.
@@ -76,8 +76,8 @@ func TestNewTrackLATMOutOfBandDelivery(t *testing.T) {
 	}
 }
 
-// TestNewTrackLATMMultiSubframeOffsets covers the multi-subframe RTPOffset
-// math threading through deliverLATM's PTS computation, mirroring
+// TestNewTrackLATMMultiSubframeOffsets covers the multi-subframe
+// placement in deliverLATM's PTS computation, mirroring
 // TestDeliverAACMultipleAUs.
 func TestNewTrackLATMMultiSubframeOffsets(t *testing.T) {
 	t.Parallel()
@@ -110,7 +110,7 @@ func TestNewTrackLATMMultiSubframeOffsets(t *testing.T) {
 	if frames[0].PTS != 0 {
 		t.Errorf("frame 0 PTS = %v, want 0", frames[0].PTS)
 	}
-	// The second AU's RTPOffset is 1024 ticks at 44100 Hz.
+	// The second AU starts after 1024 ticks at 44100 Hz.
 	wantPTS := time.Duration(1024) * time.Second / 44100
 	if frames[1].PTS != wantPTS {
 		t.Errorf("frame 1 PTS = %v, want %v", frames[1].PTS, wantPTS)

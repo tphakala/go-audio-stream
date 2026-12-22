@@ -3,11 +3,10 @@
 // StreamMuxConfig cases, and single or multiple subframes per
 // AudioMuxElement.
 //
-// The package produces access units (raw AAC bytes) and per-AU relative
-// RTP tick offsets, plus the AudioSpecificConfig extracted from the
-// StreamMuxConfig. It never constructs an audiostream.Frame and never
-// consults a clock rate or presentation timestamp: the caller owns those
-// and adds the packet's rtpTime to the relative offsets this package
-// reports. A single Depacketizer carries the retained StreamMuxConfig for
+// The package produces access units (raw AAC bytes) with the length of each
+// in samples, plus the AudioSpecificConfig extracted from the
+// StreamMuxConfig. It never constructs an audiostream.Frame and knows
+// nothing about RTP clocks or presentation timestamps: the caller owns those
+// and turns the lengths into ticks. A single Depacketizer carries the retained StreamMuxConfig for
 // one RTP stream and is not safe for concurrent use.
 package latm

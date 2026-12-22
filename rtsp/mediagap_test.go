@@ -2,12 +2,38 @@ package rtsp
 
 import (
 	"bytes"
+	"encoding/base64"
+	"slices"
 	"testing"
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
 )
+
+// trackFromMedia sets up the track of an m= section with these attributes, all on
+// payload type 97.
+func trackFromMedia(t *testing.T, media string) *track {
+	t.Helper()
+	dr, err := resolveTracks("rtsp://cam/s", &Response{
+		Body: []byte("v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=x\r\nt=0 0\r\nm=audio 0 RTP/AVP 97\r\n" + media + "\r\n"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("resolveTracks: %v", err)
+	}
+	return newTrack(0, dr.described[0], SetupOptions{}, 1, nil)
+}
+
+func aacMedia(clock, config string) string {
+	return "a=rtpmap:97 MPEG4-GENERIC/" + clock + "\r\na=fmtp:97 mode=AAC-hbr;config=" + config + ";sizelength=13;indexlength=3;indexdeltalength=3"
+}
+
+func latmMedia(clock, config string) string {
+	return "a=rtpmap:97 MP4A-LATM/" + clock + "\r\na=fmtp:97 cpresent=0;config=" + config
+}
+
+// flacFrame4096 is the start of a FLAC frame: 4096 samples at 48 kHz.
+var flacFrame4096 = []byte{0xff, 0xf8, 0xca, 0x88, 0x00, 0x9e}
 
 // Every codec goes through the same script, from the SDP to the delivered frame:
 // a codec wired with the wrong frame length or unit reports a gap on a contiguous
@@ -18,6 +44,8 @@ func TestMediaGap(t *testing.T) {
 	mp3At48k := append([]byte{0xFF, 0xFB, 0x94, 0x00}, make([]byte, 380)...)
 	mp3Two := mpaRTPPayload(0, bytes.Repeat(mp3At48k, 2))
 	opus20ms := []byte{0x78, 1, 2, 3}
+	streamInfo := make([]byte, 34)
+	copy(streamInfo[10:], []byte{0x0b, 0xb8, 0x02}) // 48 kHz
 
 	for _, tc := range []struct {
 		name     string
@@ -28,28 +56,25 @@ func TestMediaGap(t *testing.T) {
 		rejected []byte // a payload the codec rejects, nil when it rejects none
 		frames   int    // per packet
 		measured bool
+		checked  bool // measured only after a second of matching timestamps
 	}{
-		{"L16 stereo", "a=rtpmap:97 L16/48000/2", 48000, 480, make([]byte, 4*480), make([]byte, 6), 1, true},
-		{"PCMA mono", "a=rtpmap:97 PCMA/8000", 8000, 160, make([]byte, 160), nil, 1, true},
-		{"PCMU stereo", "a=rtpmap:97 PCMU/8000/2", 8000, 160, make([]byte, 2*160), nil, 1, true},
-		{"G726-32", "a=rtpmap:97 G726-32/8000", 8000, 160, make([]byte, 80), nil, 1, true},
-		{"Opus", "a=rtpmap:97 opus/48000/2", 48000, 960, opus20ms, []byte{}, 1, true},
-		{"MP3", "a=rtpmap:97 MPA/90000", 90000, 2 * 2160, mp3Two, []byte{0}, 2, true},
-		{"AAC-hbr", "a=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=fmtp:97 mode=AAC-hbr;config=1408;sizelength=13;indexlength=3;indexdeltalength=3",
-			16000, 1024, buildAUHeaders([]byte{1, 2, 3, 4}), nil, 1, false},
-		{"FLAC", "a=rtpmap:97 FLAC/48000/2", 48000, 4096, []byte{0xff, 0xf8, 1, 2}, nil, 1, false},
-		{"unknown codec", "a=rtpmap:97 X-UNKNOWN/8000", 8000, 160, make([]byte, 160), nil, 1, false},
-		{"Opus on a 90 kHz clock", "a=rtpmap:97 opus/90000/2", 90000, 1800, opus20ms, nil, 1, false},
+		{"L16 stereo", "a=rtpmap:97 L16/48000/2", 48000, 480, make([]byte, 4*480), make([]byte, 6), 1, true, false},
+		{"PCMA mono", "a=rtpmap:97 PCMA/8000", 8000, 160, make([]byte, 160), nil, 1, true, false},
+		{"PCMU stereo", "a=rtpmap:97 PCMU/8000/2", 8000, 160, make([]byte, 2*160), nil, 1, true, false},
+		{"G726-32", "a=rtpmap:97 G726-32/8000", 8000, 160, make([]byte, 80), nil, 1, true, false},
+		{"Opus", "a=rtpmap:97 opus/48000/2", 48000, 960, opus20ms, []byte{}, 1, true, false},
+		{"MP3", "a=rtpmap:97 MPA/90000", 90000, 2 * 2160, mp3Two, []byte{0}, 2, true, false},
+		{"AAC-hbr", aacMedia("90000/2", "1310"), 90000, 2 * 3840, buildAUHeaders([]byte{1, 2}, []byte{3, 4}), []byte{0}, 2, true, true},
+		{"MP4A-LATM", latmMedia("24000", "40002610"), 24000, 1024, latmV2, []byte{}, 1, true, true},
+		{"FLAC", "a=rtpmap:97 FLAC/48000/2", 48000, 4096, flacFrame4096, []byte{}, 1, true, true},
+		{"FLAC, rate in STREAMINFO", "a=rtpmap:97 FLAC/48000/2\r\na=fmtp:97 streaminfo=" + base64.StdEncoding.EncodeToString(streamInfo),
+			48000, 4096, []byte{0xff, 0xf8, 0xc0, 0x88, 0x00, 0x19}, []byte{}, 1, true, true},
+		{"unknown codec", "a=rtpmap:97 X-UNKNOWN/8000", 8000, 160, make([]byte, 160), nil, 1, false, false},
+		{"Opus on a 90 kHz clock", "a=rtpmap:97 opus/90000/2", 90000, 1800, opus20ms, nil, 1, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			dr, err := resolveTracks("rtsp://cam/s", &Response{
-				Body: []byte("v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=x\r\nt=0 0\r\nm=audio 0 RTP/AVP 97\r\n" + tc.media + "\r\n"),
-			}, nil)
-			if err != nil {
-				t.Fatalf("resolveTracks: %v", err)
-			}
-			tr := newTrack(0, dr.described[0], SetupOptions{}, 1, nil)
+			tr := trackFromMedia(t, tc.media)
 			var got []audiostream.Frame
 			c := &Client{cfg: Config{OnFrame: func(f audiostream.Frame) { got = append(got, f) }}}
 
@@ -77,7 +102,16 @@ func TestMediaGap(t *testing.T) {
 				}
 			}
 
+			// Packets that bring the stream to where a checked codec is measured.
+			var lead uint32
+			if tc.checked {
+				lead = tc.clock/tc.ticks + 2
+			}
+
 			ts := -tc.ticks // the second packet starts on the 32-bit wrap
+			for i := lead; i > 0; i-- {
+				send("leading up to the first", uint16(1-i), ts-i*tc.ticks, 1, 0, 0)
+			}
 			send("first", 1, ts, 1, 0, 0)
 			ts += tc.ticks
 			send("contiguous across the wrap", 2, ts, 1, 0, 0)
@@ -113,11 +147,100 @@ func TestMediaGap(t *testing.T) {
 			send("after a lost packet", seq, ts, 1, packet, 1)
 
 			ts += 3 * tc.clock
-			send("new SSRC", 100, ts, 2, 0, 0)
+			seq = 100
+			send("new SSRC", seq, ts, 2, 0, 0)
+			contiguous := func(packets uint32) {
+				for range packets {
+					seq++
+					ts += tc.ticks
+					send("contiguous after the new SSRC", seq, ts, 2, 0, 0)
+				}
+			}
+			if tc.checked {
+				// The new source has to confirm the length itself.
+				contiguous(lead * 3 / 4)
+				seq++
+				ts += tc.ticks + tc.clock/2
+				send("500 ms dropped within a second of the new SSRC", seq, ts, 2, 0, 0)
+				contiguous(lead)
+			}
 			// Only a hole tells whether measuring moved on to the new source: against
 			// the old position its frames just look early.
 			ts += tc.ticks + tc.clock/2
-			send("500 ms dropped after the new SSRC", 101, ts, 2, 500*time.Millisecond, 0)
+			send("500 ms dropped after the new SSRC", seq+1, ts, 2, 500*time.Millisecond, 0)
+		})
+	}
+}
+
+// The later access units of a packet start where the ones before them end, whatever
+// the RTP clock.
+func TestAccessUnitPTS(t *testing.T) {
+	t.Parallel()
+	aac := buildAUHeaders([]byte{1, 2}, []byte{3, 4})
+	const frame24k = 42666666 * time.Nanosecond // 1024 samples at 24 kHz
+	for _, tc := range []struct {
+		name, media string
+		payload     []byte
+		want        time.Duration // PTS of the second access unit
+	}{
+		{"AAC", aacMedia("24000/2", "1310"), aac, frame24k},
+		{"AAC on twice the core rate", aacMedia("48000/2", "131056e598"), aac, frame24k},
+		{"AAC on a 90 kHz clock", aacMedia("90000/2", "1310"), aac, frame24k},
+		{"AAC-LD", aacMedia("48000/2", "b99100"), aac, 10666666 * time.Nanosecond},
+		{"AAC on a clock its rate cannot go with", aacMedia("8000/1", "1408"), aac, 128 * time.Millisecond},
+		{"AAC without a config", aacMedia("16000/1", ""), aac, 64 * time.Millisecond},
+		{"MP4A-LATM on a 90 kHz clock", latmMedia("90000", "410026203fc0"), latmV3Payload, frame24k},
+		{"MP4A-LATM on a clock its rate cannot go with", latmMedia("8000", "410026203fc0"), latmV3Payload, 128 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tr := trackFromMedia(t, tc.media)
+			var pts []time.Duration
+			c := &Client{cfg: Config{OnFrame: func(f audiostream.Frame) { pts = append(pts, f.PTS) }}}
+			c.process(tr, rtp.Packet{
+				Header:  rtp.Header{Version: 2, Marker: true, PayloadType: 97, SequenceNumber: 1, SSRC: 1},
+				Payload: tc.payload,
+			}, time.Unix(1, 0))
+			if want := []time.Duration{0, tc.want}; !slices.Equal(pts, want) {
+				t.Errorf("PTS = %v, want %v", pts, want)
+			}
+		})
+	}
+}
+
+// These streams declare a frame length that agrees with the RTP clock and is wrong.
+// None of their timestamps may be taken for a gap.
+func TestMediaGapNeedsMatchingTimestamps(t *testing.T) {
+	t.Parallel()
+	au := []byte{1, 2}
+	for _, tc := range []struct {
+		name, media string
+		step        uint32
+		payload     []byte
+	}{
+		{"HE-AAC copied to MP4A-LATM by FFmpeg", latmMedia("48000/2", "400023203fc0"), 2048, latmV2},
+		{"HE-AAC through MediaMTX", aacMedia("24000/2", "1310"), 5 * 2048, buildAUHeaders(au, au, au, au, au)},
+		{"FLAC", "a=rtpmap:97 FLAC/48000/2", 7680, flacFrame4096},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tr := trackFromMedia(t, tc.media)
+			frames := 0
+			c := &Client{cfg: Config{OnFrame: func(f audiostream.Frame) {
+				frames++
+				if f.MediaGap != 0 {
+					t.Errorf("frame %d: MediaGap = %v, want 0", frames, f.MediaGap)
+				}
+			}}}
+			for i := range uint32(200) {
+				c.process(tr, rtp.Packet{
+					Header:  rtp.Header{Version: 2, Marker: true, PayloadType: 97, SequenceNumber: uint16(i), Timestamp: i * tc.step, SSRC: 1},
+					Payload: tc.payload,
+				}, time.Unix(1, 0))
+			}
+			if frames < 200 {
+				t.Errorf("delivered %d frames, want at least 200", frames)
+			}
 		})
 	}
 }

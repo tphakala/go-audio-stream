@@ -52,7 +52,7 @@ func deliverBenchCases(tb testing.TB) []deliverBenchCase {
 	// AAC: build the depacketizer exactly as resolveFormat does for a CodecAAC
 	// source, and a single complete AU packet (Marker set) so deliverAAC emits one
 	// frame per call.
-	dp, err := aac.New(aac.Config{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024})
+	dp, err := aac.New(aac.Config{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3})
 	if err != nil {
 		tb.Fatalf("aac.New: %v", err)
 	}
@@ -86,7 +86,7 @@ func deliverBenchCases(tb testing.TB) []deliverBenchCase {
 		},
 		{
 			name: "aac",
-			c:    &Client{kind: kindAAC, aac: dp, cfg: Config{ClockRate: 44100, OnFrame: noop}},
+			c:    &Client{kind: kindAAC, aac: dp, auSamples: 1024, auRate: 44100, cfg: Config{ClockRate: 44100, OnFrame: noop}},
 			pkt:  rtp.Packet{Header: rtp.Header{Timestamp: 480, Marker: true}, Payload: aacPayload},
 			up:   up,
 		},

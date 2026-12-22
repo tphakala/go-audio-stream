@@ -28,9 +28,6 @@ func TestConfigFromAAC(t *testing.T) {
 	if cfg.SizeLength != 13 || cfg.IndexLength != 3 || cfg.IndexDeltaLength != 3 {
 		t.Errorf("field widths = %d/%d/%d, want 13/3/3", cfg.SizeLength, cfg.IndexLength, cfg.IndexDeltaLength)
 	}
-	if cfg.SamplesPerFrame != 1024 {
-		t.Errorf("SamplesPerFrame = %d, want 1024", cfg.SamplesPerFrame)
-	}
 }
 
 func TestNewTrackAACHbrCaseInsensitive(t *testing.T) {
@@ -267,7 +264,7 @@ func buildAUFragment(declaredSize int, data []byte) []byte {
 // field widths used across the delivery tests.
 func newAACDepacketizer(t *testing.T) *aac.Depacketizer {
 	t.Helper()
-	dp, err := aac.New(aac.Config{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024})
+	dp, err := aac.New(aac.Config{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3})
 	if err != nil {
 		t.Fatalf("aac.New: %v", err)
 	}
@@ -620,7 +617,7 @@ func TestDeliverRaw(t *testing.T) {
 
 func TestDeliverAACSingleAU(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
 	tr.baseSet.Store(true)
 	au := []byte{0x11, 0x22, 0x33}
 	pkt := rtp.Packet{Header: rtp.Header{Timestamp: 100, Marker: true}, Payload: buildAUHeaders(au)}
@@ -647,7 +644,7 @@ func TestDeliverAACMultipleAUs(t *testing.T) {
 	t.Parallel()
 	// baseTS equals the packet timestamp, as the hot path seeds it on the
 	// first frame, so the first AU's PTS is 0 and later AUs interpolate.
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), baseTS: 200}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024, baseTS: 200}
 	tr.baseSet.Store(true)
 	au0, au1, au2 := []byte{1, 2}, []byte{3, 4, 5}, []byte{6}
 	pkt := rtp.Packet{Header: rtp.Header{Timestamp: 200, Marker: true}, Payload: buildAUHeaders(au0, au1, au2)}
@@ -663,7 +660,7 @@ func TestDeliverAACMultipleAUs(t *testing.T) {
 	if frames[0].SeqGap != 5 || frames[1].SeqGap != 0 || frames[2].SeqGap != 0 {
 		t.Errorf("SeqGaps = %d/%d/%d, want 5/0/0", frames[0].SeqGap, frames[1].SeqGap, frames[2].SeqGap)
 	}
-	// PTS interpolates by SamplesPerFrame (1024) per AU at 16000 Hz.
+	// PTS advances by the 1024 samples of each AU.
 	// 1024 and 2048 ticks at 16 kHz. Literals rather than a re-derivation, so
 	// the assertion cannot drift along with the arithmetic it is checking.
 	wantPTS := []time.Duration{0, 64 * time.Millisecond, 128 * time.Millisecond}
@@ -682,7 +679,7 @@ func TestDeliverAACMultipleAUs(t *testing.T) {
 
 func TestDeliverAACMalformed(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
 	tr.baseSet.Store(true)
 	// A one-byte payload is too short for the AU-headers-length field.
 	pkt := rtp.Packet{Header: rtp.Header{Marker: true}, Payload: []byte{0x00}}
@@ -702,7 +699,7 @@ func TestDeliverAACMalformed(t *testing.T) {
 // fragment-start packet delivered no frame to carry it.
 func TestDeliverAACSeqGapCarriesToReassembledAU(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
 	tr.baseSet.Store(true)
 
 	// A packet was lost right before the fragment start. The fragment-start
@@ -739,7 +736,7 @@ func TestDeliverAACSeqGapCarriesToReassembledAU(t *testing.T) {
 // frame, and a plain gap in between (resetDepacketizer(false)) must not wipe it.
 func TestDeliverAACMalformedRetainsGap(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
 	tr.baseSet.Store(true)
 
 	// A malformed packet (one byte, too short for the AU-headers-length) carrying
@@ -769,7 +766,7 @@ func TestDeliverAACMalformedRetainsGap(t *testing.T) {
 // frame completes.
 func TestDeliverAACAccumulatesStrandedGaps(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
 	tr.baseSet.Store(true)
 
 	// Two malformed packets, each carrying a distinct gap, deliver no frame; the
@@ -791,7 +788,7 @@ func TestDeliverAACAccumulatesStrandedGaps(t *testing.T) {
 // source's first frame.
 func TestDeliverAACSSRCResetClearsPendingGap(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
 	tr.baseSet.Store(true)
 
 	// A malformed packet leaves a gap of 3 pending.
@@ -815,7 +812,7 @@ func TestDeliverAACSSRCResetClearsPendingGap(t *testing.T) {
 // later frame reporting SeqGap 0 rather than a stale accumulated gap.
 func TestDeliverAACNilOnFrameDrainsPendingGap(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
 	tr.baseSet.Store(true)
 
 	// Fragment start and completion, both with a nil callback. The gap of 4 is
@@ -1229,7 +1226,7 @@ func TestZeroAllocSteadyStateDelivery(t *testing.T) {
 	now := time.Unix(1, 0)
 	noop := func(audiostream.Frame) {}
 
-	aacTr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
+	aacTr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024, auRate: 16000}
 	aacTr.baseSet.Store(true)
 	aacPkt := rtp.Packet{Header: rtp.Header{Timestamp: 0, Marker: true}, Payload: buildAUHeaders([]byte{1, 2, 3, 4})}
 
@@ -1252,6 +1249,9 @@ func TestZeroAllocSteadyStateDelivery(t *testing.T) {
 	mp3Tr := newMP3Track()
 	mp3Pkt := rtp.Packet{Header: rtp.Header{Timestamp: 0}, Payload: mpaRTPPayload(0, mp3Frame())}
 
+	flacTr := newFLACTrack()
+	flacPkt := rtp.Packet{Header: rtp.Header{Timestamp: 0, Marker: true}, Payload: flacFrame4096}
+
 	cases := []struct {
 		name string
 		tr   *track
@@ -1269,6 +1269,7 @@ func TestZeroAllocSteadyStateDelivery(t *testing.T) {
 		{name: "raw", tr: rawTr, pkt: rawPkt, maxAlloc: 0},
 		{name: "l16", tr: l16Tr, pkt: l16Pkt, maxAlloc: 0},
 		{name: "mp3", tr: mp3Tr, pkt: mp3Pkt, maxAlloc: 0},
+		{name: "flac", tr: flacTr, pkt: flacPkt, maxAlloc: 0},
 	}
 	for _, tc := range cases {
 		tc.tr.deliver(tc.pkt, rtp.Update{Timestamp: 0}, now, noop) // pre-warm reusable buffers

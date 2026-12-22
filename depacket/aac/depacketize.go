@@ -102,13 +102,17 @@ func (d *Depacketizer) parseAUHeaders(payload []byte) (headers []auHeader, dataS
 // across packets it buffers the bytes and returns (nil, nil) until the
 // final fragment arrives, then returns the single reassembled AU.
 //
-// marker is the RTP marker bit; rtpTime is unused by the transform and is
-// accepted only to document the per-AU offset contract (offsets are
-// relative, so the caller adds rtpTime itself). Any malformed input
+// Each AU is the raw access-unit bytes, ready to hand to an AAC decoder
+// such as github.com/tphakala/go-aac. It may alias the payload or the
+// depacketizer's internal reassembly buffer and is valid only until the
+// next call to Depacketize or Reset; copy to retain.
+//
+// marker is the RTP marker bit; rtpTime is unused by the transform. Any
+// malformed input
 // returns a sentinel error and never panics; on a fragment error the
 // reassembly state is reset so the next packet starts clean.
-func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) ([]AU, error) {
-	_ = rtpTime // relative offsets only; the caller owns the absolute clock.
+func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) ([][]byte, error) {
+	_ = rtpTime // the caller owns the clock.
 
 	headers, dataStart, err := d.parseAUHeaders(payload)
 	if err != nil {
@@ -149,7 +153,7 @@ func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) 
 			d.Reset()
 			return nil, ErrAUSizeOverflow
 		case marker: // len(d.frag) == d.fragTotalSize: completion.
-			d.aus = append(d.aus, AU{Data: d.frag, RTPOffset: 0})
+			d.aus = append(d.aus, d.frag)
 			d.fragActive = false
 			d.fragTotalSize = 0
 			// Do not clear d.frag: the returned AU aliases it until the
@@ -190,10 +194,7 @@ func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) 
 		if headers[i].size > len(payload)-offset {
 			return nil, ErrAUSizeOverflow
 		}
-		d.aus = append(d.aus, AU{
-			Data:      payload[offset : offset+headers[i].size],
-			RTPOffset: uint32(i) * uint32(d.cfg.SamplesPerFrame),
-		})
+		d.aus = append(d.aus, payload[offset:offset+headers[i].size])
 		offset += headers[i].size
 	}
 	// Trailing bytes after the last AU (offset < len(payload)) are ignored:

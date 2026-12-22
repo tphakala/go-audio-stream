@@ -2,6 +2,7 @@ package rtsp_test
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,6 +167,47 @@ func TestDescribeLATMOutOfBandMalformedConfigASCNil(t *testing.T) {
 	}
 	if latm.AudioSpecificConfig != nil {
 		t.Errorf("AudioSpecificConfig = % x, want nil (malformed StreamMuxConfig, resolveLATMASC error branch)", latm.AudioSpecificConfig)
+	}
+}
+
+// TestLATMConfigEndsAfterASC covers the config GStreamer sends for HE-AAC: it ends
+// after the AudioSpecificConfig, which carries the SBR extension. The track must
+// not degrade to raw payloads, which begin with a length byte.
+func TestLATMConfigEndsAfterASC(t *testing.T) {
+	sdp := strings.Replace(latmOutOfBandSDP, "400024203fc0", "40002620adcb30", 1)
+	s := testserver.New(t, testserver.Options{Handle: func(sc *testserver.ServerConn) {
+		pairs, err := sc.Handshake(testserver.HandshakeConfig{
+			SDP:            sdp,
+			SessionID:      testSessionID,
+			SessionTimeout: testTimeoutS,
+		})
+		if err != nil {
+			return
+		}
+		_ = sc.InjectFrame(pairs[0].RTP, buildRTPPacket(ptLATM, 1, 1024, 0xA1B2C3D4, true, []byte{0x03, 0xAA, 0xBB, 0xCC}))
+		drainRequests(sc)
+	}})
+
+	events := make(chan latmEvent, 1)
+	c, err := rtsp.Dial(t.Context(), rtsp.Config{
+		URL:     s.URL("/stream"),
+		Timeout: testTimeout,
+		OnFrame: func(f audiostream.Frame) {
+			events <- latmEvent{kind: eventFrame, data: bytes.Clone(f.Data)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer closeAndWait(t, c)
+
+	tracks := describeSetupPlay(t, c, nil)
+	latm, _ := tracks[0].Codec.(audiostream.CodecMP4ALATM)
+	if want := []byte{0x13, 0x10, 0x56, 0xE5, 0x98}; !bytes.Equal(latm.AudioSpecificConfig, want) {
+		t.Errorf("AudioSpecificConfig = % x, want % x", latm.AudioSpecificConfig, want)
+	}
+	if got, want := recvLATMEvent(t, events).data, []byte{0xAA, 0xBB, 0xCC}; !bytes.Equal(got, want) {
+		t.Errorf("frame = % x, want % x", got, want)
 	}
 }
 

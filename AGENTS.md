@@ -63,7 +63,8 @@ supervisor/           Reconnecting wrapper (Factory, backoff with jitter, State 
 depacket/{aac,latm,opus,g711,g726,mp3,flac}   RTP payload to frames, one Depacketizer per RTP stream
 packet/{l16,opus,flac}                        Send-side inverses of the above (no RTP header or clock)
 
-internal/             adts, adtsframe, mp3, mp4 (framers/parsers); httpauth (Basic/Digest);
+internal/             adts, adtsframe, mp3, mp4 (framers/parsers); asc, flac (frame length from an
+                      AudioSpecificConfig or a FLAC frame header); httpauth (Basic/Digest);
                       idle (monotonic read-idle watchdog clock);
                       mediatime (overflow-safe PTS and media-gap math); opustoc (Opus packet length);
                       urltarget (credential-safe URL handling);
@@ -74,9 +75,9 @@ tools/tools.go        Anchors lint-only deps for `go mod tidy`
 testdata/fixtures/    Scrubbed, committed protocol fixtures
 ```
 
-Frame production differs by source and consumers rely on it: RTSP and `udpsource` `ModeRTP` take PTS from the unwrapped RTP clock and report `SeqGap` from sequence tracking; `httpsource` and `ModePCM` derive PTS from the delivered-sample count and report RTPTime and SeqGap as 0; `hlssource` accumulates PTS from access-unit durations and reports dropped or `EXT-X-GAP` segments as `SeqGap`. `MediaGap` is measured from RTP timestamps for the codecs whose frame length the library works out (L16, G.711, G.726, Opus, MP3), and from the declared duration of `EXT-X-GAP` segments; everywhere else it is 0. Keep that consistent when touching a source.
+Frame production differs by source and consumers rely on it: RTSP and `udpsource` `ModeRTP` take PTS from the unwrapped RTP clock and report `SeqGap` from sequence tracking; `httpsource` and `ModePCM` derive PTS from the delivered-sample count and report RTPTime and SeqGap as 0; `hlssource` accumulates PTS from access-unit durations and reports dropped or `EXT-X-GAP` segments as `SeqGap`. `MediaGap` is measured from RTP timestamps for the codecs whose frame length the library works out: L16, G.711, G.726, Opus and MP3, and AAC, MP4A-LATM and FLAC once the timestamps have confirmed the declared length for a second (`mediatime.CheckedGap`). It also comes from the declared duration of `EXT-X-GAP` segments; everywhere else it is 0. Keep that consistent when touching a source.
 
-A depacketizer carries reassembly state for one RTP stream and is not safe for concurrent use. Depacketizers return raw access units plus relative tick offsets; the caller (pipeline) owns clocks, PTS and `Frame` construction.
+A depacketizer carries reassembly state for one RTP stream and is not safe for concurrent use. Depacketizers return raw access units and, where the config can change, the length of each; the caller (pipeline) owns clocks, ticks, PTS and `Frame` construction. Only `depacket/mp3` is given the clock and returns tick offsets.
 
 ## Testing approach
 
@@ -115,7 +116,7 @@ Releases are tag-driven (`v*.*.*` triggers `release.yml`, which cross-builds str
 - Lint config is `.golangci.yaml` (adapted from BirdNET-Go: gocritic with ruleguard, revive, errorlint, exhaustive with `default` counting as exhaustive, gocognit 50, modernize, perfsprint). Use `errors.New` for constant messages, not `fmt.Errorf` (enforced by `rules/rules.go`). Fix new findings rather than disabling a linter.
 - Error strings are prefixed with the package name (`audiostream:`, `supervisor:`, and so on). Wrap with `%w`. Sentinels are matched with `errors.Is`; typed errors expose an `Is` method for their category and are recovered with `errors.As`.
 - Package docs are real documentation and are kept in sync with behaviour: each source's `doc.go` states its scope, terminal causes and what is out of scope. Update it, and the README Status section, whenever scope changes. Doc claims that are false for some transport or source are defects.
-- Deliberately coarse behaviour is documented where it is implemented (Receiver Reports carry no jitter or fraction-lost, only AAC-hbr among RFC 3640 modes, AAC PTS interpolation assumes 1024 samples per frame). Do not paper over these; either fix them or keep the note accurate.
+- Deliberately coarse behaviour is documented where it is implemented (Receiver Reports carry no jitter or fraction-lost, only AAC-hbr among RFC 3640 modes). Do not paper over these; either fix them or keep the note accurate.
 - Comments explain why (the protocol quirk, the failure being avoided), cite the RFC or spec section where one applies, and match the surrounding density.
 - Adding a codec touches: a `Codec*` variant in `codec.go`, `PayloadKindFor` in `format.go`, SDP mapping in `rtsp/sdp/codec.go`, a depacketizer under `depacket/`, delivery in `rtsp/pipeline.go` and `udpsource` (with the frame length for `MediaGap` if it can be worked out), tests and a fuzz target, `stream-doctor` reporting, the README coverage list, and the depacketizer list in the release text of `release.yml`.
 - Adding a source means implementing `audiostream.Source`, a compile-time assertion for it (see `httpsource/source_assert_test.go`), the read-idle watchdog returning `ErrReadTimeout`, credential-stripped `Info`, and a note in `supervisor` docs if it has per-session state a consumer must know about.

@@ -17,7 +17,7 @@ func FuzzParseAUHeaders(f *testing.F) {
 	for _, s := range seeds {
 		f.Add(s)
 	}
-	d, err := New(Config{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024})
+	d, err := New(Config{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3})
 	if err != nil {
 		f.Fatalf("New: %v", err)
 	}
@@ -41,7 +41,7 @@ func FuzzParseAUHeaders(f *testing.F) {
 func FuzzDepacketize(f *testing.F) {
 	f.Add([]byte{0x00, 0x10, 0x00, 0x20, 0xAA, 0xBB, 0xCC, 0xDD}, true,
 		[]byte{0x00, 0x10, 0x00, 0x30, 0x11}, false)
-	d, err := New(Config{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024})
+	d, err := New(Config{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3})
 	if err != nil {
 		f.Fatalf("New: %v", err)
 	}

@@ -16,6 +16,8 @@ import (
 	"github.com/tphakala/go-audio-stream/depacket/g711"
 	"github.com/tphakala/go-audio-stream/depacket/g726"
 	"github.com/tphakala/go-audio-stream/depacket/opus"
+	aschdr "github.com/tphakala/go-audio-stream/internal/asc"
+	flachdr "github.com/tphakala/go-audio-stream/internal/flac"
 	"github.com/tphakala/go-audio-stream/internal/idle"
 	"github.com/tphakala/go-audio-stream/internal/mediatime"
 	"github.com/tphakala/go-audio-stream/internal/opustoc"
@@ -113,10 +115,18 @@ type Client struct {
 	// udpsource-side copy: an access unit is delivered synchronously to OnFrame
 	// before the next Depacketize call that could overwrite its aliased backing.
 	aac *aac.Depacketizer
+	// auSamples and auRate are how long an AAC access unit lasts, from the
+	// AudioSpecificConfig. auRate is 0 without one, and when it names no rate the
+	// RTP clock can go with.
+	auSamples int
+	auRate    int
 	// flac reassembles FLAC frames across RTP packets for a CodecFLAC ModeRTP
 	// source, nil otherwise. Like aac it carries cross-packet fragment state, so
 	// it is dropped on both a sequence gap and an SSRC change (see resetReassembly).
 	flac *flac.Depacketizer
+	// flacRate is the sampling rate in STREAMINFO, for frames whose header leaves
+	// it out; 0 when the caller supplied none.
+	flacRate int
 	// g726 is the ITU-T G.726 ADPCM decoder for a CodecG726 ModeRTP source,
 	// nil otherwise. It carries adaptive state across packets, so it is reset
 	// only on an SSRC change, never on a plain sequence gap.
@@ -145,9 +155,11 @@ type Client struct {
 	// 32-bit build; see takeGap.
 	pendingGap uint64
 
-	// gap measures Frame.MediaGap for the codecs whose frame length is known. Like
-	// pendingGap it is reader-owned and restarts only on an SSRC reset.
-	gap mediatime.Gap
+	// gap measures Frame.MediaGap for the codecs whose frame length is certain,
+	// checked for AAC and FLAC. Like pendingGap they are reader-owned and restart
+	// only on an SSRC reset.
+	gap     mediatime.Gap
+	checked mediatime.CheckedGap
 
 	// tsBase rebases the RTP timestamp so the first delivered frame is at PTS 0,
 	// as the other sources deliver. Stream.Observe reports the absolute unwrapped
@@ -286,8 +298,7 @@ func (c *Client) resolveRTPCodec() error {
 		c.kind = kindOpus
 	case audiostream.CodecAAC:
 		c.kind = kindAAC
-		// Build the depacketizer once (applyDefaults has already filled
-		// SamplesPerFrame). Surface a bad width as this package's own
+		// Build the depacketizer once. Surface a bad width as this package's own
 		// ErrInvalidConfig: aac.ErrConfigInvalid is an internal detail, and
 		// wrapping it keeps the udpsource error contract stable while still
 		// letting errors.Is reach the precise cause through the chain.
@@ -295,7 +306,6 @@ func (c *Client) resolveRTPCodec() error {
 			SizeLength:       c.cfg.AAC.SizeLength,
 			IndexLength:      c.cfg.AAC.IndexLength,
 			IndexDeltaLength: c.cfg.AAC.IndexDeltaLength,
-			SamplesPerFrame:  c.cfg.AAC.SamplesPerFrame,
 		})
 		if derr != nil {
 			return fmt.Errorf("%w: AAC params: %w", ErrInvalidConfig, derr)
@@ -307,8 +317,11 @@ func (c *Client) resolveRTPCodec() error {
 		// CodecAAC value itself wins; AACParams.AudioSpecificConfig is the
 		// fallback.
 		if len(codec.AudioSpecificConfig) == 0 && len(c.cfg.AAC.AudioSpecificConfig) > 0 {
-			c.cfg.Codec = audiostream.CodecAAC{AudioSpecificConfig: c.cfg.AAC.AudioSpecificConfig}
+			codec.AudioSpecificConfig = c.cfg.AAC.AudioSpecificConfig
+			c.cfg.Codec = codec
 		}
+		samples, rate := aschdr.Parse(codec.AudioSpecificConfig)
+		c.auSamples, c.auRate = samples, aschdr.RateOn(c.cfg.ClockRate, rate)
 	case audiostream.CodecG726:
 		// Build the decoder once, with the caller's codeword packing (RFC 3551 by
 		// default, AAL2 for an AAL2-G726 stream). A bad bit rate or packing
@@ -324,6 +337,7 @@ func (c *Client) resolveRTPCodec() error {
 	case audiostream.CodecFLAC:
 		c.kind = kindFLAC
 		c.flac = flac.New()
+		c.flacRate = flachdr.StreamInfoRate(codec.StreamInfo)
 	case audiostream.CodecUnknown:
 		c.kind = kindOpaque
 	case nil:
@@ -628,6 +642,7 @@ func (c *Client) processRTP(pkt rtp.Packet, now time.Time) {
 		c.pendingGap = 0
 		// The new source has its own timestamps, unrelated to the old position.
 		c.gap = mediatime.Gap{}
+		c.checked = mediatime.CheckedGap{}
 	}
 	// Re-seed the PTS origin on the first packet and on every SSRC change, so the
 	// media timeline starts at 0 and restarts cleanly for a new stream, and publish
@@ -781,8 +796,9 @@ func (c *Client) takeGap() int {
 }
 
 // mediaGap returns the media missing before the delivered frame out, which
-// starts at ts, or 0 for a codec whose frame length is unknown. Duplicates never
-// get here, so every frame moves the position.
+// starts at ts, or 0 for a codec whose frame length is unknown. AAC and FLAC have
+// their own delivery paths and measure with checkedGap. Duplicates never get to
+// either, so every frame moves the position.
 func (c *Client) mediaGap(ts uint64, out []byte) time.Duration {
 	clock := uint64(c.cfg.ClockRate)
 	var samples int
@@ -798,6 +814,13 @@ func (c *Client) mediaGap(ts uint64, out []byte) time.Duration {
 		return 0
 	}
 	return c.gap.Next(ts, clock, uint64(samples), clock)
+}
+
+// checkedGap returns the media missing before a frame of samples at rate Hz that
+// starts offset ticks into the packet stamped ts, for a codec whose declared frame
+// length can be wrong.
+func (c *Client) checkedGap(ts, offset uint64, samples, rate int) time.Duration {
+	return c.checked.Next(ts, offset, uint64(c.cfg.ClockRate), uint64(samples), uint64(rate))
 }
 
 // relTicks rebases an absolute unwrapped RTP timestamp to the media origin
@@ -819,7 +842,7 @@ func (c *Client) relTicks(ts uint64) uint64 {
 // fragment). A malformed payload is counted once and skipped, keeping the reader
 // running, matching the single-frame codecs.
 //
-// Each AU.Data is valid only until the next Depacketize call: within one packet
+// Each access unit is valid only until the next Depacketize call: within one packet
 // the multi-AU slices are disjoint windows into pkt.Payload, and a reassembled
 // fragment aliases the depacketizer's own buffer. The reader is single-threaded
 // and calls OnFrame synchronously here before any further Depacketize, so the
@@ -845,8 +868,9 @@ func (c *Client) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 	// A buffering fragment completes no access unit yet: not a frame and not an
 	// error. Its wire bytes are already counted; it surfaces as a frame when its
 	// final fragment arrives.
+	var at mediatime.Offset
 	for i := range aus {
-		c.payload.Add(uint64(len(aus[i].Data)))
+		c.payload.Add(uint64(len(aus[i])))
 		// Report the pending gap on the first AU only and clear it, so summing
 		// SeqGap across the frames of this packet counts each loss once. The drain
 		// happens even when OnFrame is nil so the counter cannot grow unbounded.
@@ -854,15 +878,17 @@ func (c *Client) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 		if c.cfg.OnFrame == nil {
 			continue
 		}
-		// Each access unit's PTS advances by its RTPOffset within the packet, so a
-		// multi-AU packet spaces its units by SamplesPerFrame.
+		// Each access unit of a packet starts where the one before it ends.
+		offset := at.Ticks()
+		at.Add(uint64(c.auSamples), uint64(c.cfg.ClockRate), uint64(c.auRate))
 		c.cfg.OnFrame(audiostream.Frame{
 			TrackID:    0,
-			Data:       aus[i].Data,
+			Data:       aus[i],
 			RTPTime:    pkt.Header.Timestamp,
-			PTS:        mediatime.PTSFromSamples(c.relTicks(up.Timestamp+uint64(aus[i].RTPOffset)), c.cfg.ClockRate),
+			PTS:        mediatime.PTSFromSamples(c.relTicks(up.Timestamp+offset), c.cfg.ClockRate),
 			ReceivedAt: now,
 			SeqGap:     seqGap,
+			MediaGap:   c.checkedGap(up.Timestamp, offset, c.auSamples, c.auRate),
 		})
 	}
 }
@@ -905,6 +931,10 @@ func (c *Client) deliverFLAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 	if c.cfg.OnFrame == nil {
 		return
 	}
+	samples, rate := flachdr.FrameLength(frame)
+	if samples != 0 && rate == 0 {
+		rate = c.flacRate
+	}
 	c.cfg.OnFrame(audiostream.Frame{
 		TrackID:    0,
 		Data:       frame,
@@ -912,6 +942,7 @@ func (c *Client) deliverFLAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 		PTS:        mediatime.PTSFromSamples(c.relTicks(up.Timestamp), c.cfg.ClockRate),
 		ReceivedAt: now,
 		SeqGap:     gap,
+		MediaGap:   c.checkedGap(up.Timestamp, 0, samples, rate),
 	})
 }
 
