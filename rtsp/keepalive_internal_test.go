@@ -1,11 +1,14 @@
 package rtsp
 
 import (
+	"io"
 	"math"
+	"net"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
@@ -169,5 +172,136 @@ func TestReceiverReportDuringSourceChange(t *testing.T) {
 	wg.Wait()
 	if !answered && !t.Failed() {
 		t.Error("no report answered a Sender Report, so none could mix two sources")
+	}
+}
+
+// reportingClient returns a Client whose tracks each got a Sender Report just now, and
+// the peer's end of its connection. A write blocks until the peer reads.
+func reportingClient(t *testing.T, tracks int) (*Client, net.Conn) {
+	t.Helper()
+	conn, peer := net.Pipe()
+	t.Cleanup(func() { _, _ = conn.Close(), peer.Close() })
+	c := &Client{conn: conn, cfg: Config{Timeout: 10 * time.Second}, closing: make(chan struct{})}
+	for id := range tracks {
+		c.tracks = append(c.tracks, &track{id: id, rtcpChannel: 2*id + 1, rr: reception{media: true, lastSR: 1, lastSRAt: time.Now()}})
+	}
+	return c, peer
+}
+
+// reportLen is the length of an interleaved Receiver Report with one block.
+const reportLen = 36
+
+// readReportDelay reads one interleaved Receiver Report and returns its delay since
+// the last Sender Report.
+func readReportDelay(t *testing.T, peer net.Conn) time.Duration {
+	t.Helper()
+	buf := make([]byte, reportLen)
+	_ = peer.SetReadDeadline(time.Now().Add(time.Minute))
+	if _, err := io.ReadFull(peer, buf); err != nil {
+		t.Fatal(err)
+	}
+	frame, _, err := ParseInterleaved(buf)
+	if err != nil {
+		t.Fatalf("%v in % x", err, buf)
+	}
+	_, block := decodeReceiverReport(t, frame.Payload)
+	return time.Duration(block.DelaySinceLastSR) * time.Second >> 16
+}
+
+// The write of the first track's report can block, so the second one must take its
+// time after that.
+func TestReceiverReportDelayPerTrack(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c, peer := reportingClient(t, 2)
+		time.Sleep(time.Second)
+		go c.sendReceiverReports()
+		time.Sleep(4 * time.Second)
+		for i, want := range []time.Duration{time.Second, 5 * time.Second} {
+			if got := readReportDelay(t, peer); got != want {
+				t.Errorf("track %d: delay = %v, want %v", i, got, want)
+			}
+		}
+	})
+}
+
+// When a write times out in the middle of a message, its rest goes out ahead of the
+// next one. Without that the server would take the next message for the rest. The
+// next report takes its time after the rest is sent, since that can block too.
+func TestPartialWriteIsFinished(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c, peer := reportingClient(t, 1)
+		const head = 10
+		sent := make(chan struct{})
+		go func() {
+			defer close(sent)
+			c.sendReceiverReports() // times out after 10 s
+			c.sendReceiverReports() // times out after 20 s, before the rest is sent
+			c.sendReceiverReports()
+		}()
+		if _, err := io.ReadFull(peer, make([]byte, head)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(24 * time.Second)
+		if _, err := io.ReadFull(peer, make([]byte, reportLen-head)); err != nil {
+			t.Fatal(err)
+		}
+		if got := readReportDelay(t, peer); got != 24*time.Second {
+			t.Errorf("delay = %v, want 24s", got)
+		}
+		<-sent
+	})
+}
+
+// Whatever is sent next finishes a half-sent message first, also when that takes more
+// than one write. A message of which nothing was sent is not kept.
+func TestNextMessageFinishesPartialWrite(t *testing.T) {
+	t.Parallel()
+	const uri = "rtsp://cam/s"
+	for _, tc := range []struct {
+		name string
+		send func(c *Client)
+		want string
+	}{
+		{"message", func(c *Client) { _ = c.writeMessage([]byte("RTSP/1.0 200 OK")) }, "RTSP/1.0 200 OK"},
+		{"request", func(c *Client) {
+			_ = c.writeAuthorizedRequest(&Request{Method: methodDescribe, URL: uri, CSeq: 1})
+		}, "DESCRIBE " + uri},
+		{"keepalive", (*Client).sendKeepalive, "OPTIONS " + uri},
+		{"TEARDOWN", (*Client).sendTeardownBestEffort, "TEARDOWN " + uri},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				c, peer := reportingClient(t, 0)
+				c.baseURL = uri
+				sent := make(chan struct{})
+				go func() {
+					defer close(sent)
+					// Each of these times out after 10 s.
+					_ = c.writeMessage([]byte("unread"))
+					_ = c.writeMessage([]byte("half-sent"))
+					_ = c.writeMessage([]byte("behind the rest"))
+					tc.send(c)
+				}()
+				read := func(want string) {
+					t.Helper()
+					buf := make([]byte, len(want))
+					_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+					if n, err := io.ReadFull(peer, buf); err != nil || string(buf) != want {
+						t.Fatalf("read %q, %v, want %q", buf[:n], err, want)
+					}
+				}
+				time.Sleep(11 * time.Second)
+				read("half")
+				time.Sleep(10 * time.Second)
+				read("-s")
+				time.Sleep(10 * time.Second)
+				read("ent" + tc.want)
+				_ = peer.Close()
+				<-sent
+			})
+		})
 	}
 }

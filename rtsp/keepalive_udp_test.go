@@ -5,6 +5,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/tphakala/go-audio-stream/rtsp/rtp"
 )
 
 // rtcpReportIntervalUDP must scale rtcpReportInterval by a factor in
@@ -28,13 +30,13 @@ func TestKeepaliveUDPReportIntervalWithinRFC3550Bounds(t *testing.T) {
 	}
 }
 
-// decodeUDPReceiverReport pulls the reporter SSRC and first block's SSRC and
-// highest sequence out of a marshaled RTCP Receiver Report, matching the wire
+// decodeReceiverReport pulls the reporter SSRC and the fields of the first block
+// that tests check out of a marshaled RTCP Receiver Report, matching the wire
 // layout rtp.ReceiverReport.Marshal produces (RFC 3550 section 6.4.2). It is a
 // direct byte assertion rather than a shared parser: keepalive_test.go's
 // parseReceiverReport lives in the external rtsp_test package and is not
 // reachable from here.
-func decodeUDPReceiverReport(t *testing.T, payload []byte) (reporterSSRC, blockSSRC, highestSeq uint32) {
+func decodeReceiverReport(t *testing.T, payload []byte) (reporterSSRC uint32, block rtp.ReportBlock) {
 	t.Helper()
 	if len(payload) < 8+24 {
 		t.Fatalf("receiver report too short: %d bytes", len(payload))
@@ -48,10 +50,11 @@ func decodeUDPReceiverReport(t *testing.T, payload []byte) (reporterSSRC, blockS
 	if payload[0]&0x1f != 1 {
 		t.Fatalf("report count = %d, want 1", payload[0]&0x1f)
 	}
-	reporterSSRC = binary.BigEndian.Uint32(payload[4:8])
-	blockSSRC = binary.BigEndian.Uint32(payload[8:12])
-	highestSeq = binary.BigEndian.Uint32(payload[16:20])
-	return reporterSSRC, blockSSRC, highestSeq
+	return binary.BigEndian.Uint32(payload[4:8]), rtp.ReportBlock{
+		SSRC:             binary.BigEndian.Uint32(payload[8:12]),
+		HighestSequence:  binary.BigEndian.Uint32(payload[16:20]),
+		DelaySinceLastSR: binary.BigEndian.Uint32(payload[28:32]),
+	}
 }
 
 // sendReceiverReportsUDP must emit one RTCP Receiver Report datagram per
@@ -81,7 +84,7 @@ func TestKeepaliveUDPSendReceiverReportsEmitsDatagram(t *testing.T) {
 		media:        map[int]*mediaSockets{0: m},
 	}
 
-	c.sendReceiverReportsUDP(time.Now())
+	c.sendReceiverReportsUDP()
 
 	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)
@@ -92,15 +95,15 @@ func TestKeepaliveUDPSendReceiverReportsEmitsDatagram(t *testing.T) {
 		t.Fatalf("reading receiver report datagram: %v", rerr)
 	}
 
-	reporterSSRC, blockSSRC, highestSeq := decodeUDPReceiverReport(t, buf[:n])
+	reporterSSRC, block := decodeReceiverReport(t, buf[:n])
 	if reporterSSRC != 0xCAFEBABE {
 		t.Errorf("ReporterSSRC = %#x, want %#x", reporterSSRC, uint32(0xCAFEBABE))
 	}
-	if blockSSRC != 0x0BADF00D {
-		t.Errorf("block SSRC = %#x, want %#x", blockSSRC, uint32(0x0BADF00D))
+	if block.SSRC != 0x0BADF00D {
+		t.Errorf("block SSRC = %#x, want %#x", block.SSRC, uint32(0x0BADF00D))
 	}
-	if highestSeq != 101 {
-		t.Errorf("HighestSequence = %d, want 101", highestSeq)
+	if block.HighestSequence != 101 {
+		t.Errorf("HighestSequence = %d, want 101", block.HighestSequence)
 	}
 }
 
@@ -128,7 +131,7 @@ func TestKeepaliveUDPSendReceiverReportsSkipsDiscardTracks(t *testing.T) {
 		media:  map[int]*mediaSockets{0: m},
 	}
 
-	c.sendReceiverReportsUDP(time.Now())
+	c.sendReceiverReportsUDP()
 
 	if err := peer.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)

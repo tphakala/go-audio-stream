@@ -70,7 +70,7 @@ func (c *Client) keepaliveLoop() {
 			c.sendKeepalive()
 		case <-reports.C:
 			if udpPinned {
-				c.sendReceiverReportsUDP(time.Now())
+				c.sendReceiverReportsUDP()
 				// The interval varies per tick, so the ticker is reset to a
 				// fresh randomized value after each fire rather than run at a
 				// fixed period.
@@ -95,9 +95,12 @@ func rtcpReportIntervalUDP() time.Duration {
 // fire-and-forget: it allocates a CSeq, registers no pending channel, and never
 // waits for a reply. Liveness is judged by the watchdog on received frames,
 // never by a keepalive reply (many cameras never reply). A write error is
-// ignored; the reader's next read will fail and funnel shutdown. Credentials
-// come from marshalBareRequest, which every request built outside roundTrip
-// shares.
+// ignored: on a dead connection the reader's next read will fail and funnel
+// shutdown, and on plain TCP what a timed-out write left unsent goes out first next
+// time. Over TLS every write after one that has timed out fails, so no more keepalives
+// go out and the server may end the session at its own timeout.
+// Credentials come from marshalBareRequest, which every request built outside
+// roundTrip shares.
 func (c *Client) sendKeepalive() {
 	c.mu.Lock()
 	method := c.keepaliveMethod
@@ -123,10 +126,7 @@ func (c *Client) sendKeepalive() {
 			"method", method, "error", err)
 		return
 	}
-	if err := c.armWriteDeadline(c.cfg.Timeout); err != nil {
-		return
-	}
-	_, _ = c.conn.Write(raw)
+	_ = c.send(raw)
 }
 
 // sendReceiverReports emits one RTCP Receiver Report per non-discard track on
@@ -138,24 +138,36 @@ func (c *Client) sendReceiverReports() {
 	reporter := c.reporterSSRC
 	c.mu.Unlock()
 
-	now := time.Now()
 	for _, tr := range tracks {
-		if tr.discard {
-			continue
+		if !tr.discard {
+			c.sendReceiverReport(tr, reporter)
 		}
-		rr := tr.buildReceiverReport(reporter, now)
-		raw, err := MarshalInterleaved(tr.rtcpChannel, rr.Marshal())
-		if err != nil {
-			// Only reachable for a channel outside 0-255 or an oversized
-			// report, neither of which a later tick would fix. Skip this
-			// track's report and keep the others: Receiver Reports are
-			// advisory, and one track's failure is not the session's.
-			logWarn(c.cfg.Logger, "could not marshal a receiver report; skipping this track",
-				"track", tr.id, "error", err)
-			continue
-		}
-		_ = c.writeMessage(raw)
 	}
+}
+
+// sendReceiverReport sends one track's report. The report says how long ago the last
+// Sender Report came, and the server derives the round-trip time from that, so it is
+// built only after everything that can block: the lock and the rest of a half-sent
+// message.
+func (c *Client) sendReceiverReport(tr *track, reporter uint32) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.armWriteDeadline(c.cfg.Timeout) != nil || c.writeUnsent() != nil {
+		return
+	}
+	rr := tr.buildReceiverReport(reporter, time.Now())
+	raw, err := MarshalInterleaved(tr.rtcpChannel, rr.Marshal())
+	if err != nil {
+		// Only reachable for a channel outside 0-255 or an oversized
+		// report, neither of which a later tick would fix. Skip this
+		// track's report and keep the others: Receiver Reports are
+		// advisory, and one track's failure is not the session's.
+		logWarn(c.cfg.Logger, "could not marshal a receiver report; skipping this track",
+			"track", tr.id, "error", err)
+		return
+	}
+	// Under the deadline set above, so that one report blocks for one Timeout at most.
+	_ = c.write(raw)
 }
 
 // sendReceiverReportsUDP emits one RTCP Receiver Report per non-discard track
@@ -166,7 +178,7 @@ func (c *Client) sendReceiverReports() {
 // forget under a bounded deadline: a failed write is logged and ignored here,
 // never funneled into shutdown, because Receiver Reports are advisory and a
 // truly dead path is instead caught by the RTP receiver's own read failure.
-func (c *Client) sendReceiverReportsUDP(now time.Time) {
+func (c *Client) sendReceiverReportsUDP() {
 	c.mu.Lock()
 	tracks := c.tracks
 	reporter := c.reporterSSRC
@@ -185,8 +197,9 @@ func (c *Client) sendReceiverReportsUDP(now time.Time) {
 			// than panic on a nil socket.
 			continue
 		}
+		now := time.Now()
 		rr := tr.buildReceiverReport(reporter, now)
-		if err := m.rtcpConn.SetWriteDeadline(time.Now().Add(c.cfg.Timeout)); err != nil {
+		if err := m.rtcpConn.SetWriteDeadline(now.Add(c.cfg.Timeout)); err != nil {
 			logWarn(c.cfg.Logger, "could not arm a receiver report write deadline; skipping this track",
 				"track", tr.id, "error", err)
 			continue

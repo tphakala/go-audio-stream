@@ -683,7 +683,7 @@ func (c *Client) sendTeardownBestEffort() {
 	// either be clobbered by it (aborting the TEARDOWN) or would itself undo
 	// the immediate deadline the interrupt just installed.
 	c.armTeardownDeadlines()
-	if _, werr := c.conn.Write(raw); werr != nil {
+	if werr := c.write(raw); werr != nil {
 		// Nothing to do about it during shutdown, but returning here skips a
 		// discard read that cannot receive an answer to a request that was
 		// never sent.
