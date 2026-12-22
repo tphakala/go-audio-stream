@@ -588,12 +588,14 @@ func TestHeldFrameKeepsReceiveTime(t *testing.T) {
 				cfg := &Config{OnFrame: func(f audiostream.Frame) { got = append(got, f.ReceivedAt.Sub(start)) }}
 				c := newMemClient(t, handler, cfg, newTSDemux(),
 					&mediaPlaylist{targetDuration: reload, segments: []mediaSegment{{seq: 1, uri: memHost + segURL1}}})
+				// Open leaves the frames of its segment behind, read before the reader starts.
+				c.pending = []pendingAU{{data: []byte{1}, readAt: start.Add(-time.Second)}}
 				go c.reader()
 				if err := c.Wait(t.Context()); !errors.Is(err, ErrStreamEnded) {
 					t.Errorf("Wait = %v, want ErrStreamEnded", err)
 				}
-				if !slices.Equal(got, tc.want) {
-					t.Errorf("frames received at %v, want %v", got, tc.want)
+				if want := slices.Concat([]time.Duration{-time.Second}, tc.want); !slices.Equal(got, want) {
+					t.Errorf("frames received at %v, want %v", got, want)
 				}
 			})
 		})
