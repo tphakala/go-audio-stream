@@ -51,10 +51,11 @@ func (o *Offset) Add(samples, clock, rate uint64) {
 // Do not use it for Opus: with DTX a stream may never have one second without a
 // gap.
 //
-// A confirmed length that becomes wrong is noticed by the gaps it causes. That can
-// fail, and then they go on, when three or more packets share each stamp, or when
-// the stamps jitter by more than the frames became longer. A change from 960 to 1024
-// samples is only 1.3 ms at 48 kHz.
+// A confirmed length that becomes too short is noticed by the gaps it causes. That
+// can fail, and then they go on, when three or more packets share each stamp, or
+// when the stamps jitter by more than the frames became longer. A change from 960 to
+// 1024 samples is only 1.3 ms at 48 kHz. A length that becomes too long is never
+// noticed, and later gaps are reported short or not at all.
 //
 // clock must be the same in every call. The zero value is ready to use. It is not
 // safe for concurrent use.
