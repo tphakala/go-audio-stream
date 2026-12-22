@@ -170,6 +170,7 @@ func TestVODDeliversAllSegmentsThenEnds(t *testing.T) {
 	}
 	srv := vodServer(t, order, segs)
 	col := &collector{}
+	start := time.Now()
 	c, err := Open(t.Context(), Config{URL: srv.URL + "/vod.m3u8", OnFrame: col.onFrame})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -179,6 +180,12 @@ func TestVODDeliversAllSegmentsThenEnds(t *testing.T) {
 	}
 	if col.count() != len(wantAUs) {
 		t.Fatalf("delivered %d AUs, want %d", col.count(), len(wantAUs))
+	}
+	// Every segment, also the first one, which Open demuxes, was read in between.
+	for i, f := range col.frames {
+		if f.ReceivedAt.Before(start) || f.ReceivedAt.After(time.Now()) {
+			t.Errorf("frame %d ReceivedAt = %v, want a time since %v", i, f.ReceivedAt, start)
+		}
 	}
 	// Byte identity end to end: the delivered AUs equal the fixture's, in order,
 	// across the pending-first-segment and streamed-remainder boundary.

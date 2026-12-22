@@ -45,9 +45,13 @@ func TestFMP4DemuxDeliversSamplesAndDurations(t *testing.T) {
 	frag := buildFragment(1, samples, 1024)
 	var durs []time.Duration
 	got := [][]byte{}
-	if err := d.demux(frag, time.Time{}, false, func(au []byte, dur time.Duration, _ time.Time) {
+	readAt := time.Unix(5, 0)
+	if err := d.demux(frag, readAt, false, func(au []byte, dur time.Duration, at time.Time) {
 		got = append(got, bytes.Clone(au))
 		durs = append(durs, dur)
+		if !at.Equal(readAt) {
+			t.Errorf("sample %d read at %v, want %v", len(got)-1, at, readAt)
+		}
 	}); err != nil {
 		t.Fatalf("demux: %v", err)
 	}

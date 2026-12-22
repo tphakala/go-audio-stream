@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	audiostream "github.com/tphakala/go-audio-stream"
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
 )
 
@@ -95,8 +96,11 @@ func TestReceiverReportDescribesCurrentSource(t *testing.T) {
 		SSRC: first, HighestSequence: 14, CumulativeLost: 3, LastSR: first, DelaySinceLastSR: 2 << 16,
 	})
 
+	c.cfg.OnFrame = func(audiostream.Frame) {
+		check("inside the first callback of a new source", rtp.ReportBlock{SSRC: second, HighestSequence: 500})
+	}
 	receiveFrom(t, c, tr, second, 500)
-	check("after the source changed", rtp.ReportBlock{SSRC: second, HighestSequence: 500})
+	c.cfg.OnFrame = nil
 	c.handleRTCP(tr, senderReportFrom(first), at)
 	check("after a late report from the old source", rtp.ReportBlock{SSRC: second, HighestSequence: 500})
 	c.handleRTCP(tr, senderReportFrom(second), at)
@@ -115,6 +119,13 @@ func TestReceiverReportDescribesCurrentSource(t *testing.T) {
 	if s := tr.reception().lastSRAt.String(); !strings.Contains(s, " m=") {
 		t.Errorf("Sender Report time %q has no monotonic reading", s)
 	}
+
+	tr = &track{kind: deliverRaw, clockRate: 8000, sdpPayloadType: payloadTypeUnknown}
+	c.handleRTCP(tr, senderReportFrom(first), at)
+	receiveFrom(t, c, tr, first, 10)
+	check("a report ahead of its own source's media", rtp.ReportBlock{
+		SSRC: first, HighestSequence: 10, LastSR: first, DelaySinceLastSR: 2 << 16,
+	})
 }
 
 // Over UDP the media, the Sender Reports and the Receiver Reports of a track run on
