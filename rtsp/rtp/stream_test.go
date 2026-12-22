@@ -1,6 +1,7 @@
 package rtp_test
 
 import (
+	"cmp"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -110,8 +111,8 @@ func TestObserveBackwardTimestampBeforeStreamStartClampsToZero(t *testing.T) {
 }
 
 // A clock that steps back for good keeps the timeline going from the first packet
-// after the step. One bad stamp, jitter, late packets and decode order leave every
-// later stamp where it belongs.
+// after the step. One bad stamp, jitter, late packets and the usual decode order leave
+// every later stamp where it belongs.
 func TestObserveClockStep(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -120,6 +121,7 @@ func TestObserveClockStep(t *testing.T) {
 		want   []uint64 // nil for the stamps unchanged
 		seq    []uint16 // nil for 1, 2, 3 and so on
 		ssrc   []uint32 // nil for the same one throughout
+		clock  int      // 0 for 1000 Hz
 	}{
 		{
 			name:   "to before the first stamp",
@@ -151,6 +153,12 @@ func TestObserveClockStep(t *testing.T) {
 			name:   "one packet a second",
 			stamps: []int64{90000, 91000, 92000, 1000, 2000, 3000},
 			want:   []uint64{90000, 91000, 92000, 92000, 93000, 94000},
+		},
+		{
+			name:   "one packet a second on a clock of 1 Hz, where half a second is no whole tick",
+			stamps: []int64{10, 11, 12, 0, 1, 2},
+			want:   []uint64{10, 11, 12, 12, 13, 14},
+			clock:  1,
 		},
 		{
 			name:   "after a unit in two packets",
@@ -245,7 +253,7 @@ func TestObserveClockStep(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			s := rtp.Stream{ClockRate: 1000}
+			s := rtp.Stream{ClockRate: cmp.Or(tc.clock, 1000)}
 			got := make([]uint64, len(tc.stamps))
 			want := tc.want
 			for i, ts := range tc.stamps {
@@ -272,10 +280,12 @@ func TestObserveClockStep(t *testing.T) {
 // are only unwrapped.
 func TestObserveClockStepWithoutClockRate(t *testing.T) {
 	t.Parallel()
-	var s rtp.Stream
-	for i, ts := range []uint32{9000, 9020, 5000, 5020} {
-		if got := s.Observe(hdr(uint16(i), ts, 7)).Timestamp; got != uint64(ts) {
-			t.Errorf("Timestamp of %d = %d, want it unchanged", ts, got)
+	for _, clock := range []int{0, -8000} {
+		s := rtp.Stream{ClockRate: clock}
+		for i, ts := range []uint32{9000, 9020, 5000, 5020} {
+			if got := s.Observe(hdr(uint16(i), ts, 7)).Timestamp; got != uint64(ts) {
+				t.Errorf("clock rate %d: Timestamp of %d = %d, want it unchanged", clock, ts, got)
+			}
 		}
 	}
 }

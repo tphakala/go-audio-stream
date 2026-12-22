@@ -39,17 +39,19 @@
 // Reorderer, then drains them into the same depacketize-and-deliver pipeline the
 // interleaved reader uses, so OnFrame sees no difference between the two.
 //
-// Frame.PTS is unwrapped from the RTP clock and starts at 0 with the first
-// packet (or at the origin Play's RTP-Info names), Frame.RTPTime is the
-// packet's own timestamp, and Frame.SeqGap comes from sequence-number tracking.
-// When the sender's clock steps back, PTS goes on from the last packet with the
-// sender's own spacing. A step back of up to about half a second is taken for
-// jitter and PTS follows it, one of more than half the 32-bit timestamp range looks
-// like a jump forward, and a new SSRC starts PTS over at 0. A silence or a loss of
-// more than half a second soon after a step back, that ends near the clock before
-// the step, can take PTS back as well. Over TCP, a late packet from before the step can
-// get a PTS that is ahead by the whole step. The PTS of the frames after it is not
-// affected, but MediaGap can miss a loss for about half a second.
+// Frame.PTS is unwrapped from the RTP clock and starts at 0 with the first packet
+// (or at the origin Play's RTP-Info names), Frame.RTPTime is the packet's own
+// timestamp, and Frame.SeqGap comes from sequence-number tracking. When the
+// sender's clock steps back, PTS normally goes on from the last packet with the
+// sender's own spacing. PTS follows a small step back, which looks like jitter: up
+// to about half a second when the packets are close together, more when they are
+// far apart. A step back of more than half the 32-bit timestamp range looks like a
+// jump forward, and a new SSRC starts PTS over at 0. A silence, a loss or a bad
+// timestamp around a step, or an unusual decode order of video, can be misread,
+// and PTS can then go back or stay off for good. Over TCP, a late packet from
+// before the step can get a PTS that is ahead by the whole step. The PTS of the
+// frames after it is not affected, but MediaGap can miss a loss for about half a
+// second.
 //
 // When the sequence numbers start over together with the clock, the packets look
 // late until the numbers have passed the old highest one. Over UDP they are dropped

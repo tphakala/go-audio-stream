@@ -18,10 +18,9 @@ type Stream struct {
 	cycles  uint16
 
 	// last is the stamp of the last packet that was not late. jumped is true after a
-	// stamp far from the one before it, until it is clear that the sender meant it:
-	// left is then the stamp before the jump, and since is the position the jump led
-	// to. Without a jump, left is the last stamp different from last, and since means
-	// nothing. See place.
+	// jump, until later stamps show whether the sender meant it, and since is then the
+	// position that the last jump led to. left is an earlier stamp that the next one is
+	// measured from as well. See place.
 	last, left stamp
 	jumped     bool
 	since      int64
@@ -57,8 +56,8 @@ type Update struct {
 	// reordered packet; N when N sequence numbers were skipped.
 	Gap uint64
 	// Timestamp is the packet's position on a 64-bit timeline that starts at the
-	// first packet's raw timestamp. The timeline goes on when the sender's clock
-	// steps back, so from then on it differs from the raw timestamps. It is never
+	// first packet's raw timestamp. The timeline normally goes on when the sender's
+	// clock steps back, so from then on it differs from the raw timestamps. It is never
 	// below 0: a position before that is reported as 0.
 	Timestamp uint64
 	// SSRCReset is true when this packet began a new SSRC and the Stream
@@ -134,9 +133,9 @@ func (s *Stream) start(ts uint32) uint64 {
 //
 // A stamp far behind the last one has two possible reasons: the sender's clock
 // stepped back for good, or this one stamp is bad. Only later packets show which,
-// but this one is delivered now. So it is placed where it would be if the clock had
-// just run on, one packet spacing after the last packet, and the stamp before it is
-// remembered in left. The next stamp then decides:
+// but this one is delivered now. So it is placed after the last one by the distance in
+// spacing, which is at most half a second, and left holds an earlier stamp to measure
+// from when this one turns out to be bad. The next stamp then decides:
 //
 //   - It is close to this one: the clock did step back. It is placed by its distance
 //     from this one, so the timeline goes on with the sender's own spacing.
@@ -154,17 +153,18 @@ func (s *Stream) start(ts uint32) uint64 {
 //
 // Some input can be read in two ways, and these limits follow from the choice:
 //
-//   - Two or more bad stamps in a row that rise by more than half a second between
-//     them count as a new clock. The timeline stays ahead when the sender returns.
+//   - Several bad stamps in a row can count as a new clock. The timeline can then stay
+//     ahead when the sender returns.
 //   - A step back into the range that the last packet's own jump forward skipped
 //     looks like decode order or the end of a bad stamp. The timeline goes back.
+//   - An unusual decode order of video can look like a step back, such as 0 3 4 1 2
+//     with pictures more than half a second apart. The timeline can then stay ahead
+//     for good.
 //   - A step back of more than half the 32-bit range looks like a jump forward.
-//   - A step back of more than half a second, but by less than about two packet
-//     spacings more, can be taken for one bad stamp followed by an early one. The
-//     timeline goes back.
-//   - A silence or a loss of more than half a second soon after a step back, that
-//     ends near the clock before the step, looks like the end of a bad stamp. The
-//     timeline can go back.
+//   - A small step back can be taken for one bad stamp followed by an early one, the
+//     more so the further apart the packets are. The timeline goes back.
+//   - Soon after a step back, a silence, a loss or a bad stamp can look like the end of
+//     a bad stamp. The timeline can then go back, or stay off for good.
 //   - A late packet from before a step back is placed ahead by the whole step when the
 //     clock before the step is forgotten, or when its stamp is more than half a second
 //     before the last one of that clock. The timeline does not move.
@@ -177,7 +177,7 @@ func (s *Stream) start(ts uint32) uint64 {
 //     go back too.
 func (s *Stream) place(ts uint32, late bool) uint64 {
 	limit := int64(s.ClockRate) / 2
-	if limit <= 0 {
+	if s.ClockRate <= 0 {
 		limit = math.MaxInt32 + 1 // the clock is unknown, so no distance is a jump
 	}
 	// prev is the stamp that ts is measured from, and d the distance.
@@ -215,8 +215,8 @@ func (s *Stream) place(ts uint32, late bool) uint64 {
 // returns reports whether a stamp is to be measured from left instead of last. d and
 // e are its distances from last and from left.
 func (s *Stream) returns(d, e, limit int64) bool {
-	// While no stamp has moved past the jump, only one stamp value speaks for it, so
-	// left is as likely to be right as last.
+	// While the last stamp is not past the jump, little speaks for it, so left is as
+	// likely to be right as last.
 	alone := s.jumped && s.last.pos <= s.since
 	switch {
 	case e < -limit:
