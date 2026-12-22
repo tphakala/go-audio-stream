@@ -208,39 +208,64 @@ func (s *Supervisor) run(ctx context.Context) {
 	// handed would otherwise keep it alive until the caller also calls Close.
 	// runCancel is idempotent, so this is safe alongside initiateShutdown.
 	defer s.runCancel()
-	defer s.recoverRun()
+	defer s.recoverRun(ctx)
 	s.loop(ctx)
 }
 
 // recoverRun turns an end of the run loop without a terminal state, by a panic or
 // by runtime.Goexit, into a clean terminal failure. recover reports nil for a
-// Goexit just as for a normal return, so the state tells the two apart. It closes
-// any live source (outside mu, per the lock discipline) so an end mid-session does
-// not leak it, cancels the run context, and records the panic or
-// audiostream.ErrCallbackExit as the StateFailed cause. It runs before
-// close(done), so a Wait unblocks only after the failure has been recorded.
-func (s *Supervisor) recoverRun() {
+// Goexit just as for a normal return, so the state tells the two apart. It records
+// the panic or audiostream.ErrCallbackExit as the cause, unless a Close came first,
+// cancels the run context, and closes any live source (outside mu, per the lock
+// discipline) so an end mid-session does not leak it. It runs before close(done),
+// so a Wait unblocks only after all of that.
+func (s *Supervisor) recoverRun(ctx context.Context) {
 	r := recover()
-	s.mu.Lock()
-	ended := s.state == StateClosed || s.state == StateFailed
-	cur := s.current
-	s.current = nil
-	s.mu.Unlock()
-	if ended {
-		return
-	}
 	err := audiostream.ErrCallbackExit
 	if r != nil {
 		err = fmt.Errorf("supervisor: recovered panic in run loop: %v", r)
-		if s.logger != nil {
-			s.logger.Warn("supervisor: recovered panic in run loop", "panic", r)
-		}
 	}
-	if cur != nil {
-		_ = cur.Close()
+	s.mu.Lock()
+	if s.state == StateClosed || s.state == StateFailed {
+		s.mu.Unlock()
+		return
+	}
+	// Settled before the wait below, so that a Close during it does not replace the
+	// cause.
+	end := StateClosed
+	if s.termErr == nil {
+		s.termErr, end = err, StateFailed
+	}
+	cur := s.current
+	s.mu.Unlock()
+	if r != nil && s.logger != nil {
+		s.logger.Warn("supervisor: recovered panic in run loop", "panic", r)
 	}
 	s.runCancel()
-	s.finish(StateFailed, err)
+	if cur != nil {
+		_ = cur.Close()
+		if r == nil {
+			s.awaitStopped(ctx, cur)
+		}
+		s.clearCurrent()
+	}
+	s.setState(StateChange{State: end, Err: s.termError()})
+}
+
+// awaitStopped waits until src, which has been closed, delivers no more frames, as
+// the run loop does before it ends, and keeps its final stats. It is not for a
+// source that panicked: that one may hold a lock and never return. The goroutine is
+// there for a source whose Wait calls runtime.Goexit, which would otherwise cut
+// recoverRun short.
+func (s *Supervisor) awaitStopped(ctx context.Context, src audiostream.Source) {
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		defer func() { _ = recover() }()
+		_ = src.Wait(ctx)
+		s.captureFinal(src)
+	}()
+	<-stopped
 }
 
 // loop drives connect, deliver, and reconnect until a terminal condition. It
@@ -332,8 +357,7 @@ func (s *Supervisor) setState(sc StateChange) {
 
 // finish records the terminal cause (first cause wins) and phase under mu and
 // emits the terminal transition. It is the non-Close terminal path: StateFailed
-// for a non-retryable error, a recovered panic or a callback that called
-// runtime.Goexit.
+// for a non-retryable error.
 //
 // A concurrent Close (or a Wait-context cancel) can win the race for termErr in
 // the narrow window between the loop's ctx.Err() check and this lock: only

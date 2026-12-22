@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
@@ -785,26 +786,51 @@ func TestOnStatePanicRecovered(t *testing.T) {
 
 // TestOnStateGoexitBecomesFailed covers an OnState that ends the supervising
 // goroutine, as t.FailNow in a consumer's test does, first while a source is live
-// and then again in the report of that failure: Wait still returns the cause, and
-// the live source is closed.
+// and then again in the report of that failure. Wait still returns the cause, but
+// only once the source has stopped delivering, and a Close meanwhile comes too late
+// to replace the cause.
 func TestOnStateGoexitBecomesFailed(t *testing.T) {
-	t.Parallel()
-	src := newFakeSource(1)
-	src.block = make(chan struct{})
-	ff := &fakeFactory{steps: []*factoryStep{{src: src}}}
-	s := newWithClock(Config{Factory: ff.make, OnState: func(sc StateChange) {
-		if sc.State != StateConnecting {
-			runtime.Goexit()
-		}
-	}}, newFakeClock())
+	synctest.Test(t, func(t *testing.T) {
+		src := lingeringSource{newFakeSource(1), make(chan struct{})}
+		src.stats.Tracks = map[int]audiostream.TrackStats{0: {Packets: 7}}
+		factory := func(context.Context) (audiostream.Source, error) { return src, nil }
+		s := newWithClock(Config{Factory: factory, OnState: func(sc StateChange) {
+			if sc.State != StateConnecting {
+				runtime.Goexit()
+			}
+		}}, newFakeClock())
 
-	mustWait(t, s, audiostream.ErrCallbackExit)
-	if s.State() != StateFailed {
-		t.Errorf("State = %v, want Failed", s.State())
-	}
-	if got := src.closeCount.Load(); got != 1 {
-		t.Errorf("live source Close count = %d, want 1", got)
-	}
+		synctest.Wait()
+		select {
+		case <-s.done:
+			t.Error("the supervisor ended while its source was still running")
+		default:
+		}
+		_ = s.Close()
+		close(src.stopped)
+		mustWait(t, s, audiostream.ErrCallbackExit)
+		if s.State() != StateFailed {
+			t.Errorf("State = %v, want Failed", s.State())
+		}
+		if got := src.closeCount.Load(); got != 1 {
+			t.Errorf("live source Close count = %d, want 1", got)
+		}
+		if got := s.Stats().Tracks[0].Packets; got != 7 {
+			t.Errorf("Stats after the end: Packets = %d, want the last session's 7", got)
+		}
+	})
+}
+
+// lingeringSource is a source whose OnFrame is still running when it is told to
+// end: its Wait returns once stopped is closed, whatever its context does.
+type lingeringSource struct {
+	*fakeSource
+	stopped chan struct{}
+}
+
+func (l lingeringSource) Wait(ctx context.Context) error {
+	<-l.stopped
+	return ctx.Err()
 }
 
 // TestCloseDuringFactoryErrorBackoff pins the FIRST backoffSleep call site
