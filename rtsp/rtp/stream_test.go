@@ -1,6 +1,7 @@
 package rtp_test
 
 import (
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -108,79 +109,209 @@ func TestObserveBackwardTimestampBeforeStreamStartClampsToZero(t *testing.T) {
 	}
 }
 
-// A stamp before the start of the timeline is reported as 0. One bad stamp, also
-// on every packet of a fragmented unit, costs nothing after that, and a clock that
-// stepped back for good goes on from there with the sender's own spacing.
-func TestObserveStampBeforeStreamStart(t *testing.T) {
+// A clock that steps back for good keeps the timeline going from the first packet
+// after the step. One bad stamp, jitter, late packets and decode order leave every
+// later stamp where it belongs.
+func TestObserveClockStep(t *testing.T) {
 	t.Parallel()
-	type pkt struct {
-		seq  uint16
-		ts   int64
-		ssrc uint32
-	}
 	for _, tc := range []struct {
-		name string
-		pkts []pkt
-		want []uint64
+		name   string
+		stamps []int64
+		want   []uint64 // nil for the stamps unchanged
+		seq    []uint16 // nil for 1, 2, 3 and so on
+		ssrc   []uint32 // nil for the same one throughout
 	}{
 		{
-			"one bad stamp",
-			[]pkt{{1, 3880, 7}, {2, 4840, 7}, {3, -2000, 7}, {4, 5800, 7}, {5, 6760, 7}},
-			[]uint64{3880, 4840, 0, 5800, 6760},
+			name:   "to before the first stamp",
+			stamps: []int64{5000, 5020, 5040, 100, 120, 140},
+			want:   []uint64{5000, 5020, 5040, 5060, 5080, 5100},
 		},
 		{
-			"the same bad stamp on three packets",
-			[]pkt{{1, 4840, 7}, {2, -2000, 7}, {3, -2000, 7}, {4, -2000, 7}, {5, 5800, 7}},
-			[]uint64{4840, 0, 0, 0, 5800},
+			name:   "to after the first stamp, soon after a silence",
+			stamps: []int64{0, 20, 9000, 9020, 5000, 5020},
+			want:   []uint64{0, 20, 9000, 9020, 9040, 9060},
 		},
 		{
-			"followed by an earlier one",
-			[]pkt{{1, 4840, 7}, {2, -2000, 7}, {3, -3000, 7}, {4, 5800, 7}},
-			[]uint64{4840, 0, 0, 5800},
+			name:   "twice",
+			stamps: []int64{9000, 9020, 5000, 5020, 1000, 1020},
+			want:   []uint64{9000, 9020, 9040, 9060, 9080, 9100},
 		},
 		{
-			"a permanent step",
-			[]pkt{{1, 4840, 7}, {2, -2000, 7}, {3, -1040, 7}, {4, -80, 7}, {5, 880, 7}},
-			[]uint64{4840, 0, 960, 1920, 2880},
+			name:   "by almost half the range",
+			stamps: []int64{1000, 1020, 1040 - 1<<31, 1060 - 1<<31},
+			want:   []uint64{1000, 1020, 1040, 1060},
 		},
 		{
-			// Measured from the last good stamp, the third and the fourth one are more
-			// than half the range back, which reads as ahead of it.
-			"back by almost half the range, then a little earlier",
-			[]pkt{{1, 1000, 7}, {2, 1010 - 1<<31, 7}, {3, -990 - 1<<31, 7}, {4, -30 - 1<<31, 7}, {5, 930 - 1<<31, 7}},
-			[]uint64{1000, 0, 0, 960, 1920},
+			name:   "sequence numbers restart",
+			seq:    []uint16{300, 301, 1, 2, 3},
+			stamps: []int64{9000, 9020, 0, 20, 40},
+			want:   []uint64{9000, 9020, 9040, 9060, 9080},
 		},
 		{
-			"back by almost half the range, then a late packet",
-			[]pkt{{1, 1000, 7}, {3, 1010 - 1<<31, 7}, {2, 990 - 1<<31, 7}, {4, 1970, 7}},
-			[]uint64{1000, 0, 0, 1970},
+			name:   "one packet a second",
+			stamps: []int64{90000, 91000, 92000, 1000, 2000, 3000},
+			want:   []uint64{90000, 91000, 92000, 92000, 93000, 94000},
 		},
 		{
-			"two bad stamps with a good one between them",
-			[]pkt{{1, 4840, 7}, {2, -2000, 7}, {3, 5800, 7}, {4, -1040, 7}, {5, 6760, 7}},
-			[]uint64{4840, 0, 5800, 0, 6760},
+			name:   "after a unit in two packets",
+			stamps: []int64{9000, 9020, 9020, 100, 120},
+			want:   []uint64{9000, 9020, 9020, 9040, 9060},
 		},
 		{
-			"a late packet does not confirm a step",
-			[]pkt{{2, 4840, 7}, {3, -2000, 7}, {1, -1040, 7}, {4, 5800, 7}},
-			[]uint64{4840, 0, 0, 5800},
+			name:   "back to the old clock after more than half a second",
+			stamps: []int64{9000, 9020, 100, 400, 700, 9100},
+			want:   []uint64{9000, 9020, 9040, 9340, 9640, 18040},
 		},
 		{
-			"a new source starts afresh",
-			[]pkt{{1, 4840, 7}, {2, -2000, 7}, {1, 1000, 8}, {2, -1040, 8}, {3, 1960, 8}},
-			[]uint64{4840, 0, 1000, 0, 1960},
+			name:   "a late packet after the step",
+			seq:    []uint16{10, 11, 13, 12, 14, 15},
+			stamps: []int64{9000, 9020, 5000, 9040, 5020, 5040},
+			want:   []uint64{9000, 9020, 9040, 9040, 9060, 9080},
+		},
+		{
+			name:   "a late packet before the step",
+			seq:    []uint16{29, 30, 10, 31, 32},
+			stamps: []int64{9380, 9400, 9000, 100, 120},
+			want:   []uint64{9380, 9400, 9000, 9420, 9440},
+		},
+		{
+			name:   "several late packets",
+			seq:    []uint16{59, 60, 10, 25, 40, 61},
+			stamps: []int64{9980, 10000, 9000, 9300, 9600, 10020},
+		},
+		{
+			name:   "a packet 100 late",
+			seq:    []uint16{200, 201, 101, 202, 203},
+			stamps: []int64{9000, 9020, 7020, 9040, 9060},
+		},
+		{
+			name:   "sequence numbers restart 101 back",
+			seq:    []uint16{200, 201, 100, 101, 102},
+			stamps: []int64{9000, 9020, 0, 20, 40},
+			want:   []uint64{9000, 9020, 9040, 9060, 9080},
+		},
+		{
+			name:   "bad stamp back on three packets",
+			stamps: []int64{9000, 9020, 40, 40, 40, 9060, 9080},
+			want:   []uint64{9000, 9020, 9040, 9040, 9040, 9060, 9080},
+		},
+		{
+			name:   "two different bad stamps back",
+			stamps: []int64{9000, 9020, 5000, 100, 9080},
+			want:   []uint64{9000, 9020, 9040, 9060, 9080},
+		},
+		{
+			name:   "bad stamp back, then a loss",
+			stamps: []int64{9000, 9020, 40, 11000, 11020},
+			want:   []uint64{9000, 9020, 9040, 11000, 11020},
+		},
+		{
+			name:   "bad stamp back, the next one early",
+			stamps: []int64{9000, 9020, 8480, 8970, 9060},
+			want:   []uint64{9000, 9020, 9040, 8970, 9060},
+		},
+		{
+			name:   "bad stamp ahead",
+			stamps: []int64{0, 20, 70000, 60, 80},
+		},
+		{
+			name:   "bad stamp a little ahead, the next one early",
+			stamps: []int64{9000, 9020, 9480, 8960, 9080},
+		},
+		{
+			name:   "bad first stamp",
+			stamps: []int64{70000, 20, 40, 60},
+			want:   []uint64{70000, 70000, 70020, 70040},
+		},
+		{
+			name:   "half a second of jitter",
+			stamps: []int64{9000, 9500, 9000, 9040},
+		},
+		{
+			name:   "decode order, 5 pictures a second",
+			stamps: []int64{0, 1600, 800, 400, 200, 600, 1200, 1000, 1400, 3200, 2400},
+		},
+		{
+			name:   "decode order, one picture a second",
+			stamps: []int64{0, 4000, 1000, 2000, 3000, 8000, 5000},
+		},
+		{
+			name:   "a new SSRC during a step",
+			seq:    []uint16{1, 2, 3, 1, 2, 3},
+			ssrc:   []uint32{7, 7, 7, 8, 8, 8},
+			stamps: []int64{9000, 9020, 40, 9040, 60, 80},
+			want:   []uint64{9000, 9020, 9040, 9040, 9040, 9060},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var s rtp.Stream
-			got := make([]uint64, 0, len(tc.pkts))
-			for _, p := range tc.pkts {
-				got = append(got, s.Observe(hdr(p.seq, uint32(p.ts), p.ssrc)).Timestamp)
+			s := rtp.Stream{ClockRate: 1000}
+			got := make([]uint64, len(tc.stamps))
+			want := tc.want
+			for i, ts := range tc.stamps {
+				seq, ssrc := uint16(i+1), uint32(7)
+				if tc.seq != nil {
+					seq = tc.seq[i]
+				}
+				if tc.ssrc != nil {
+					ssrc = tc.ssrc[i]
+				}
+				got[i] = s.Observe(hdr(seq, uint32(ts), ssrc)).Timestamp
+				if tc.want == nil {
+					want = append(want, uint64(ts))
+				}
 			}
-			if !slices.Equal(got, tc.want) {
-				t.Errorf("Timestamp = %v, want %v", got, tc.want)
+			if !slices.Equal(got, want) {
+				t.Errorf("Timestamp = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// Without a clock rate a step back cannot be told from jitter, so the timestamps
+// are only unwrapped.
+func TestObserveClockStepWithoutClockRate(t *testing.T) {
+	t.Parallel()
+	var s rtp.Stream
+	for i, ts := range []uint32{9000, 9020, 5000, 5020} {
+		if got := s.Observe(hdr(uint16(i), ts, 7)).Timestamp; got != uint64(ts) {
+			t.Errorf("Timestamp of %d = %d, want it unchanged", ts, got)
+		}
+	}
+}
+
+// One bad stamp of any value, on one to three packets of a jittery stream, moves
+// no later stamp. The combinations are too many for a table.
+func TestObserveRecoversFromOneBadStamp(t *testing.T) {
+	t.Parallel()
+	const (
+		clock  = 90000
+		jitter = clock / 5
+		// The raw timestamps wrap soon after the start.
+		base = 1<<32 - 7000
+	)
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 20000 {
+		spacing := []int64{160, 960, 1920, 3600, 45000, 90000}[r.IntN(6)]
+		at, run := 2+r.IntN(8), 1+r.IntN(3)
+		bad := int64(r.Uint32())
+		if r.IntN(2) == 0 { // within 20 seconds
+			bad = base + int64(at)*spacing + r.Int64N(40*clock) - 20*clock
+		}
+		s := rtp.Stream{ClockRate: clock}
+		for i := range 20 {
+			ts := base + int64(i)*spacing
+			switch {
+			case i >= at && i < at+run:
+				s.Observe(hdr(uint16(i), uint32(bad), 7))
+				continue
+			case i > 0:
+				ts += r.Int64N(2*jitter+1) - jitter
+			}
+			if got := int64(s.Observe(hdr(uint16(i), uint32(ts), 7)).Timestamp); got != ts {
+				t.Fatalf("spacing %d, stamp %d on %d packets from %d: packet %d at %d, want %d",
+					spacing, bad, run, at, i, got, ts)
+			}
+		}
 	}
 }

@@ -294,3 +294,80 @@ func TestMediaGapFragmentedFLAC(t *testing.T) {
 		t.Errorf("after a lost frame: MediaGap = %v, want %v", gap, frameTime)
 	}
 }
+
+// When the sender's clock steps back for good, PTS goes on, no frame reports a gap
+// at the step, and a real one is still measured after it.
+func TestPTSAcrossClockStep(t *testing.T) {
+	t.Parallel()
+	const clock = 48000
+	au := []byte{1, 2}
+	for _, tc := range []struct {
+		name     string
+		media    string
+		ticks    uint32 // length of one frame
+		payload  []byte
+		frames   int // per packet
+		measured bool
+	}{
+		{"L16", "a=rtpmap:97 L16/48000", 960, make([]byte, 2*960), 1, true},
+		{"AAC, three units a packet", aacMedia("48000/2", "1190"), 1024, buildAUHeaders(au, au, au), 3, true},
+		{"unknown codec", "a=rtpmap:97 X-UNKNOWN/48000", 960, []byte{1}, 1, false},
+	} {
+		for _, step := range []struct {
+			name    string
+			back    uint32
+			restart bool // the sequence numbers start over too
+		}{
+			{"to before the first stamp", 15 * clock, false},
+			{"to after the first stamp", 5 * clock, false},
+			{"with new sequence numbers", 15 * clock, true},
+		} {
+			t.Run(tc.name+", "+step.name, func(t *testing.T) {
+				t.Parallel()
+				tr := trackFromMedia(t, tc.media)
+				var got []audiostream.Frame
+				c := &Client{cfg: Config{OnFrame: func(f audiostream.Frame) { got = append(got, f) }}}
+
+				packet := uint32(tc.frames) * tc.ticks
+				seq, ts := uint16(20000), uint32(clock)
+				var pos uint32 // where the packet belongs, from the first one
+				next := func() { seq, ts, pos = seq+1, ts+packet, pos+packet }
+				send := func(gap time.Duration) {
+					t.Helper()
+					got = got[:0]
+					c.process(tr, rtp.Packet{
+						Header:  rtp.Header{Version: 2, Marker: true, PayloadType: 97, SequenceNumber: seq, Timestamp: ts, SSRC: 1},
+						Payload: tc.payload,
+					}, time.Unix(1, 0))
+					if len(got) != tc.frames {
+						t.Fatalf("delivered %d frames, want %d", len(got), tc.frames)
+					}
+					for i := range got {
+						want := time.Duration(pos+uint32(i)*tc.ticks) * time.Second / clock
+						if got[i].PTS != want || got[i].MediaGap != gap {
+							t.Fatalf("frame %d at %v: PTS = %v, MediaGap = %v, want a gap of %v", i, want, got[i].PTS, got[i].MediaGap, gap)
+						}
+						gap = 0 // only the first frame of a packet carries it
+					}
+					next()
+				}
+
+				for range 10 * clock / packet {
+					send(0)
+				}
+				ts -= step.back
+				if step.restart {
+					seq = 1
+				}
+				for range clock / packet {
+					send(0)
+				}
+				if step.restart || !tc.measured {
+					return
+				}
+				next() // lost
+				send(time.Duration(packet) * time.Second / clock)
+			})
+		}
+	}
+}

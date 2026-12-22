@@ -53,8 +53,8 @@ rtsp/                 RTSP client. Wire layer (message, request, transport, stat
                       is pure; session layer (client, describe, setup, play, reader, keepalive, udp,
                       udprecv, pipeline, state) owns the socket and reader goroutine
 rtsp/sdp/             SDP parser and writer (RFC 8866 subset RTSP needs)
-rtsp/rtp/             RTP/RTCP parse and marshal, Stream (sequence tracking, timestamp unwrap, SSRC
-                      re-baseline), Reorderer, NTP and SenderClock helpers
+rtsp/rtp/             RTP/RTCP parse and marshal, Stream (sequence tracking, timestamp unwrap,
+                      clock steps, SSRC re-baseline), Reorderer, NTP and SenderClock helpers
 httpsource/           HTTP progressive client; WAV, L16, MP3, ADTS AAC framers
 udpsource/            Raw UDP source (ModeRTP / ModePCM), opt-in Reorder and RTCP
 hlssource/            HLS client, playlist parser, TS and fMP4 demuxers
@@ -75,7 +75,7 @@ tools/tools.go        Anchors lint-only deps for `go mod tidy`
 testdata/fixtures/    Scrubbed, committed protocol fixtures
 ```
 
-Frame production differs by source and consumers rely on it: RTSP and `udpsource` `ModeRTP` take PTS from the unwrapped RTP clock and report `SeqGap` from sequence tracking; `httpsource` and `ModePCM` derive PTS from the delivered-sample count and report RTPTime and SeqGap as 0; `hlssource` accumulates PTS from access-unit durations and reports dropped or `EXT-X-GAP` segments as `SeqGap`. `MediaGap` is measured from RTP timestamps for the codecs whose frame length the library works out: L16, G.711, G.726, Opus and MP3, and AAC, MP4A-LATM and FLAC once the timestamps have confirmed the declared length for a second, which starts over when the length changes or a run of gaps speaks against it (`mediatime.CheckedGap`). It also comes from the declared duration of `EXT-X-GAP` segments; everywhere else it is 0. Keep that consistent when touching a source.
+Frame production differs by source and consumers rely on it: RTSP and `udpsource` `ModeRTP` take PTS from the unwrapped RTP clock, which goes on when the sender's clock steps back by clearly more than half a second (`rtp.Stream`, whose comments list the exceptions), and report `SeqGap` from sequence tracking; `httpsource` and `ModePCM` derive PTS from the delivered-sample count and report RTPTime and SeqGap as 0; `hlssource` accumulates PTS from access-unit durations and reports dropped or `EXT-X-GAP` segments as `SeqGap`. `MediaGap` is measured from RTP timestamps for the codecs whose frame length the library works out: L16, G.711, G.726, Opus and MP3, and AAC, MP4A-LATM and FLAC once the timestamps have confirmed the declared length for a second, which starts over when the length changes or a run of gaps speaks against it (`mediatime.CheckedGap`). It also comes from the declared duration of `EXT-X-GAP` segments; everywhere else it is 0. Keep that consistent when touching a source.
 
 A depacketizer carries reassembly state for one RTP stream and is not safe for concurrent use. Depacketizers return raw access units and, where the config can change, the length of each; the caller (pipeline) owns clocks, ticks, PTS and `Frame` construction. Only `depacket/mp3` is given the clock and returns tick offsets.
 
@@ -135,7 +135,7 @@ Flag these, they are real defects here:
 - Retaining `Frame.Data` (or a codec slice from `OnCodecUpdate`) past the callback inside the library, or handing out a buffer that is later overwritten.
 - A terminal cause mapped to the wrong sentinel (a `Close` reported as a read timeout, a server teardown reported as `ErrClosed`), or a raw `fmt.Errorf` string where a typed error applies.
 - Credentials (URL userinfo, Authorization values, digest responses) reaching an error, log line, `SourceInfo` or `stream-doctor` output.
-- Timestamp bugs: PTS or RTP unwrap overflow, a discontinuity (SSRC change, reconnect, dropped segment) not reflected in `SeqGap`, PTS that goes backwards.
+- Timestamp bugs: PTS or RTP unwrap overflow, a discontinuity (SSRC change, reconnect, dropped segment) not reflected in `SeqGap`, PTS that goes backwards for any other reason than decode order, jitter, a late packet or a new SSRC.
 - A new allocation on the steady-state deliver path without a benchmark justifying it.
 - A new wire parser without a fuzz target, or a test that cannot fail on the behaviour it names.
 - Windows-hostile code or tests, or 64-bit-only assumptions that break 32-bit targets.

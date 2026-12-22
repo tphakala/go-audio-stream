@@ -55,7 +55,7 @@ func BenchmarkParsePacket(b *testing.B) {
 // common case a live stream spends nearly all of its time in: every
 // packet one greater than the last, no loss, no reorder, no SSRC change.
 func BenchmarkStreamObserve(b *testing.B) {
-	var s rtp.Stream
+	s := rtp.Stream{ClockRate: 8000}
 	h := rtp.Header{SSRC: 0x11223344, SequenceNumber: 0, Timestamp: 0}
 	s.Observe(h) // establish init state before timing
 

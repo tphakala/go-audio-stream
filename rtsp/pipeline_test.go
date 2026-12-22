@@ -1438,28 +1438,6 @@ func TestAcceptPayloadType(t *testing.T) {
 	}
 }
 
-// A timestamp below the baseline (a reordered packet, or an AU offset applied
-// to one) clamps to zero rather than wrapping the unsigned subtraction into an
-// enormous PTS, and a timestamp far above it clamps to what a Duration holds
-// rather than wrapping negative.
-func TestPtsOfClamps(t *testing.T) {
-	t.Parallel()
-	tr := &track{clockRate: 16000, baseTS: 1000}
-	if got := tr.ptsOf(999); got != 0 {
-		t.Errorf("ptsOf(below baseline) = %v, want 0", got)
-	}
-	// A sender may advance the RTP timestamp by up to 2^31 per packet, so the
-	// unwrapped 64-bit value can reach a delta whose seconds term overflows an
-	// int64 nanosecond count.
-	huge := tr.ptsOf(^uint64(0))
-	if huge < 0 {
-		t.Errorf("ptsOf(max timestamp) = %v, want a clamp rather than a negative wrap", huge)
-	}
-	if want := time.Duration(maxPTSSeconds) * time.Second; huge != want {
-		t.Errorf("ptsOf(max timestamp) = %v, want the clamp %v", huge, want)
-	}
-}
-
 // The RFC 3550 report block carries cumulative loss as a SIGNED 24-bit field,
 // so the clamp is 0x7FFFFF (Appendix A.3), not 0xFFFFFF. Saturating at the
 // unsigned maximum would put -1 on the wire: one packet MORE than expected, the

@@ -254,10 +254,12 @@ type reception struct {
 //
 //nolint:gocritic // hugeParam: desc is the per-track descriptor threaded from Describe; newTrack runs once per Setup, not on the packet path, so the copy is not worth a pointer.
 func newTrack(id int, desc describedTrack, opts SetupOptions, rtcpCh int, logger *slog.Logger) *track {
+	clockRate := clockRateTicks(desc.clockRate)
 	tr := &track{
 		id:             id,
 		kind:           deliverRaw,
-		clockRate:      clockRateTicks(desc.clockRate),
+		clockRate:      clockRate,
+		stream:         rtp.Stream{ClockRate: int(clockRate)},
 		discard:        opts.Discard,
 		rtcpChannel:    rtcpCh,
 		control:        desc.control,
@@ -944,35 +946,9 @@ func (tr *track) pcmGap(up rtp.Update, n int) time.Duration {
 	return tr.mediaGap(up, 0, n/max(tr.pcmFrameSize, 2), int(tr.clockRate))
 }
 
-// maxPTSSeconds is the largest whole-second count a time.Duration holds. A
-// duration is an int64 nanosecond count, so the seconds term of a PTS must stay
-// below this or the multiply that scales it wraps negative.
-const maxPTSSeconds = math.MaxInt64 / int64(time.Second)
-
-// ptsOf computes the presentation time of an unwrapped 64-bit RTP timestamp
-// relative to tr.baseTS and the track clock rate, or 0 when the clock rate is
-// unknown.
-//
-// Three separate overflows are possible and all three are handled here, because
-// every input is remote. A timestamp below the baseline (a reordered packet, or
-// an AU offset applied to one) would wrap the unsigned subtraction into an
-// enormous delta, so it clamps to zero. delta*1e9 would overflow a uint64 after
-// about 585 seconds of stream, so the division is split into whole seconds and
-// a remainder. And the seconds term itself is unbounded, because a sender may
-// advance the RTP timestamp by up to 2^31 per packet, so it is clamped to what
-// a time.Duration can express rather than being allowed to wrap negative.
+// ptsOf returns the presentation time of an unwrapped RTP timestamp.
 func (tr *track) ptsOf(ts uint64) time.Duration {
-	rate := tr.clockRate
-	if rate == 0 || ts < tr.baseTS {
-		return 0
-	}
-	delta := ts - tr.baseTS
-	sec := delta / rate
-	if sec >= uint64(maxPTSSeconds) {
-		return time.Duration(maxPTSSeconds) * time.Second
-	}
-	frac := (delta % rate) * uint64(time.Second) / rate
-	return time.Duration(sec)*time.Second + time.Duration(frac)
+	return mediatime.PTS(ts, tr.baseTS, int(tr.clockRate))
 }
 
 // resetDepacketizer clears codec reassembly state. Every codec that reassembles a

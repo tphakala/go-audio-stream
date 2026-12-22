@@ -23,7 +23,18 @@
 // big-endian source to s16le.
 //
 // The frame's PTS comes from the RTP timestamp (ModeRTP) or a running sample
-// count (ModePCM), through the same overflow-safe math the other sources use.
+// count (ModePCM), through the same overflow-safe math the other sources use. When
+// the clock of an RTP sender steps back, PTS goes on from the last packet with the
+// sender's own spacing. A step back of up to about half a second is taken for
+// jitter and PTS follows it, one of more than half the 32-bit timestamp range looks
+// like a jump forward, and a new SSRC starts PTS over at 0. A silence or a loss of
+// more than half a second soon after a step back, that ends near the clock before
+// the step, can take PTS back as well. When the sequence
+// numbers start over together with the clock, the packets are dropped as duplicates
+// or late until the numbers have passed the old highest one. Numbers that start over
+// from more than 32768 back look like a jump forward instead: PTS goes on, and
+// SeqGap reports packets that were never lost.
+//
 // ModeRTP also reports the packet's RTPTime, SeqGap from sequence-number
 // tracking, and MediaGap from comparing the RTP timestamps with the length of
 // the frames. MediaGap is measured for L16, G.711, G.726 and Opus on its 48000
