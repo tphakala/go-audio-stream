@@ -126,9 +126,10 @@ var _ audiostream.Source = (*Client)(nil)
 // MPEG-TS demuxer (tsDemux) and the fMP4/CMAF demuxer (fmp4Demux) satisfy it. A
 // call to demux processes one whole segment, delivering each AAC access unit to
 // onAU in order with its duration; discontinuity requests a continuity-domain
-// reset before the segment (a no-op for the self-contained fMP4 fragments). end
-// flushes any buffered trailing frame at true stream end, or when this demuxer is
-// retired mid-stream on an initialization-segment change. audioSpecificConfig
+// reset before the segment (a no-op for the self-contained fMP4 fragments), and
+// resetDomain does that reset on its own, flushing any buffered trailing frame. end
+// flushes that frame at true stream end, or when this demuxer is retired
+// mid-stream on an initialization-segment change. audioSpecificConfig
 // returns the resolved AAC configuration once known, by reference: it is the
 // demuxer's own slice, so a caller that hands it outside the package copies it
 // first. gapCount is the running count of lost or unparsable audio for THIS
@@ -136,6 +137,7 @@ var _ audiostream.Source = (*Client)(nil)
 // final count (see syncMalformed).
 type segmentDemuxer interface {
 	demux(seg []byte, discontinuity bool, onAU func(au []byte, dur time.Duration)) error
+	resetDomain(onAU func(au []byte, dur time.Duration))
 	end(onAU func(au []byte, dur time.Duration))
 	audioSpecificConfig() []byte
 	gapCount() uint64
@@ -649,6 +651,7 @@ func (c *Client) processNewSegments() bool {
 				gap = math.MaxInt
 			}
 			missed := int(gap)
+			c.breakDomain()
 			c.pendingSeqGap += missed
 			c.pendingDisc = true
 			if c.cfg.Logger != nil {
@@ -673,6 +676,19 @@ func (c *Client) processNewSegments() bool {
 	return delivered
 }
 
+// breakDomain ends the demuxer's continuity domain just before a loss is recorded.
+// The demuxer may still hold a frame back, waiting for a header to confirm it, and
+// that frame comes from before the loss: flushed later, it would carry the loss and
+// be timed after it. A loss that directly follows another finds nothing to flush.
+func (c *Client) breakDomain() {
+	if c.pendingDisc {
+		return
+	}
+	now := time.Now()
+	c.demux.resetDomain(func(au []byte, dur time.Duration) { c.deliverAU(au, dur, now) })
+	c.syncMalformed()
+}
+
 // processSegment downloads and demuxes one segment, delivering its access units.
 // disc resets the demux continuity domain before this segment. A gap segment
 // (EXT-X-GAP) is not fetched: the media clock advances by its declared duration
@@ -680,6 +696,7 @@ func (c *Client) processNewSegments() bool {
 // and as that duration in MediaGap.
 func (c *Client) processSegment(seg mediaSegment, disc bool) error {
 	if seg.gap {
+		c.breakDomain()
 		c.mediaPTS = addSaturating(c.mediaPTS, seg.duration)
 		c.pendingMediaGap = addSaturating(c.pendingMediaGap, seg.duration)
 		c.pendingSeqGap++

@@ -266,13 +266,18 @@ func TestLiveReloadDeliversNewSegments(t *testing.T) {
 
 func TestExtXGapAdvancesAndSignalsLoss(t *testing.T) {
 	s0, au0 := adtsStream(2, 40)
+	// After a discontinuity the demuxer holds a lone frame back until it sees what
+	// follows. It comes from before the gap, so it must not carry the gap.
+	s1, au1 := adtsStream(1, 42)
 	s2, au2 := adtsStream(2, 50)
 	segs := map[string][]byte{
 		segURL0:  buildTSSegment(s0, 0x1000, 0x0100),
+		segURL1:  buildTSSegment(s1, 0x1000, 0x0100),
 		"/s2.ts": buildTSSegment(s2, 0x1000, 0x0100),
 	}
 	body := buildMediaPlaylist(1, 0, true, []segSpec{
 		{uri: segRel0, duration: 1.0},
+		{uri: segRel1, duration: 1.0, discontinuity: true},
 		{uri: "gap.ts", duration: 1.0, gap: true},
 		{uri: "s2.ts", duration: 1.0},
 	})
@@ -286,24 +291,22 @@ func TestExtXGapAdvancesAndSignalsLoss(t *testing.T) {
 	if err := c.Wait(t.Context()); !errors.Is(err, ErrStreamEnded) {
 		t.Fatalf("Wait = %v, want ErrStreamEnded", err)
 	}
-	if col.count() != len(au0)+len(au2) {
-		t.Fatalf("delivered %d AUs, want %d (gap not fetched)", col.count(), len(au0)+len(au2))
+	firstAfterGap := len(au0) + len(au1)
+	if want := firstAfterGap + len(au2); col.count() != want {
+		t.Fatalf("delivered %d AUs, want %d (gap not fetched)", col.count(), want)
 	}
-	// The first frame after the gap must carry the loss as SeqGap > 0.
-	firstAfterGap := col.frames[len(au0)]
-	if firstAfterGap.SeqGap == 0 {
-		t.Error("frame after gap has SeqGap 0, want > 0")
-	}
-	// MediaGap and the clock must agree: PTS steps by the frame duration plus
-	// whatever MediaGap reports, which is the declared second on that frame only.
+	// The first frame after the gap carries it, and no other: one lost segment in
+	// SeqGap and its declared second in MediaGap. The clock must agree, so PTS steps
+	// by the frame duration plus whatever MediaGap reports.
 	frameDur := col.frames[1].PTS
 	for i, f := range col.frames {
 		var want time.Duration
-		if i == len(au0) {
-			want = time.Second
+		wantSeqGap := 0
+		if i == firstAfterGap {
+			want, wantSeqGap = time.Second, 1
 		}
-		if f.MediaGap != want {
-			t.Errorf("frame %d MediaGap = %v, want %v", i, f.MediaGap, want)
+		if f.MediaGap != want || f.SeqGap != wantSeqGap {
+			t.Errorf("frame %d MediaGap = %v, SeqGap = %d, want %v and %d", i, f.MediaGap, f.SeqGap, want, wantSeqGap)
 		}
 		if i > 0 && f.PTS != col.frames[i-1].PTS+frameDur+want {
 			t.Errorf("frame %d PTS = %v, want %v after the previous frame", i, f.PTS, frameDur+want)
@@ -315,7 +318,8 @@ func TestExtXGapAdvancesAndSignalsLoss(t *testing.T) {
 // and no segment of it needs a fetch.
 func TestExtXGapDurationsSaturate(t *testing.T) {
 	col := &collector{}
-	c := &Client{cfg: Config{OnFrame: col.onFrame}}
+	// pendingDisc as after an earlier gap, so that no demuxer is needed.
+	c := &Client{cfg: Config{OnFrame: col.onFrame}, pendingDisc: true}
 	const frameDur = 20 * time.Millisecond
 	for range 2 {
 		for range 200_000 {
@@ -422,7 +426,7 @@ func TestWatchdogFiresOnStalledSegment(t *testing.T) {
 func TestLiveWindowDropSignalsSeqGap(t *testing.T) {
 	fastReload(t)
 	s0, au0 := adtsStream(2, 40)
-	s1, au1 := adtsStream(2, 42)
+	s1, au1 := adtsStream(1, 42) // held back by the demuxer, as in TestExtXGapAdvancesAndSignalsLoss
 	s5, _ := adtsStream(2, 44)
 	s6, _ := adtsStream(2, 46)
 	segs := map[string][]byte{
@@ -432,7 +436,7 @@ func TestLiveWindowDropSignalsSeqGap(t *testing.T) {
 		"/s6.ts": buildTSSegment(s6, 0x1000, 0x0100),
 	}
 	v1 := buildMediaPlaylist(1, 0, false, []segSpec{
-		{uri: "s0.ts", duration: 1.0}, {uri: "s1.ts", duration: 1.0},
+		{uri: "s0.ts", duration: 1.0}, {uri: "s1.ts", duration: 1.0, discontinuity: true},
 	})
 	// The reload jumps MEDIA-SEQUENCE to 5: segments 2,3,4 fell out of the window.
 	v2 := buildMediaPlaylist(1, 5, true, []segSpec{
