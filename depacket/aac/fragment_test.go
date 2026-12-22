@@ -31,11 +31,8 @@ func TestFragmentTwoPackets(t *testing.T) {
 		t.Fatalf("AU count = %d, want 1", len(aus))
 	}
 	want := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66}
-	if !bytes.Equal(aus[0].Data, want) {
-		t.Errorf("Data = % x, want % x", aus[0].Data, want)
-	}
-	if aus[0].RTPOffset != 0 {
-		t.Errorf("RTPOffset = %d, want 0", aus[0].RTPOffset)
+	if !bytes.Equal(aus[0], want) {
+		t.Errorf("Data = % x, want % x", aus[0], want)
 	}
 }
 
@@ -58,7 +55,7 @@ func TestFragmentThreePackets(t *testing.T) {
 		t.Fatalf("frag 3: %v", err)
 	}
 	want := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99}
-	if len(aus) != 1 || !bytes.Equal(aus[0].Data, want) {
+	if len(aus) != 1 || !bytes.Equal(aus[0], want) {
 		t.Fatalf("reassembled = % x, want % x", aus, want)
 	}
 }
@@ -133,7 +130,7 @@ func TestFragmentSizeCap(t *testing.T) {
 	t.Parallel()
 	// A config with a 31-bit size field can declare an AU larger than
 	// MaxFragmentSize; the first fragment is rejected before buffering.
-	d, err := aac.New(aac.Config{SizeLength: 31, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024})
+	d, err := aac.New(aac.Config{SizeLength: 31, IndexLength: 3, IndexDeltaLength: 3})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -153,7 +150,7 @@ func TestFragmentSizeCap(t *testing.T) {
 // non-negative even where int is 32 bits.
 func TestWideAUSizeNoPanic(t *testing.T) {
 	t.Parallel()
-	d, err := aac.New(aac.Config{SizeLength: 31, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024})
+	d, err := aac.New(aac.Config{SizeLength: 31, IndexLength: 3, IndexDeltaLength: 3})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -196,7 +193,7 @@ func TestResetOnDiscontinuity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post-reset: %v", err)
 	}
-	if len(aus) != 1 || !bytes.Equal(aus[0].Data, []byte{0xDE, 0xAD, 0xBE}) {
+	if len(aus) != 1 || !bytes.Equal(aus[0], []byte{0xDE, 0xAD, 0xBE}) {
 		t.Fatalf("post-reset AU = %v, want DE AD BE alone", aus)
 	}
 }
@@ -298,7 +295,7 @@ func TestCompleteAUWithoutMarkerIsDelivered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("complete packet with marker clear: %v", err)
 	}
-	if len(aus) != 1 || !bytes.Equal(aus[0].Data, data) {
+	if len(aus) != 1 || !bytes.Equal(aus[0], data) {
 		t.Fatalf("aus = %v, want the single complete AU % x", aus, data)
 	}
 }

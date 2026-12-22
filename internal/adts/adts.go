@@ -38,6 +38,15 @@ var sampleRateHz = [16]int{
 	16000, 12000, 11025, 8000, 7350, 0, 0, 0,
 }
 
+// SampleRate returns the rate in Hz that an MPEG-4 sampling frequency index names,
+// or 0 for an index that names none.
+func SampleRate(index int) int {
+	if index < 0 || index >= len(sampleRateHz) {
+		return 0
+	}
+	return sampleRateHz[index]
+}
+
 // Header is a parsed ADTS frame header.
 type Header struct {
 	// AudioObjectType is the MPEG-4 AAC object type (the 2-bit profile field

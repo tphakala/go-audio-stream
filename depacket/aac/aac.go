@@ -48,10 +48,9 @@ var (
 )
 
 // Config holds the RFC 3640 MPEG4-GENERIC AU-header field widths for mode
-// AAC-hbr, plus the per-access-unit RTP timestamp increment. The caller
-// maps these from its SDP fmtp parameters (see sdp.AACParams). The common
-// AAC-hbr case is SizeLength=13, IndexLength=3, IndexDeltaLength=3, but
-// New honors whatever valid values it is given.
+// AAC-hbr. The caller maps these from its SDP fmtp parameters (see
+// sdp.AACParams). The common AAC-hbr case is SizeLength=13, IndexLength=3,
+// IndexDeltaLength=3, but New honors whatever valid values it is given.
 type Config struct {
 	// SizeLength is the AU-size field width in bits (AAC-hbr: 13).
 	SizeLength int
@@ -61,29 +60,6 @@ type Config struct {
 	// IndexDeltaLength is the AU-Index-delta field width in bits for
 	// every non-first AU-header in a packet (AAC-hbr: 3).
 	IndexDeltaLength int
-	// SamplesPerFrame is the RTP timestamp increment per access unit,
-	// equal to the number of PCM samples one AAC frame decodes to
-	// because RFC 3640 clocks AAC RTP at the audio sample rate. Typical
-	// values: 1024 (AAC-LC) or 960.
-	SamplesPerFrame int
-}
-
-// AU is one depacketized access unit: the codec bytes and the RTP
-// timestamp offset of this AU relative to the packet's rtpTime, in RTP
-// clock ticks. The first AU of a packet has RTPOffset 0; each subsequent
-// AU adds SamplesPerFrame ticks. A reassembled fragmented AU has
-// RTPOffset 0.
-//
-// Data may alias the input payload or the depacketizer's internal
-// reassembly buffer. It is valid only until the next call to Depacketize
-// or Reset; copy to retain.
-type AU struct {
-	// Data is the raw access-unit bytes, ready to hand to an AAC decoder
-	// such as github.com/tphakala/go-aac.
-	Data []byte
-	// RTPOffset is this AU's RTP timestamp offset from the packet
-	// rtpTime, in RTP clock ticks.
-	RTPOffset uint32
 }
 
 // Depacketizer turns RFC 3640 AAC-hbr RTP payloads into access units. It
@@ -95,15 +71,15 @@ type Depacketizer struct {
 	frag          []byte
 	fragActive    bool
 	fragTotalSize int
-	aus           []AU       // reused scratch across calls
+	aus           [][]byte   // reused scratch across calls
 	headers       []auHeader // reused scratch; never escapes Depacketize
 }
 
 // New validates cfg and returns a Depacketizer. It returns ErrConfigInvalid
 // (wrapped with the offending field) when SizeLength is not in 1..31,
-// IndexLength or IndexDeltaLength is not in 0..32, SamplesPerFrame is not
-// in 1..8192, or a single AU-header (SizeLength+IndexLength or
-// SizeLength+IndexDeltaLength) would exceed 64 bits.
+// IndexLength or IndexDeltaLength is not in 0..32, or a single AU-header
+// (SizeLength+IndexLength or SizeLength+IndexDeltaLength) would exceed 64
+// bits.
 //
 // SizeLength caps at 31 rather than 32 so a decoded AU-size always fits a
 // non-negative platform int, including where int is 32 bits: a 32-bit size
@@ -117,8 +93,6 @@ func New(cfg Config) (*Depacketizer, error) {
 		return nil, fmt.Errorf("%w: IndexLength %d not in 0..32", ErrConfigInvalid, cfg.IndexLength)
 	case cfg.IndexDeltaLength < 0 || cfg.IndexDeltaLength > 32:
 		return nil, fmt.Errorf("%w: IndexDeltaLength %d not in 0..32", ErrConfigInvalid, cfg.IndexDeltaLength)
-	case cfg.SamplesPerFrame < 1 || cfg.SamplesPerFrame > 8192:
-		return nil, fmt.Errorf("%w: SamplesPerFrame %d not in 1..8192", ErrConfigInvalid, cfg.SamplesPerFrame)
 	case cfg.SizeLength+cfg.IndexLength > 64:
 		return nil, fmt.Errorf("%w: SizeLength+IndexLength %d exceeds 64", ErrConfigInvalid, cfg.SizeLength+cfg.IndexLength)
 	case cfg.SizeLength+cfg.IndexDeltaLength > 64:

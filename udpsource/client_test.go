@@ -627,7 +627,7 @@ func TestOpenInvalidConfig(t *testing.T) {
 		{"bad source ip", Config{ListenAddr: loopbackAddr, Mode: ModeRTP, Codec: audiostream.CodecOpus{}, ClockRate: 48000, SourceIP: "not-an-ip"}, ErrInvalidConfig, nil},
 		{"payload type above 127", Config{ListenAddr: loopbackAddr, Mode: ModeRTP, PayloadType: 200, Codec: audiostream.CodecOpus{}, ClockRate: 48000}, ErrInvalidConfig, nil},
 		{"unsupported codec", Config{ListenAddr: loopbackAddr, Mode: ModeRTP, Codec: audiostream.CodecMP3{}, ClockRate: 90000}, ErrUnsupportedCodec, nil},
-		{"aac invalid widths", Config{ListenAddr: loopbackAddr, Mode: ModeRTP, PayloadType: 97, Codec: audiostream.CodecAAC{}, ClockRate: 44100, AAC: AACParams{SizeLength: 0, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024}}, ErrInvalidConfig, aac.ErrConfigInvalid},
+		{"aac invalid widths", Config{ListenAddr: loopbackAddr, Mode: ModeRTP, PayloadType: 97, Codec: audiostream.CodecAAC{}, ClockRate: 44100, AAC: AACParams{SizeLength: 0, IndexLength: 3, IndexDeltaLength: 3}}, ErrInvalidConfig, aac.ErrConfigInvalid},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1164,13 +1164,13 @@ func withMarker(datagram []byte) []byte {
 }
 
 // aacRTPCfg is the shared AAC-hbr config: payload type 97, a 44100 Hz clock, and
-// the ubiquitous 13/3/3 AU-header widths at 1024 samples per frame.
+// the ubiquitous 13/3/3 AU-header widths.
 //
 //nolint:gocritic // Test helper mirrors Open's documented by-value Config signature.
 func aacRTPCfg(onFrame func(audiostream.Frame)) Config {
 	return Config{
 		Mode: ModeRTP, PayloadType: 97, Codec: audiostream.CodecAAC{}, ClockRate: 44100,
-		AAC:     AACParams{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024},
+		AAC:     AACParams{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3},
 		OnFrame: onFrame,
 	}
 }
@@ -1218,7 +1218,7 @@ func TestRTPAACMultiAU(t *testing.T) {
 	if !bytes.Equal(frames[0].Data, d0) || frames[0].PTS != 0 || frames[0].SeqGap != 0 {
 		t.Errorf("AU0 = % x @ %v gap %d, want % x @ 0 gap 0", frames[0].Data, frames[0].PTS, frames[0].SeqGap, d0)
 	}
-	// The second access unit advances by one SamplesPerFrame (1024) at 44100 Hz.
+	// Without a config the second access unit is 1024 ticks later.
 	if want := mediatime.PTSFromSamples(1024, 44100); frames[1].PTS != want {
 		t.Errorf("AU1 PTS = %v, want %v", frames[1].PTS, want)
 	}
@@ -1436,26 +1436,36 @@ func TestRTPAACReorderDeliversInSequence(t *testing.T) {
 	}
 }
 
-func TestRTPAACSamplesPerFrameDefaults(t *testing.T) {
-	// Leaving SamplesPerFrame zero must default to 1024 (AAC-LC), not merely let
-	// Open succeed: a two-AU packet must space AU1 by exactly 1024 ticks, which
-	// fails if the default is any other value.
-	var col collector
-	c := openOK(t, Config{
-		Mode: ModeRTP, PayloadType: 97, Codec: audiostream.CodecAAC{}, ClockRate: 44100,
-		AAC:     AACParams{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3}, // SamplesPerFrame omitted -> 1024
-		OnFrame: col.onFrame,
-	})
-	defer func() { _ = c.Close() }()
+func TestRTPAACSecondUnitPTS(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		clock int
+		asc   []byte
+		ticks uint64 // from the first access unit to the second
+	}{
+		{"24 kHz", 90000, []byte{0x13, 0x10}, 3840},
+		{"24 kHz, 960 samples", 90000, []byte{0x13, 0x14}, 3600},
+		// The sender may still stamp in samples, so 1024 is the best guess.
+		{"without a config", 90000, nil, 1024},
+		{"24 kHz on a clock it cannot go with", 8000, []byte{0x13, 0x10}, 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var col collector
+			cfg := aacRTPCfg(col.onFrame)
+			cfg.ClockRate = tc.clock
+			cfg.AAC.AudioSpecificConfig = tc.asc
+			c := openOK(t, cfg)
+			defer func() { _ = c.Close() }()
 
-	d0, d1 := []byte{0x11, 0x22}, []byte{0x33, 0x44}
-	pkt := buildAACHBR([][]byte{aacAUHeader16(len(d0), 0), aacAUHeader16(len(d1), 0)}, [][]byte{d0, d1})
-	_, _ = senderFor(t, c).Write(withMarker(rtpPacket(97, 1, 0, 5, pkt)))
-	waitCount(t, &col, 2, 2*time.Second)
+			d0, d1 := []byte{0x11, 0x22}, []byte{0x33, 0x44}
+			pkt := buildAACHBR([][]byte{aacAUHeader16(len(d0), 0), aacAUHeader16(len(d1), 0)}, [][]byte{d0, d1})
+			_, _ = senderFor(t, c).Write(withMarker(rtpPacket(97, 1, 0, 5, pkt)))
+			waitCount(t, &col, 2, 2*time.Second)
 
-	frames := col.snapshot()
-	if want := mediatime.PTSFromSamples(1024, 44100); frames[1].PTS != want {
-		t.Errorf("AU1 PTS = %v, want %v (default SamplesPerFrame must be 1024)", frames[1].PTS, want)
+			if got, want := col.snapshot()[1].PTS, mediatime.PTSFromSamples(tc.ticks, tc.clock); got != want {
+				t.Errorf("AU1 PTS = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
@@ -1467,7 +1477,7 @@ func TestRTPAACExplicitCodecASCWinsOverParams(t *testing.T) {
 	paramsASC := []byte{0x22, 0x88}
 	c := openOK(t, Config{
 		Mode: ModeRTP, PayloadType: 97, Codec: audiostream.CodecAAC{AudioSpecificConfig: codecASC}, ClockRate: 44100,
-		AAC: AACParams{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024, AudioSpecificConfig: paramsASC},
+		AAC: AACParams{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, AudioSpecificConfig: paramsASC},
 	})
 	defer func() { _ = c.Close() }()
 
@@ -1484,7 +1494,7 @@ func TestRTPAACFormatReportsASC(t *testing.T) {
 	asc := []byte{0x12, 0x10}
 	c := openOK(t, Config{
 		Mode: ModeRTP, PayloadType: 97, Codec: audiostream.CodecAAC{}, ClockRate: 44100,
-		AAC: AACParams{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, SamplesPerFrame: 1024, AudioSpecificConfig: asc},
+		AAC: AACParams{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3, AudioSpecificConfig: asc},
 	})
 	defer func() { _ = c.Close() }()
 

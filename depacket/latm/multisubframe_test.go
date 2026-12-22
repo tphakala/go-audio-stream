@@ -6,13 +6,12 @@ import (
 	"testing"
 )
 
-// v3 is the out-of-band StreamMuxConfig test vector (hand-verified,
-// docs/plans/2026-07-23-phase2-latm-plan.md, vector V3): AAC-LC, 44.1 kHz,
-// stereo, numSubFrames 1 (two access units per AudioMuxElement),
-// frameLengthType 0. Same ASC as v1 (12 10), frameLength 1024.
+// v3 is the out-of-band StreamMuxConfig test vector (hand-verified): AAC-LC,
+// 44.1 kHz, stereo, numSubFrames 1 (two access units per AudioMuxElement),
+// frameLengthType 0. Same ASC as v1 (12 10), 1024 samples.
 var v3 = []byte{0x41, 0x00, 0x24, 0x20, 0x3F, 0xC0}
 
-// v3Payload is the out-of-band AudioMuxElement paired with v3 (vector V3):
+// v3Payload is the out-of-band AudioMuxElement paired with v3 (hand-verified):
 // two subframes, PayloadLengthInfo 02 / payload 11 22, PayloadLengthInfo 03
 // / payload 33 44 55.
 var v3Payload = []byte{0x02, 0x11, 0x22, 0x03, 0x33, 0x44, 0x55}
@@ -33,45 +32,7 @@ func TestOutOfBandTwoSubframes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
-	if len(aus) != 2 {
-		t.Fatalf("AU count = %d, want 2", len(aus))
-	}
-	wantAU0 := []byte{0x11, 0x22}
-	wantAU1 := []byte{0x33, 0x44, 0x55}
-	if !bytes.Equal(aus[0].Data, wantAU0) {
-		t.Errorf("aus[0].Data = % x, want % x", aus[0].Data, wantAU0)
-	}
-	if aus[0].RTPOffset != 0 {
-		t.Errorf("aus[0].RTPOffset = %d, want 0", aus[0].RTPOffset)
-	}
-	if !bytes.Equal(aus[1].Data, wantAU1) {
-		t.Errorf("aus[1].Data = % x, want % x", aus[1].Data, wantAU1)
-	}
-	if aus[1].RTPOffset != 1024 {
-		t.Errorf("aus[1].RTPOffset = %d, want 1024", aus[1].RTPOffset)
-	}
-}
-
-func TestSamplesPerFrameOverride(t *testing.T) {
-	t.Parallel()
-	d, err := New(Config{MuxConfigPresent: false, StreamMuxConfig: v3, SamplesPerFrame: 960})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	aus, err := d.Depacketize(v3Payload, true, 0)
-	if err != nil {
-		t.Fatalf("Depacketize: %v", err)
-	}
-	if len(aus) != 2 {
-		t.Fatalf("AU count = %d, want 2", len(aus))
-	}
-	if aus[0].RTPOffset != 0 {
-		t.Errorf("aus[0].RTPOffset = %d, want 0", aus[0].RTPOffset)
-	}
-	if aus[1].RTPOffset != 960 {
-		t.Errorf("aus[1].RTPOffset = %d, want 960", aus[1].RTPOffset)
-	}
+	wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55))
 }
 
 // bitWriter packs bits MSB-first into a byte slice, the write-side mirror of
@@ -178,23 +139,7 @@ func TestInBandTwoSubframes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
-	if len(aus) != 2 {
-		t.Fatalf("AU count = %d, want 2", len(aus))
-	}
-	wantAU0 := []byte{0x11, 0x22}
-	wantAU1 := []byte{0x33, 0x44, 0x55}
-	if !bytes.Equal(aus[0].Data, wantAU0) {
-		t.Errorf("aus[0].Data = % x, want % x", aus[0].Data, wantAU0)
-	}
-	if aus[0].RTPOffset != 0 {
-		t.Errorf("aus[0].RTPOffset = %d, want 0", aus[0].RTPOffset)
-	}
-	if !bytes.Equal(aus[1].Data, wantAU1) {
-		t.Errorf("aus[1].Data = % x, want % x", aus[1].Data, wantAU1)
-	}
-	if aus[1].RTPOffset != 1024 {
-		t.Errorf("aus[1].RTPOffset = %d, want 1024", aus[1].RTPOffset)
-	}
+	wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55))
 
 	// Distinct-region correctness: aus[0].Data and aus[1].Data are both
 	// repacked into the shared, reused d.inBandData buffer. If the second
@@ -204,8 +149,8 @@ func TestInBandTwoSubframes(t *testing.T) {
 	for i := range aus[1].Data {
 		aus[1].Data[i] = 0xFF
 	}
-	if !bytes.Equal(aus[0].Data, wantAU0) {
-		t.Errorf("aus[0].Data changed after mutating aus[1].Data: got % x, want % x (buffer regions alias)", aus[0].Data, wantAU0)
+	if want := []byte{0x11, 0x22}; !bytes.Equal(aus[0].Data, want) {
+		t.Errorf("aus[0].Data changed after mutating aus[1].Data: got % x, want % x (buffer regions alias)", aus[0].Data, want)
 	}
 }
 

@@ -301,7 +301,7 @@ func TestPlayMultipleAUsPerPacket(t *testing.T) {
 	if f0.PTS != 0 {
 		t.Errorf("AU0 PTS = %v, want 0", f0.PTS)
 	}
-	// AU1 is one SamplesPerFrame (1024) later at 16000 Hz = 64ms.
+	// AU1 is 1024 samples later at 16000 Hz = 64ms.
 	if f1.PTS != 64*time.Millisecond {
 		t.Errorf("AU1 PTS = %v, want 64ms", f1.PTS)
 	}

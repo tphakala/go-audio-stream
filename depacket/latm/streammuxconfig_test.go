@@ -2,22 +2,14 @@ package latm
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"testing"
 )
 
-// v1 is the out-of-band StreamMuxConfig test vector (hand-verified,
-// docs/plans/2026-07-23-phase2-latm-plan.md, vector V1): AAC-LC, 44.1 kHz,
-// stereo, one subframe, frameLengthType 0. Decodes to ASC 12 10,
-// frameLength 1024.
+// v1 is the out-of-band StreamMuxConfig test vector (hand-verified): AAC-LC,
+// 44.1 kHz, stereo, one subframe, frameLengthType 0. Decodes to ASC 12 10.
 var v1 = []byte{0x40, 0x00, 0x24, 0x20, 0x3F, 0xC0}
-
-// v1FrameLength960 is v1 with frameLengthFlag set to 1 instead of 0 (the
-// ASC's 14th bit, which lands in byte3), asserting the derived frameLength
-// switches from 1024 to 960. Built and cross-checked against v1 with a
-// standalone bit packer that reproduces v1 byte for byte when
-// frameLengthFlag is 0.
-var v1FrameLength960 = []byte{0x40, 0x00, 0x24, 0x28, 0x3F, 0xC0}
 
 // v1ExplicitRate is a StreamMuxConfig whose ASC uses
 // samplingFrequencyIndex 15 (the escape code for an explicit 24-bit
@@ -27,7 +19,7 @@ var v1FrameLength960 = []byte{0x40, 0x00, 0x24, 0x28, 0x3F, 0xC0}
 var v1ExplicitRate = []byte{0x40, 0x00, 0x2F, 0x00, 0xBB, 0x80, 0x20, 0x3F, 0xC0}
 
 // v1UnsupportedAOT is a StreamMuxConfig whose audioObjectType is 5 (SBR
-// explicit signaling / SBC in this package's shorthand), which parseASC
+// explicit signaling / SBC in this package's shorthand), which skipASC
 // rejects before reading any further ASC fields.
 var v1UnsupportedAOT = []byte{0x40, 0x00, 0x50}
 
@@ -35,25 +27,23 @@ var v1UnsupportedAOT = []byte{0x40, 0x00, 0x50}
 // In v1 that bit is bit 30 of the config (the last bit of the 16-bit ASC): the
 // 6-bit position within byte3, whose value 1<<(7-6) == 0x02, so byte3 flips
 // from 0x20 to 0x22. Everything else matches v1 (AAC-LC, 44.1 kHz, stereo).
-// parseASC must reject it with ErrUnsupportedASC rather than mis-parse the
+// skipASC must reject it with ErrUnsupportedASC rather than mis-parse the
 // unconsumed GASpecificConfig bits it announces.
 var v1ExtensionFlag = []byte{0x40, 0x00, 0x24, 0x22, 0x3F, 0xC0}
 
 // v1ChannelConfigZero is v1 with the ASC channelConfiguration field set to 0
 // (byte3 0x20 -> 0x00, clearing the one set bit of the 4-bit field). Per ISO
 // 14496-3 that signals the channel layout comes from a program_config_element
-// this minimal parse does not decode, so parseASC must reject it with
+// this minimal parse does not decode, so skipASC must reject it with
 // ErrUnsupportedASC rather than mis-parse the PCE bits as later mux fields.
 var v1ChannelConfigZero = []byte{0x40, 0x00, 0x24, 0x00, 0x3F, 0xC0}
 
-// v4 is the in-band AudioMuxElement test vector (hand-verified,
-// docs/plans/2026-07-23-phase2-latm-plan.md, vector V4): useSameStreamMux
+// v4 is the in-band AudioMuxElement test vector (hand-verified): useSameStreamMux
 // 0, an inline StreamMuxConfig equal to v1, PayloadLengthInfo 03, payload
 // AA BB CC, ByteAlign padding.
 var v4 = []byte{0x20, 0x00, 0x12, 0x10, 0x1F, 0xE0, 0x1D, 0x55, 0xDE, 0x60}
 
-// v5 is the in-band AudioMuxElement test vector paired with v4
-// (docs/plans/2026-07-23-phase2-latm-plan.md, vector V5): useSameStreamMux
+// v5 is the in-band AudioMuxElement test vector paired with v4: useSameStreamMux
 // 1, PayloadLengthInfo 03, payload AA BB CC, ByteAlign padding. Decodes by
 // reusing v4's retained StreamMuxConfig.
 var v5 = []byte{0x81, 0xD5, 0x5D, 0xE6, 0x00}
@@ -75,9 +65,6 @@ func TestInBandSingleAU(t *testing.T) {
 	want := []byte{0xAA, 0xBB, 0xCC}
 	if !bytes.Equal(aus[0].Data, want) {
 		t.Errorf("Data = % x, want % x", aus[0].Data, want)
-	}
-	if aus[0].RTPOffset != 0 {
-		t.Errorf("RTPOffset = %d, want 0", aus[0].RTPOffset)
 	}
 
 	asc := d.AudioSpecificConfig()
@@ -144,9 +131,9 @@ func TestResetDropsInBandConfig(t *testing.T) {
 func TestASCExtraction(t *testing.T) {
 	t.Parallel()
 
-	t.Run("frameLengthFlag 0", func(t *testing.T) {
+	t.Run("one subframe", func(t *testing.T) {
 		t.Parallel()
-		smc, asc, frameLength, err := parseStreamMuxConfig(v1)
+		smc, asc, err := parseStreamMuxConfig(v1)
 		if err != nil {
 			t.Fatalf("parseStreamMuxConfig: %v", err)
 		}
@@ -154,28 +141,14 @@ func TestASCExtraction(t *testing.T) {
 		if !bytes.Equal(asc, wantASC) {
 			t.Errorf("asc = % x, want % x", asc, wantASC)
 		}
-		if frameLength != 1024 {
-			t.Errorf("frameLength = %d, want 1024", frameLength)
-		}
 		if smc.numSubFrames != 0 {
 			t.Errorf("numSubFrames = %d, want 0", smc.numSubFrames)
 		}
 	})
 
-	t.Run("frameLengthFlag 1", func(t *testing.T) {
-		t.Parallel()
-		_, _, frameLength, err := parseStreamMuxConfig(v1FrameLength960)
-		if err != nil {
-			t.Fatalf("parseStreamMuxConfig: %v", err)
-		}
-		if frameLength != 960 {
-			t.Errorf("frameLength = %d, want 960", frameLength)
-		}
-	})
-
 	t.Run("explicit sampling rate", func(t *testing.T) {
 		t.Parallel()
-		_, asc, _, err := parseStreamMuxConfig(v1ExplicitRate)
+		_, asc, err := parseStreamMuxConfig(v1ExplicitRate)
 		if err != nil {
 			t.Fatalf("parseStreamMuxConfig: %v", err)
 		}
@@ -187,7 +160,7 @@ func TestASCExtraction(t *testing.T) {
 
 	t.Run("unsupported audio object type", func(t *testing.T) {
 		t.Parallel()
-		_, _, _, err := parseStreamMuxConfig(v1UnsupportedAOT)
+		_, _, err := parseStreamMuxConfig(v1UnsupportedAOT)
 		if !errors.Is(err, ErrUnsupportedASC) {
 			t.Fatalf("err = %v, want ErrUnsupportedASC", err)
 		}
@@ -195,7 +168,7 @@ func TestASCExtraction(t *testing.T) {
 
 	t.Run("extensionFlag set", func(t *testing.T) {
 		t.Parallel()
-		_, _, _, err := parseStreamMuxConfig(v1ExtensionFlag)
+		_, _, err := parseStreamMuxConfig(v1ExtensionFlag)
 		if !errors.Is(err, ErrUnsupportedASC) {
 			t.Fatalf("err = %v, want ErrUnsupportedASC", err)
 		}
@@ -203,11 +176,80 @@ func TestASCExtraction(t *testing.T) {
 
 	t.Run("channelConfiguration zero", func(t *testing.T) {
 		t.Parallel()
-		_, _, _, err := parseStreamMuxConfig(v1ChannelConfigZero)
+		_, _, err := parseStreamMuxConfig(v1ChannelConfigZero)
 		if !errors.Is(err, ErrUnsupportedASC) {
 			t.Fatalf("err = %v, want ErrUnsupportedASC", err)
 		}
 	})
+}
+
+// ascOnlyConfigs are configs from GStreamer's rtpmp4apay, which end after the ASC,
+// and variations of them.
+var ascOnlyConfigs = []struct {
+	name, config string
+	asc          string
+	err          error
+}{
+	{"AAC-LC", "40002410", "1208", nil},
+	{"SBR sync extension", "40002620adcb30", "131056e598", nil},
+	{"SBR and PS sync extensions", "40002710adcb4a91", "138856e5a54880", nil},
+	{"explicit SBR rate", "40002620adcbf00bb800", "131056e5f805dc00", nil},
+	{"sync extension of another type", "40002620adec", "", ErrUnsupportedASC},
+	{"sync extension without SBR", "40002410adca00", "120856e500", nil},
+	{"complete, from FFmpeg", "400024103fc0", "1208", nil},
+	{"ends within the byte of the ASC", "40002411", "", ErrTruncated},
+	{"ends within a later field", "400024103f", "", ErrTruncated},
+	{"ends within the sync extension", "40002620adcb", "", ErrTruncated},
+	{"other data follows", "400024104f", "", ErrUnsupportedMux},
+}
+
+func unhex(tb testing.TB, s string) []byte {
+	tb.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return b
+}
+
+func TestNewConfigEndsAfterASC(t *testing.T) {
+	t.Parallel()
+	for _, tc := range ascOnlyConfigs {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, err := New(Config{StreamMuxConfig: unhex(t, tc.config)})
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("err = %v, want %v", err, tc.err)
+			}
+			if err != nil {
+				return
+			}
+			if asc, want := d.AudioSpecificConfig(), unhex(t, tc.asc); !bytes.Equal(asc, want) {
+				t.Errorf("ASC = % x, want % x", asc, want)
+			}
+		})
+	}
+
+	// In-band the payload follows the config, so neither zeros nor a sync extension
+	// may be taken for its end. Both are behind a zero bit for useSameStreamMux.
+	for _, tc := range []struct {
+		name, element string
+		err           error
+	}{
+		{"in-band 40002410", "2000120800", ErrTruncated},
+		{"in-band 40002620adcb30", "2000131056e59800", ErrUnsupportedMux},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, err := New(Config{MuxConfigPresent: true})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if _, err := d.Depacketize(unhex(t, tc.element), true, 0); !errors.Is(err, tc.err) {
+				t.Errorf("err = %v, want %v", err, tc.err)
+			}
+		})
+	}
 }
 
 // TestParseStreamMuxConfigRejects covers every ErrUnsupportedMux trigger in
@@ -230,13 +272,13 @@ func TestParseStreamMuxConfigRejects(t *testing.T) {
 		{"numLayer", []byte{0x40, 0x02, 0x24, 0x20, 0x3F, 0xC0}},
 		// frameLengthType is bits 31-33 (spanning byte3/byte4), read after the
 		// ASC; set bit 33 (byte4 0x3F -> 0x7F) -> frameLengthType 1. The ASC
-		// bytes are untouched, so parseASC still succeeds before the reject.
+		// bytes are untouched, so skipASC still succeeds before the reject.
 		{"frameLengthType", []byte{0x40, 0x00, 0x24, 0x20, 0x7F, 0xC0}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, _, _, err := parseStreamMuxConfig(tc.buf)
+			_, _, err := parseStreamMuxConfig(tc.buf)
 			if !errors.Is(err, ErrUnsupportedMux) {
 				t.Fatalf("err = %v, want ErrUnsupportedMux", err)
 			}
@@ -245,11 +287,11 @@ func TestParseStreamMuxConfigRejects(t *testing.T) {
 }
 
 // TestParseStreamMuxConfigTruncated covers a StreamMuxConfig that ends
-// mid-field inside parseASC: v1 truncated to 2 bytes consumes the 15 mux-header
+// mid-field inside skipASC: v1 truncated to 2 bytes consumes the 15 mux-header
 // bits, leaving one bit before audioObjectType's 5-bit read runs off the end.
 func TestParseStreamMuxConfigTruncated(t *testing.T) {
 	t.Parallel()
-	_, _, _, err := parseStreamMuxConfig(v1[:2])
+	_, _, err := parseStreamMuxConfig(v1[:2])
 	if !errors.Is(err, ErrTruncated) {
 		t.Fatalf("err = %v, want ErrTruncated", err)
 	}
@@ -257,21 +299,18 @@ func TestParseStreamMuxConfigTruncated(t *testing.T) {
 
 // TestParseStreamMuxConfigCoreCoderDelay parses buildStreamMuxConfigCoreCoderDelay
 // (dependsOnCoreCoder 1, coreCoderDelay 0x123) deterministically, asserting the
-// success path: the extracted ASC and derived frameLength, not just no-panic
-// under the fuzzer. The 14 coreCoderDelay bits land inside the ASC, so this is
-// the only test that pins the exact ASC bytes for that branch.
+// extracted ASC, not just no-panic under the fuzzer. The 14 coreCoderDelay bits
+// land inside the ASC, so this is the only test that pins the exact ASC bytes for
+// that branch.
 func TestParseStreamMuxConfigCoreCoderDelay(t *testing.T) {
 	t.Parallel()
-	smc, asc, frameLength, err := parseStreamMuxConfig(buildStreamMuxConfigCoreCoderDelay())
+	smc, asc, err := parseStreamMuxConfig(buildStreamMuxConfigCoreCoderDelay())
 	if err != nil {
 		t.Fatalf("parseStreamMuxConfig: %v", err)
 	}
 	wantASC := []byte{0x12, 0x12, 0x09, 0x18}
 	if !bytes.Equal(asc, wantASC) {
 		t.Errorf("asc = % x, want % x", asc, wantASC)
-	}
-	if frameLength != 1024 {
-		t.Errorf("frameLength = %d, want 1024", frameLength)
 	}
 	if smc.numSubFrames != 0 {
 		t.Errorf("numSubFrames = %d, want 0", smc.numSubFrames)
@@ -302,9 +341,6 @@ func TestInBandSeedFromConfig(t *testing.T) {
 	}
 	if want := []byte{0xAA, 0xBB, 0xCC}; !bytes.Equal(aus[0].Data, want) {
 		t.Errorf("Data = % x, want % x", aus[0].Data, want)
-	}
-	if aus[0].RTPOffset != 0 {
-		t.Errorf("RTPOffset = %d, want 0", aus[0].RTPOffset)
 	}
 }
 

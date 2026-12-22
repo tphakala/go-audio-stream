@@ -47,6 +47,24 @@ func (r *bitReader) byteAlign() {
 	}
 }
 
+// skip moves past the next n bits if they are v, and reports whether they were.
+func (r *bitReader) skip(n int, v uint64) bool {
+	start := r.pos
+	if got, ok := r.read(n); ok && got == v {
+		return true
+	}
+	r.pos = start
+	return false
+}
+
+// restZero reports whether every unread bit is zero, also when there is none.
+func (r *bitReader) restZero() bool {
+	if r.pos >= len(r.buf)*8 {
+		return true
+	}
+	return r.buf[r.pos/8]<<(r.pos%8) == 0 && allZero(r.buf[r.pos/8+1:])
+}
+
 // blitBits copies n bits from buf starting at bit offset start (MSB-first)
 // into dst[0:len(dst)], left-justified, zero-padding the trailing bits of the
 // final byte. len(dst) must equal (n+7)/8. It works one destination byte at a
@@ -110,25 +128,26 @@ func appendBits(dst, buf []byte, start, n int) []byte {
 
 // streamMuxConfig holds the mux parameters this package retains from a
 // parsed StreamMuxConfig. audioMuxVersion, allStreamsSameTimeFraming,
-// numProgram, and numLayer are validated during parse and not retained,
-// since this package requires them fixed at 0, 1, 0, and 0 respectively.
+// numProgram, numLayer, and frameLengthType are validated during parse and not
+// retained, since this package requires them fixed at 0, 1, 0, 0, and 0
+// respectively.
 type streamMuxConfig struct {
-	numSubFrames    int
-	frameLengthType int
+	numSubFrames int
 }
 
 // parseStreamMuxConfig parses an out-of-band StreamMuxConfig (the SDP
-// config= bytes): a byte-aligned bitstream starting at audioMuxVersion. It
-// wraps parseStreamMuxConfigBits with a fresh bitReader positioned at bit 0,
-// after capping buf at MaxStreamMuxConfigBytes so a malformed escape-coded
+// config= bytes): a byte-aligned bitstream starting at audioMuxVersion. Unlike
+// an in-band one it may end after the AudioSpecificConfig. It wraps
+// parseStreamMuxConfigBits with a fresh bitReader positioned at bit 0, after
+// capping buf at MaxStreamMuxConfigBytes so a malformed escape-coded
 // field cannot walk an unbounded input.
-func parseStreamMuxConfig(buf []byte) (smc streamMuxConfig, asc []byte, frameLength uint32, err error) {
+func parseStreamMuxConfig(buf []byte) (smc streamMuxConfig, asc []byte, err error) {
 	if len(buf) > MaxStreamMuxConfigBytes {
 		buf = buf[:MaxStreamMuxConfigBytes]
 	}
 	// The out-of-band ASC is parsed once at New and must stay stable, so it
 	// takes a freshly allocated buffer (nil scratch) rather than a reused one.
-	return parseStreamMuxConfigBits(&bitReader{buf: buf}, nil)
+	return parseStreamMuxConfigBits(&bitReader{buf: buf}, nil, true)
 }
 
 // parseStreamMuxConfigBits parses a StreamMuxConfig from r's current bit
@@ -142,80 +161,97 @@ func parseStreamMuxConfig(buf []byte) (smc streamMuxConfig, asc []byte, frameLen
 //
 // ascDst is an optional scratch buffer the extracted ASC is packed into,
 // reused when it already has enough capacity; pass nil to always allocate.
-func parseStreamMuxConfigBits(r *bitReader, ascDst []byte) (smc streamMuxConfig, asc []byte, frameLength uint32, err error) {
+//
+// outOfBand allows a config that ends after the ASC, and an SBR sync extension in
+// it. In-band the payload follows, so neither could be told from it.
+func parseStreamMuxConfigBits(r *bitReader, ascDst []byte, outOfBand bool) (smc streamMuxConfig, asc []byte, err error) {
 	audioMuxVersion, ok := r.read(1)
 	if !ok {
-		return streamMuxConfig{}, nil, 0, ErrTruncated
+		return streamMuxConfig{}, nil, ErrTruncated
 	}
 	if audioMuxVersion != 0 {
-		return streamMuxConfig{}, nil, 0, fmt.Errorf("%w: audioMuxVersion %d", ErrUnsupportedMux, audioMuxVersion)
+		return streamMuxConfig{}, nil, fmt.Errorf("%w: audioMuxVersion %d", ErrUnsupportedMux, audioMuxVersion)
 	}
 
 	allStreamsSameTimeFraming, ok := r.read(1)
 	if !ok {
-		return streamMuxConfig{}, nil, 0, ErrTruncated
+		return streamMuxConfig{}, nil, ErrTruncated
 	}
 	if allStreamsSameTimeFraming != 1 {
-		return streamMuxConfig{}, nil, 0, fmt.Errorf("%w: allStreamsSameTimeFraming %d", ErrUnsupportedMux, allStreamsSameTimeFraming)
+		return streamMuxConfig{}, nil, fmt.Errorf("%w: allStreamsSameTimeFraming %d", ErrUnsupportedMux, allStreamsSameTimeFraming)
 	}
 
 	numSubFrames, ok := r.read(6)
 	if !ok {
-		return streamMuxConfig{}, nil, 0, ErrTruncated
+		return streamMuxConfig{}, nil, ErrTruncated
 	}
 	// numSubFrames is a 6-bit field, so numSubFrames+1 tops out at 64,
 	// exactly MaxSubFrames: this guard is currently a structural no-op. It
 	// stays as defensive coding against the named constant, so a future
 	// widening of the field (or a lowered MaxSubFrames) stays enforced.
 	if numSubFrames+1 > MaxSubFrames {
-		return streamMuxConfig{}, nil, 0, fmt.Errorf("%w: numSubFrames %d exceeds cap", ErrUnsupportedMux, numSubFrames)
+		return streamMuxConfig{}, nil, fmt.Errorf("%w: numSubFrames %d exceeds cap", ErrUnsupportedMux, numSubFrames)
 	}
 
 	numProgram, ok := r.read(4)
 	if !ok {
-		return streamMuxConfig{}, nil, 0, ErrTruncated
+		return streamMuxConfig{}, nil, ErrTruncated
 	}
 	if numProgram != 0 {
-		return streamMuxConfig{}, nil, 0, fmt.Errorf("%w: numProgram %d", ErrUnsupportedMux, numProgram)
+		return streamMuxConfig{}, nil, fmt.Errorf("%w: numProgram %d", ErrUnsupportedMux, numProgram)
 	}
 
 	numLayer, ok := r.read(3)
 	if !ok {
-		return streamMuxConfig{}, nil, 0, ErrTruncated
+		return streamMuxConfig{}, nil, ErrTruncated
 	}
 	if numLayer != 0 {
-		return streamMuxConfig{}, nil, 0, fmt.Errorf("%w: numLayer %d", ErrUnsupportedMux, numLayer)
+		return streamMuxConfig{}, nil, fmt.Errorf("%w: numLayer %d", ErrUnsupportedMux, numLayer)
 	}
 
-	asc, frameLength, err = parseASC(r, ascDst)
-	if err != nil {
-		return streamMuxConfig{}, nil, 0, err
+	ascStart, ended := r.pos, false
+	if err := skipASC(r); err != nil {
+		return streamMuxConfig{}, nil, err
+	}
+	if outOfBand {
+		// GStreamer's rtpmp4apay ends the config after the ASC and only pads the last
+		// byte, which means the same as the missing fields all being zero. Its ASC may
+		// also carry the SBR sync extension. A complete config cannot be mistaken for
+		// one: it would need frameLengthType 2.
+		if err := skipSyncExtension(r); err != nil {
+			return streamMuxConfig{}, nil, err
+		}
+		ended = r.restZero()
+	}
+	asc = extractBitsInto(ascDst, r.buf, ascStart, r.pos-ascStart)
+	if ended {
+		return streamMuxConfig{numSubFrames: int(numSubFrames)}, asc, nil
 	}
 
 	frameLengthType, ok := r.read(3)
 	if !ok {
-		return streamMuxConfig{}, nil, 0, ErrTruncated
+		return streamMuxConfig{}, nil, ErrTruncated
 	}
 	if frameLengthType != 0 {
-		return streamMuxConfig{}, nil, 0, fmt.Errorf("%w: frameLengthType %d", ErrUnsupportedMux, frameLengthType)
+		return streamMuxConfig{}, nil, fmt.Errorf("%w: frameLengthType %d", ErrUnsupportedMux, frameLengthType)
 	}
 
 	if _, ok := r.read(8); !ok { // latmBufferFullness, not retained.
-		return streamMuxConfig{}, nil, 0, ErrTruncated
+		return streamMuxConfig{}, nil, ErrTruncated
 	}
 
 	otherDataPresent, ok := r.read(1)
 	if !ok {
-		return streamMuxConfig{}, nil, 0, ErrTruncated
+		return streamMuxConfig{}, nil, ErrTruncated
 	}
 	if otherDataPresent == 1 {
 		for {
 			esc, ok := r.read(1)
 			if !ok {
-				return streamMuxConfig{}, nil, 0, ErrTruncated
+				return streamMuxConfig{}, nil, ErrTruncated
 			}
 			if _, ok := r.read(8); !ok { // otherDataLenTmp, not retained.
-				return streamMuxConfig{}, nil, 0, ErrTruncated
+				return streamMuxConfig{}, nil, ErrTruncated
 			}
 			if esc == 0 {
 				break
@@ -225,40 +261,35 @@ func parseStreamMuxConfigBits(r *bitReader, ascDst []byte) (smc streamMuxConfig,
 
 	crcCheckPresent, ok := r.read(1)
 	if !ok {
-		return streamMuxConfig{}, nil, 0, ErrTruncated
+		return streamMuxConfig{}, nil, ErrTruncated
 	}
 	if crcCheckPresent == 1 {
 		if _, ok := r.read(8); !ok { // crcCheckSum, not retained.
-			return streamMuxConfig{}, nil, 0, ErrTruncated
+			return streamMuxConfig{}, nil, ErrTruncated
 		}
 	}
 
-	smc = streamMuxConfig{numSubFrames: int(numSubFrames), frameLengthType: int(frameLengthType)}
-	return smc, asc, frameLength, nil
+	return streamMuxConfig{numSubFrames: int(numSubFrames)}, asc, nil
 }
 
-// parseASC reads an AudioSpecificConfig from r starting at its current bit
+// skipASC moves past an AudioSpecificConfig that starts at r's current bit
 // position, for the GA object types this package supports (1, 2, 3, 4, 6,
 // 7). audioObjectType and samplingFrequencyIndex read their respective
 // escape codes (31 and 15). This minimal parse reads only the plain GA fields
 // that AAC-LC and its GA siblings carry, whose extensionFlag is 0; an ASC that
 // sets extensionFlag (additional GASpecificConfig bits this parse does not
 // consume) is rejected with ErrUnsupportedASC rather than mis-parsed, matching
-// the audioObjectType rejection. It returns the ASC bits repacked MSB-first
-// into a byte-aligned slice (ascDst when it has capacity, else a fresh
-// allocation), and the per-AU sample count derived from frameLengthFlag (1024
-// or 960).
-func parseASC(r *bitReader, ascDst []byte) (asc []byte, frameLength uint32, err error) {
-	start := r.pos
-
+// the audioObjectType rejection. What the config says about the frame length is
+// read by internal/asc.
+func skipASC(r *bitReader) error {
 	aot, ok := r.read(5)
 	if !ok {
-		return nil, 0, ErrTruncated
+		return ErrTruncated
 	}
 	if aot == 31 {
 		escAOT, ok := r.read(6)
 		if !ok {
-			return nil, 0, ErrTruncated
+			return ErrTruncated
 		}
 		aot = 32 + escAOT
 	}
@@ -266,22 +297,22 @@ func parseASC(r *bitReader, ascDst []byte) (asc []byte, frameLength uint32, err 
 	case 1, 2, 3, 4, 6, 7:
 		// GA object types this parse supports.
 	default:
-		return nil, 0, fmt.Errorf("%w: audioObjectType %d", ErrUnsupportedASC, aot)
+		return fmt.Errorf("%w: audioObjectType %d", ErrUnsupportedASC, aot)
 	}
 
 	sfi, ok := r.read(4)
 	if !ok {
-		return nil, 0, ErrTruncated
+		return ErrTruncated
 	}
 	if sfi == 15 {
 		if _, ok := r.read(24); !ok { // explicit samplingFrequency.
-			return nil, 0, ErrTruncated
+			return ErrTruncated
 		}
 	}
 
 	channelConfiguration, ok := r.read(4)
 	if !ok {
-		return nil, 0, ErrTruncated
+		return ErrTruncated
 	}
 	if channelConfiguration == 0 {
 		// ISO 14496-3: channelConfiguration == 0 means the channel layout is
@@ -290,27 +321,26 @@ func parseASC(r *bitReader, ascDst []byte) (asc []byte, frameLength uint32, err 
 		// the PCE, so reading on would interpret its bits as frameLengthType
 		// and the following mux fields. Reject it, matching the AOT 5/29 and
 		// extensionFlag rejections.
-		return nil, 0, fmt.Errorf("%w: channelConfiguration 0 (program_config_element)", ErrUnsupportedASC)
+		return fmt.Errorf("%w: channelConfiguration 0 (program_config_element)", ErrUnsupportedASC)
 	}
 
-	frameLengthFlag, ok := r.read(1)
-	if !ok {
-		return nil, 0, ErrTruncated
+	if _, ok := r.read(1); !ok { // frameLengthFlag.
+		return ErrTruncated
 	}
 
 	dependsOnCoreCoder, ok := r.read(1)
 	if !ok {
-		return nil, 0, ErrTruncated
+		return ErrTruncated
 	}
 	if dependsOnCoreCoder == 1 {
 		if _, ok := r.read(14); !ok { // coreCoderDelay.
-			return nil, 0, ErrTruncated
+			return ErrTruncated
 		}
 	}
 
 	extensionFlag, ok := r.read(1)
 	if !ok {
-		return nil, 0, ErrTruncated
+		return ErrTruncated
 	}
 	if extensionFlag == 1 {
 		// ISO 14496-3: extensionFlag == 1 means additional GASpecificConfig
@@ -319,14 +349,54 @@ func parseASC(r *bitReader, ascDst []byte) (asc []byte, frameLength uint32, err 
 		// leave the extracted ASC short and misalign the following
 		// frameLengthType read, so reject it outright, matching the AOT 5/29
 		// rejection philosophy above.
-		return nil, 0, fmt.Errorf("%w: extensionFlag set", ErrUnsupportedASC)
+		return fmt.Errorf("%w: extensionFlag set", ErrUnsupportedASC)
 	}
 
-	frameLength = 1024
-	if frameLengthFlag == 1 {
-		frameLength = 960
-	}
+	return nil
+}
 
-	asc = extractBitsInto(ascDst, r.buf, start, r.pos-start)
-	return asc, frameLength, nil
+// The sync extension that signals SBR and PS behind an ASC a decoder without them
+// can read (ISO/IEC 14496-3, AudioSpecificConfig).
+const (
+	syncExtensionSBR = 0x2b7 // 11 bits
+	syncExtensionPS  = 0x548 // 11 bits
+	aotSBR           = 5
+)
+
+// skipSyncExtension moves past the sync extension after an ASC, if there is one. It
+// returns ErrTruncated when r ends within it, and ErrUnsupportedASC when it is for
+// anything but SBR.
+func skipSyncExtension(r *bitReader) error {
+	if !r.skip(11, syncExtensionSBR) {
+		return nil
+	}
+	aot, ok := r.read(5)
+	if !ok {
+		return ErrTruncated
+	}
+	if aot != aotSBR {
+		return fmt.Errorf("%w: extensionAudioObjectType %d", ErrUnsupportedASC, aot)
+	}
+	sbrPresentFlag, ok := r.read(1)
+	if !ok {
+		return ErrTruncated
+	}
+	if sbrPresentFlag == 0 {
+		return nil
+	}
+	sfi, ok := r.read(4)
+	if !ok {
+		return ErrTruncated
+	}
+	if sfi == 15 {
+		if _, ok := r.read(24); !ok { // explicit extensionSamplingFrequency.
+			return ErrTruncated
+		}
+	}
+	if r.skip(11, syncExtensionPS) {
+		if _, ok := r.read(1); !ok { // psPresentFlag.
+			return ErrTruncated
+		}
+	}
+	return nil
 }

@@ -39,22 +39,28 @@
 // Reorderer, then drains them into the same depacketize-and-deliver pipeline the
 // interleaved reader uses, so OnFrame sees no difference between the two.
 //
-// Frame.PTS is unwrapped from the RTP clock and starts at 0 with the first packet
-// (or at the origin Play's RTP-Info names), Frame.RTPTime is the packet's own
-// timestamp, and Frame.SeqGap comes from sequence-number tracking. Frame.MediaGap
-// compares the RTP timestamps with the length of the frames, so it is measured
-// for L16, G.711, G.726, Opus on its 48000 Hz clock and MP3. It is always 0 for
-// AAC, MP4A-LATM, FLAC and tracks delivered raw, whose frame length this package
-// does not work out. Over TCP a repeated or late packet is delivered too, with a
-// MediaGap of 0 and without counting its length, so a consumer that plays it is
-// ahead of the sender by that much. A sender that stalls and then sends the
-// backlog under one late timestamp is reported as a gap, although no media is
-// missing: when the backlog arrives, it looks exactly like one.
+// Frame.PTS is unwrapped from the RTP clock and starts at 0 with the first
+// packet (or at the origin Play's RTP-Info names), Frame.RTPTime is the
+// packet's own timestamp, and Frame.SeqGap comes from sequence-number tracking.
+// Frame.MediaGap compares the RTP timestamps with the length of the frames, so
+// it is measured for L16, G.711, G.726, Opus on its 48000 Hz clock and MP3. It
+// is also measured for AAC and MP4A-LATM, when this library can read the frame
+// length from the AudioSpecificConfig and the sampling rate in it fits the RTP
+// clock, and for FLAC with a fixed block size, when the frame header or
+// STREAMINFO names the rate. Some senders declare a frame length for these that
+// is wrong, so MediaGap stays 0 until the timestamps have agreed with it for
+// about a second. That starts over when the length changes, or when at least
+// every second packet begins with a gap for a while, and media missing in the
+// meantime is not reported later. It is always 0 for tracks delivered raw. Over
+// TCP a repeated or late packet is delivered too, with a MediaGap of 0 and
+// without counting its length, so a consumer that plays it is ahead of the
+// sender by that much. A sender that stalls and then sends the backlog under
+// one late timestamp is reported as a gap, although no media is missing: when
+// the backlog arrives, it looks exactly like one.
 //
 // Several details are deliberately coarse for now, and each says so where it is
-// implemented: Receiver Reports carry no jitter or fraction-lost estimate, only
-// AAC-hbr among RFC 3640's modes is depacketized, and AAC PTS interpolation
-// assumes 1024 samples per frame.
+// implemented: Receiver Reports carry no jitter or fraction-lost estimate, and
+// only AAC-hbr among RFC 3640's modes is depacketized.
 //
 // Errors are matched two ways. Test a category with errors.Is against a
 // sentinel: the wire-layer and lifecycle sentinels (ErrMalformedTransport,

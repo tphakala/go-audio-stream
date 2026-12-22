@@ -10,25 +10,20 @@ import (
 // 03 / payload 88 99 AA.
 var secondOOBElement = []byte{0x02, 0x66, 0x77, 0x03, 0x88, 0x99, 0xAA}
 
-func auOffsets(aus []AU) []uint32 {
-	out := make([]uint32, len(aus))
-	for i := range aus {
-		out[i] = aus[i].RTPOffset
-	}
-	return out
-}
+// v3AU is an access unit coded under the v3 config: 1024 samples at 44.1 kHz.
+func v3AU(data ...byte) AU { return AU{Data: data, Samples: 1024, SampleRate: 44100} }
 
-func wantAUs(t *testing.T, aus []AU, data [][]byte, offsets []uint32) {
+func wantAUs(t *testing.T, aus []AU, want ...AU) {
 	t.Helper()
-	if len(aus) != len(data) {
-		t.Fatalf("AU count = %d, want %d", len(aus), len(data))
+	if len(aus) != len(want) {
+		t.Fatalf("AU count = %d, want %d", len(aus), len(want))
 	}
-	for i := range aus {
-		if !bytes.Equal(aus[i].Data, data[i]) {
-			t.Errorf("aus[%d].Data = % x, want % x", i, aus[i].Data, data[i])
+	for i, au := range aus {
+		if !bytes.Equal(au.Data, want[i].Data) {
+			t.Errorf("aus[%d].Data = % x, want % x", i, au.Data, want[i].Data)
 		}
-		if aus[i].RTPOffset != offsets[i] {
-			t.Errorf("aus[%d].RTPOffset = %d, want %d", i, aus[i].RTPOffset, offsets[i])
+		if au.Samples != want[i].Samples || au.SampleRate != want[i].SampleRate {
+			t.Errorf("aus[%d] lasts %d/%d, want %d/%d", i, au.Samples, au.SampleRate, want[i].Samples, want[i].SampleRate)
 		}
 	}
 }
@@ -44,11 +39,7 @@ func TestOutOfBandTwoElements(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
-	// RTPOffset accumulates across elements: element 1 spans 2*1024 ticks, so
-	// element 2's subframes continue at 2048 and 3072.
-	wantAUs(t, aus,
-		[][]byte{{0x11, 0x22}, {0x33, 0x44, 0x55}, {0x66, 0x77}, {0x88, 0x99, 0xAA}},
-		[]uint32{0, 1024, 2048, 3072})
+	wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55), v3AU(0x66, 0x77), v3AU(0x88, 0x99, 0xAA))
 }
 
 func TestOutOfBandThreeElements(t *testing.T) {
@@ -63,13 +54,10 @@ func TestOutOfBandThreeElements(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
-	if got := auOffsets(aus); len(got) != 6 ||
-		got[0] != 0 || got[1] != 1024 || got[2] != 2048 || got[3] != 3072 || got[4] != 4096 || got[5] != 5120 {
-		t.Fatalf("offsets = %v, want [0 1024 2048 3072 4096 5120]", got)
-	}
-	if !bytes.Equal(aus[4].Data, []byte{0xCC}) || !bytes.Equal(aus[5].Data, []byte{0xDD, 0xEE}) {
-		t.Errorf("element-3 AUs = % x / % x, want CC / DD EE", aus[4].Data, aus[5].Data)
-	}
+	wantAUs(t, aus,
+		v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55),
+		v3AU(0x66, 0x77), v3AU(0x88, 0x99, 0xAA),
+		v3AU(0xCC), v3AU(0xDD, 0xEE))
 }
 
 func TestOutOfBandTrailingPaddingDropped(t *testing.T) {
@@ -84,7 +72,7 @@ func TestOutOfBandTrailingPaddingDropped(t *testing.T) {
 		t.Fatalf("Depacketize: %v", err)
 	}
 	// A wholly-zero remainder is padding, not a second element.
-	wantAUs(t, aus, [][]byte{{0x11, 0x22}, {0x33, 0x44, 0x55}}, []uint32{0, 1024})
+	wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55))
 }
 
 func TestOutOfBandZeroLengthElementIsParsedNotPadding(t *testing.T) {
@@ -101,9 +89,7 @@ func TestOutOfBandZeroLengthElementIsParsedNotPadding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
-	wantAUs(t, aus,
-		[][]byte{{0x11, 0x22}, {0x33, 0x44, 0x55}, {}, {0xAA, 0xBB}},
-		[]uint32{0, 1024, 2048, 3072})
+	wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55), v3AU(), v3AU(0xAA, 0xBB))
 }
 
 func TestOutOfBandTrailingMalformedDeliversLeading(t *testing.T) {
@@ -119,7 +105,7 @@ func TestOutOfBandTrailingMalformedDeliversLeading(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Depacketize: want nil (deliver leading), got %v", err)
 	}
-	wantAUs(t, aus, [][]byte{{0x11, 0x22}, {0x33, 0x44, 0x55}}, []uint32{0, 1024})
+	wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55))
 }
 
 func TestOutOfBandElementCap(t *testing.T) {
@@ -196,9 +182,7 @@ func TestInBandTwoElementsSameMux(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
-	wantAUs(t, aus,
-		[][]byte{{0x11, 0x22}, {0x33, 0x44, 0x55}, {0x66, 0x77}, {0x88, 0x99, 0xAA}},
-		[]uint32{0, 1024, 2048, 3072})
+	wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55), v3AU(0x66, 0x77), v3AU(0x88, 0x99, 0xAA))
 
 	// Disjoint-region correctness across the element boundary: mutating the last
 	// AU (element 2) must not corrupt the first AU (element 1), proving every
@@ -217,17 +201,20 @@ func TestInBandTwoElementsResendConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	// Two elements that each send a full config (useSameStreamMux 0). The
-	// double in-band config parse in one call must stay memory-safe (the ascBuf
-	// double-buffer swaps into the other backing array each time).
-	payload := append(bytes.Clone(buildInBandTwoSubframes()), buildInBandTwoSubframes()...)
+	// Two elements that each send a full config (useSameStreamMux 0), the second
+	// one another rate and 960 samples. Each access unit keeps the length of its own
+	// config. The double in-band config parse in one call must also stay memory-safe
+	// (the ascBuf double-buffer swaps into the other backing array each time).
+	second := buildInBandExplicitRate()
+	second[6] |= 0x04 // frameLengthFlag
+	payload := append(bytes.Clone(buildInBandTwoSubframes()), second...)
 	aus, err := d.Depacketize(payload, true, 0)
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
 	wantAUs(t, aus,
-		[][]byte{{0x11, 0x22}, {0x33, 0x44, 0x55}, {0x11, 0x22}, {0x33, 0x44, 0x55}},
-		[]uint32{0, 1024, 2048, 3072})
+		v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55),
+		AU{Data: []byte{0xDE, 0xAD}, Samples: 960, SampleRate: 48000})
 }
 
 func TestInBandTrailingPaddingDropped(t *testing.T) {
@@ -241,7 +228,7 @@ func TestInBandTrailingPaddingDropped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
-	wantAUs(t, aus, [][]byte{{0x11, 0x22}, {0x33, 0x44, 0x55}}, []uint32{0, 1024})
+	wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55))
 }
 
 func TestInBandTrailingMalformedDeliversLeading(t *testing.T) {
@@ -257,5 +244,5 @@ func TestInBandTrailingMalformedDeliversLeading(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Depacketize: want nil (deliver leading), got %v", err)
 	}
-	wantAUs(t, aus, [][]byte{{0x11, 0x22}, {0x33, 0x44, 0x55}}, []uint32{0, 1024})
+	wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55))
 }

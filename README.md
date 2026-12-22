@@ -72,11 +72,10 @@ long-running soak testing, not core functionality.
   RTP packet (sequence tracking, SSRC re-baseline, timestamp unwrap) and
   depacketizes it by the caller-supplied payload type; `ModePCM` reads each
   datagram as interleaved s16 PCM. Because there is no SDP, the caller supplies
-  the codec, clock rate, and channel count. G.711, G.726, L16, and Opus are framed
-  today; AAC over raw RTP, RTP reordering, and RTCP are deferred, so an
-  out-of-order datagram is dropped and surfaces as a sequence gap. An optional
-  source-IP filter and a read-idle watchdog bound what it accepts and how long a
-  silent sender keeps the session open.
+  the codec, clock rate, and channel count. G.711, G.726, L16, Opus, AAC and FLAC
+  are framed. An out-of-order datagram is dropped and surfaces as a sequence gap
+  unless reordering is on. An optional source-IP filter and a read-idle watchdog
+  bound what it accepts and how long a silent sender keeps the session open.
 - **Depacketizers**: AAC (RFC 3640 AAC-hbr) and MP4A-LATM (RFC 3016, out-of-band
   and in-band StreamMuxConfig), Opus (RFC 7587), G.711 mu-law and A-law, G.726
   ADPCM (16/24/32/40 kbps, from a `G726-NN` rtpmap (RFC 3551), an
@@ -130,9 +129,8 @@ Prebuilt binaries and usage are documented in
 [`cmd/stream-doctor/README.md`](cmd/stream-doctor/README.md).
 
 A few transport details are deliberately coarse and documented where they are
-implemented: Receiver Reports carry no jitter or fraction-lost estimate, only
-AAC-hbr among RFC 3640's modes is depacketized, and AAC PTS interpolation
-assumes 1024 samples per frame.
+implemented: Receiver Reports carry no jitter or fraction-lost estimate, and only
+AAC-hbr among RFC 3640's modes is depacketized.
 
 ## Usage
 

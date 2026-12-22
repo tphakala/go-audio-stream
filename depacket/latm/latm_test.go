@@ -8,15 +8,12 @@ import (
 	"github.com/tphakala/go-audio-stream/depacket/latm"
 )
 
-// V1 is the out-of-band StreamMuxConfig test vector (hand-verified,
-// docs/plans/2026-07-23-phase2-latm-plan.md, "Hand-verified test vectors",
-// vector V1): AAC-LC, 44.1 kHz, stereo, one subframe, frameLengthType 0.
-// Decodes to ASC 12 10.
+// V1 is the out-of-band StreamMuxConfig test vector (hand-verified): AAC-LC,
+// 44.1 kHz, stereo, one subframe, frameLengthType 0. Decodes to ASC 12 10.
 var V1 = []byte{0x40, 0x00, 0x24, 0x20, 0x3F, 0xC0}
 
-// V2 is the out-of-band AudioMuxElement test vector paired with V1
-// (docs/plans/2026-07-23-phase2-latm-plan.md, vector V2): MuxSlotLengthBytes
-// 03, payload AA BB CC.
+// V2 is the out-of-band AudioMuxElement test vector paired with V1:
+// MuxSlotLengthBytes 03, payload AA BB CC.
 var V2 = []byte{0x03, 0xAA, 0xBB, 0xCC}
 
 // buildAMEOutOfBand assembles a byte-aligned out-of-band AudioMuxElement
@@ -59,9 +56,6 @@ func TestOutOfBandSingleAU(t *testing.T) {
 	want := []byte{0xAA, 0xBB, 0xCC}
 	if !bytes.Equal(aus[0].Data, want) {
 		t.Errorf("Data = % x, want % x", aus[0].Data, want)
-	}
-	if aus[0].RTPOffset != 0 {
-		t.Errorf("RTPOffset = %d, want 0", aus[0].RTPOffset)
 	}
 
 	asc := d.AudioSpecificConfig()

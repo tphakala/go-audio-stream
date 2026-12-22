@@ -19,6 +19,8 @@ import (
 	"github.com/tphakala/go-audio-stream/depacket/latm"
 	"github.com/tphakala/go-audio-stream/depacket/mp3"
 	"github.com/tphakala/go-audio-stream/depacket/opus"
+	aschdr "github.com/tphakala/go-audio-stream/internal/asc"
+	flachdr "github.com/tphakala/go-audio-stream/internal/flac"
 	"github.com/tphakala/go-audio-stream/internal/mediatime"
 	mpahdr "github.com/tphakala/go-audio-stream/internal/mp3"
 	"github.com/tphakala/go-audio-stream/internal/opustoc"
@@ -30,18 +32,9 @@ import (
 // modes that RFC defines (generic, CELP-cbr, CELP-vbr, AAC-lbr) degrade to raw
 // payload delivery. Note this is the fmtp "mode=" value under an
 // mpeg4-generic rtpmap, not an encoding name: a track carrying a different
-// encoding name, MP4A-LATM among them, never reaches this comparison, because
-// the SDP layer maps only MPEG4-GENERIC to CodecAAC and everything else lands
-// on newTrack's unrecognized-codec path.
+// encoding name never reaches this comparison, because the SDP layer maps only
+// MPEG4-GENERIC to CodecAAC. MP4A-LATM resolves to a codec of its own.
 const aacHbrMode = "AAC-hbr"
-
-// aacSamplesPerFrame is the AAC frame length assumed for intra-packet PTS
-// interpolation. The format permits 960 as well, and the depacketizer accepts
-// any length, so this is a policy this package chose rather than a limit the
-// format imposes: detecting 960 requires decoding the AudioSpecificConfig,
-// which this milestone does not do, and 1024 is the AAC-LC value that cameras
-// emit. A 960-sample stream therefore drifts in PTS until that detection lands.
-const aacSamplesPerFrame = 1024
 
 // codecKind selects a track's per-codec delivery path in the reader.
 type codecKind uint8
@@ -97,10 +90,18 @@ type track struct {
 	// Reader-owned, non-atomic. Valid to touch only after publication.
 	stream rtp.Stream
 	aac    *aac.Depacketizer
+	// auSamples and auRate are how long an access unit of a CodecAAC track lasts,
+	// from its AudioSpecificConfig. auRate is 0 when that names no rate the RTP
+	// clock can go with. An MP4A-LATM access unit brings its own length.
+	auSamples int
+	auRate    int
 	// flac reassembles FLAC frames across RTP packets for a CodecFLAC track, nil
 	// otherwise. Like aac it carries cross-packet fragment state, so it is reset
 	// on BOTH a sequence gap and an SSRC change (see resetDepacketizer).
 	flac *flac.Depacketizer
+	// flacRate is the sampling rate in STREAMINFO, for frames whose header leaves
+	// it out; 0 when the SDP carried none.
+	flacRate int
 	// mp3 depacketizes MPEG audio (MP3/MPA) per RFC 2250 for a CodecMP3 track, nil
 	// otherwise. Like flac it reassembles frames fragmented across packets, so it
 	// is reset on BOTH a sequence gap and an SSRC change (see resetDepacketizer).
@@ -137,11 +138,12 @@ type track struct {
 	// onFrame==nil early return, so a nil-callback stream never accumulates. A
 	// hostile sender can push it past an int on a 32-bit build; see takeGap.
 	pendingGap uint64
-	// gap measures Frame.MediaGap for the codecs whose frame length is known.
-	// Reader-owned like pendingGap, and like it restarted only on an SSRC reset:
-	// across a plain gap it must keep its position, since that gap is what it
-	// measures.
-	gap mediatime.Gap
+	// gap measures Frame.MediaGap for the codecs whose frame length is certain,
+	// checked for AAC, MP4A-LATM and FLAC. Reader-owned like pendingGap, and like it
+	// restarted only on an SSRC reset: across a plain gap they must keep their
+	// position, since that gap is what they measure.
+	gap     mediatime.Gap
+	checked mediatime.CheckedGap
 	// wirePayloadType is the payload type this track has settled on and
 	// wirePTSet says whether it has settled. Until it settles, ptCandidate and
 	// ptRun track the current run of one undeclared type, so a track adopts a
@@ -285,6 +287,7 @@ func newTrack(id int, desc describedTrack, opts SetupOptions, rtcpCh int, logger
 	case audiostream.CodecFLAC:
 		tr.kind = deliverFLAC
 		tr.flac = flac.New()
+		tr.flacRate = flachdr.StreamInfoRate(codec.StreamInfo)
 	case audiostream.CodecMP3:
 		// The RTP clock for MPA is 90 kHz (RFC 2250); the depacketizer defaults to
 		// it when the resolved rate is 0, so a track with an unusable SDP rate still
@@ -331,18 +334,17 @@ func (tr *track) configureAAC(params *sdp.AACParams, logger *slog.Logger) {
 	}
 	tr.kind = deliverAAC
 	tr.aac = dp
+	samples, rate := aschdr.Parse(params.Config)
+	tr.auSamples, tr.auRate = samples, aschdr.RateOn(int(tr.clockRate), rate)
 }
 
 // configFromAAC maps SDP MPEG4-GENERIC fmtp parameters to an aac.Config.
-// SamplesPerFrame is fixed at aacSamplesPerFrame; see that constant for why
-// this package does not detect the 960-sample case. aac.New validates the
-// field widths.
+// aac.New validates the field widths.
 func configFromAAC(p *sdp.AACParams) aac.Config {
 	return aac.Config{
 		SizeLength:       p.SizeLength,
 		IndexLength:      p.IndexLength,
 		IndexDeltaLength: p.IndexDeltaLength,
-		SamplesPerFrame:  aacSamplesPerFrame,
 	}
 }
 
@@ -549,8 +551,8 @@ func (tr *track) deliver(pkt rtp.Packet, up rtp.Update, now time.Time, onFrame f
 // deliverAAC runs the RFC 3640 AAC-hbr depacketizer and delivers one frame per
 // access unit. SeqGap is drained onto the FIRST AU a packet completes and zero
 // on the rest, so summing SeqGap across frames counts each loss once; RTPTime
-// is the packet timestamp for every AU; PTS interpolates by the AU's RTP
-// offset. A malformed packet counts as malformed and yields no frame.
+// is the packet timestamp for every AU; PTS advances by the length of the AUs
+// before it. A malformed packet counts as malformed and yields no frame.
 //
 // The gap is drained from tr.pendingGap, not read from up.Gap directly, so a
 // loss immediately before a buffering fragment (which completes no AU) or
@@ -566,26 +568,30 @@ func (tr *track) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 		tr.malformed.Add(1)
 		return
 	}
+	var at mediatime.Offset
 	for i := range aus {
 		gap := tr.takeGap() // all of it on the first one, 0 on the rest
 		if onFrame == nil {
 			continue
 		}
+		offset := at.Ticks()
+		at.Add(uint64(tr.auSamples), tr.clockRate, uint64(tr.auRate))
 		onFrame(audiostream.Frame{
 			TrackID:    tr.id,
-			Data:       aus[i].Data,
+			Data:       aus[i],
 			RTPTime:    pkt.Header.Timestamp,
-			PTS:        tr.ptsOf(up.Timestamp + uint64(aus[i].RTPOffset)),
+			PTS:        tr.ptsOf(up.Timestamp + offset),
 			ReceivedAt: now,
 			SeqGap:     gap,
+			MediaGap:   tr.checkedGap(up, offset, tr.auSamples, tr.auRate),
 		})
 	}
 }
 
-// deliverLATM runs the RFC 3016 MP4A-LATM depacketizer and delivers one
-// frame per access unit, exactly like deliverAAC: RTPTime is the packet
-// timestamp for every AU, PTS interpolates by the AU's RTP offset, and SeqGap
-// is drained (from tr.pendingGap) onto the first AU only. A malformed packet
+// deliverLATM runs the RFC 3016 MP4A-LATM depacketizer and delivers one frame
+// per access unit, exactly like deliverAAC: RTPTime is the packet timestamp for
+// every AU, PTS advances by the length of the AUs before it, and SeqGap is
+// drained (from tr.pendingGap) onto the first AU only. A malformed packet
 // counts as malformed and yields no frame, retaining the pending gap for the
 // next delivered frame. Unlike AAC, LATM never buffers a fragment across
 // packets, so the only path that completes no AU is the malformed one.
@@ -646,18 +652,23 @@ func (tr *track) deliverLATM(pkt rtp.Packet, up rtp.Update, now time.Time,
 		}
 	}
 
+	var at mediatime.Offset
 	for i := range aus {
 		gap := tr.takeGap() // all of it on the first one, 0 on the rest
 		if onFrame == nil {
 			continue
 		}
+		offset := at.Ticks()
+		samples, rate := aus[i].Samples, aschdr.RateOn(int(tr.clockRate), aus[i].SampleRate)
+		at.Add(uint64(samples), tr.clockRate, uint64(rate))
 		onFrame(audiostream.Frame{
 			TrackID:    tr.id,
 			Data:       aus[i].Data,
 			RTPTime:    pkt.Header.Timestamp,
-			PTS:        tr.ptsOf(up.Timestamp + uint64(aus[i].RTPOffset)),
+			PTS:        tr.ptsOf(up.Timestamp + offset),
 			ReceivedAt: now,
 			SeqGap:     gap,
+			MediaGap:   tr.checkedGap(up, offset, samples, rate),
 		})
 	}
 }
@@ -803,7 +814,8 @@ func (tr *track) deliverFLAC(pkt rtp.Packet, up rtp.Update, now time.Time, onFra
 		// completes the frame.
 		return
 	}
-	tr.deliverOne(frame, 0, pkt, up, now, onFrame)
+	samples, rate := flachdr.FrameLength(frame, tr.flacRate)
+	tr.deliverOne(frame, tr.checkedGap(up, 0, samples, rate), pkt, up, now, onFrame)
 }
 
 // deliverMP3 strips the RFC 2250 MPEG audio header and delivers each whole MPEG
@@ -917,6 +929,16 @@ func (tr *track) mediaGap(up rtp.Update, offset uint32, samples, rate int) time.
 	return tr.gap.Next(ts, tr.clockRate, uint64(samples), uint64(rate))
 }
 
+// checkedGap is like mediaGap, for a codec whose declared frame length can be
+// wrong.
+func (tr *track) checkedGap(up rtp.Update, offset uint64, samples, rate int) time.Duration {
+	if up.Duplicate {
+		tr.checked.Repeat(up.Timestamp+offset, tr.clockRate, uint64(samples), uint64(rate))
+		return 0
+	}
+	return tr.checked.Next(up.Timestamp, offset, tr.clockRate, uint64(samples), uint64(rate))
+}
+
 // pcmGap returns the media missing before a frame of n bytes of s16le PCM.
 func (tr *track) pcmGap(up rtp.Update, n int) time.Duration {
 	return tr.mediaGap(up, 0, n/max(tr.pcmFrameSize, 2), int(tr.clockRate))
@@ -998,6 +1020,7 @@ func (tr *track) resetDepacketizer(onSSRCChange bool) {
 		tr.pendingGap = 0
 		// The new source has its own timestamps, unrelated to the old position.
 		tr.gap = mediatime.Gap{}
+		tr.checked = mediatime.CheckedGap{}
 	}
 	if tr.aac != nil {
 		tr.aac.Reset()

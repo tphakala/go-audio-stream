@@ -3,6 +3,8 @@ package latm
 import (
 	"errors"
 	"fmt"
+
+	"github.com/tphakala/go-audio-stream/internal/asc"
 )
 
 // Caps on a single payload. All input is untrusted; these bounds keep a
@@ -36,8 +38,7 @@ const (
 // with %w), and never panic.
 var (
 	// ErrConfigInvalid is returned by New when Config is inconsistent: an
-	// out-of-band mode with an empty or unparseable StreamMuxConfig, or a
-	// SamplesPerFrame outside 0..8192.
+	// out-of-band mode with an empty StreamMuxConfig.
 	ErrConfigInvalid = errors.New("latm: invalid config")
 	// ErrUnsupportedMux is returned when the StreamMuxConfig uses a shape
 	// this package does not support: audioMuxVersion != 0,
@@ -68,22 +69,19 @@ type Config struct {
 	MuxConfigPresent bool
 	// StreamMuxConfig is the StreamMuxConfig bytes carried in the SDP config=
 	// value for a LATM track (a StreamMuxConfig, not a bare
-	// AudioSpecificConfig). Required when MuxConfigPresent is false. When
+	// AudioSpecificConfig). It may end after the AudioSpecificConfig, as
+	// GStreamer sends it. Required when MuxConfigPresent is false. When
 	// MuxConfigPresent is true it is optional: RFC 3016 permits a config=
 	// alongside cpresent=1 as an initial in-band StreamMuxConfig, so when
 	// present it seeds the retained config and a first AudioMuxElement that
 	// sets useSameStreamMux=1 reuses it instead of failing with ErrNoConfig. A
 	// malformed seed in this mode is ignored rather than fatal.
 	StreamMuxConfig []byte
-	// SamplesPerFrame overrides the per-subframe RTP tick increment. Zero
-	// uses the value derived from the ASC frameLengthFlag (1024 or 960).
-	SamplesPerFrame int
 }
 
-// AU is one depacketized access unit: the AAC bytes and this AU's RTP
-// timestamp offset from the packet timestamp, in RTP clock ticks. The first
-// subframe has RTPOffset 0; each subsequent subframe adds the AAC frame
-// length. In out-of-band mode (Config.MuxConfigPresent == false) Data
+// AU is one depacketized access unit: the AAC bytes and how long they last.
+// Each unit carries its own length because a payload can change the config
+// between two of them. In out-of-band mode (Config.MuxConfigPresent == false) Data
 // aliases the input payload passed to Depacketize. In in-band mode Data
 // aliases the Depacketizer's internal buffer instead: the in-band payload
 // bytes are bit-misaligned in the AudioMuxElement, so they are repacked
@@ -94,9 +92,12 @@ type AU struct {
 	// Data is the raw AAC access-unit bytes, ready for an AAC decoder such as
 	// github.com/tphakala/go-aac.
 	Data []byte
-	// RTPOffset is this AU's RTP timestamp offset from the packet timestamp,
-	// in RTP clock ticks.
-	RTPOffset uint32
+	// Samples is the length of the unit in samples per channel at SampleRate:
+	// 1024 or 960.
+	Samples int
+	// SampleRate is the core sampling rate in Hz, which SBR can double in the
+	// decoder. It is 0 when the config names no usable rate.
+	SampleRate int
 }
 
 // Depacketizer turns MP4A-LATM RTP payloads into AAC access units. It retains
@@ -104,14 +105,15 @@ type AU struct {
 // useSameStreamMux is set), so one Depacketizer serves one RTP stream and is
 // not safe for concurrent use.
 type Depacketizer struct {
-	cfg         Config
-	smc         streamMuxConfig
-	haveSMC     bool
-	asc         []byte
-	frameLength uint32
-	inBandData  []byte // reused scratch for in-band AU bytes repacked MSB-first from the bit-misaligned payload
-	ascBuf      []byte // reused scratch backing for the in-band ASC, double-buffered with asc so a mid-parse failure cannot corrupt the retained config
-	aus         []AU   // reused scratch across calls
+	cfg        Config
+	smc        streamMuxConfig
+	haveSMC    bool
+	asc        []byte
+	samples    int // AU.Samples and AU.SampleRate under asc
+	sampleRate int
+	inBandData []byte // reused scratch for in-band AU bytes repacked MSB-first from the bit-misaligned payload
+	ascBuf     []byte // reused scratch backing for the in-band ASC, double-buffered with asc so a mid-parse failure cannot corrupt the retained config
+	aus        []AU   // reused scratch across calls
 }
 
 // New validates cfg and returns a Depacketizer. For the out-of-band mode it
@@ -123,10 +125,6 @@ type Depacketizer struct {
 // those bytes so a first packet that reuses the config still decodes. A
 // malformed seed in the in-band mode is ignored, not fatal.
 func New(cfg Config) (*Depacketizer, error) {
-	if cfg.SamplesPerFrame < 0 || cfg.SamplesPerFrame > 8192 {
-		return nil, fmt.Errorf("%w: SamplesPerFrame %d not in 0..8192", ErrConfigInvalid, cfg.SamplesPerFrame)
-	}
-
 	d := &Depacketizer{cfg: cfg}
 	if cfg.MuxConfigPresent {
 		// RFC 3016 permits an SDP config= (a StreamMuxConfig) alongside
@@ -145,14 +143,11 @@ func New(cfg Config) (*Depacketizer, error) {
 	if len(cfg.StreamMuxConfig) == 0 {
 		return nil, fmt.Errorf("%w: out-of-band mode requires a non-empty StreamMuxConfig", ErrConfigInvalid)
 	}
-	smc, asc, frameLength, err := parseStreamMuxConfig(cfg.StreamMuxConfig)
+	smc, config, err := parseStreamMuxConfig(cfg.StreamMuxConfig)
 	if err != nil {
 		return nil, err
 	}
-	d.smc = smc
-	d.asc = asc
-	d.frameLength = frameLength
-	d.haveSMC = true
+	d.setConfig(smc, config)
 	return d, nil
 }
 
@@ -169,13 +164,19 @@ func (d *Depacketizer) applySeed() {
 	if len(d.cfg.StreamMuxConfig) == 0 {
 		return
 	}
-	smc, asc, frameLength, err := parseStreamMuxConfig(d.cfg.StreamMuxConfig)
+	smc, config, err := parseStreamMuxConfig(d.cfg.StreamMuxConfig)
 	if err != nil {
 		return
 	}
+	d.setConfig(smc, config)
+}
+
+// setConfig makes a parsed StreamMuxConfig and the AudioSpecificConfig in it the
+// active ones.
+func (d *Depacketizer) setConfig(smc streamMuxConfig, config []byte) {
 	d.smc = smc
-	d.asc = asc
-	d.frameLength = frameLength
+	d.asc = config
+	d.samples, d.sampleRate = asc.Parse(config)
 	d.haveSMC = true
 }
 
@@ -209,7 +210,7 @@ func (d *Depacketizer) Reset() {
 		d.ascBuf = d.asc
 	}
 	d.asc = nil
-	d.frameLength = 0
+	d.samples, d.sampleRate = 0, 0
 	// Re-establish the config= seed (if any) so a camera that only ever sends
 	// useSameStreamMux=1 keeps decoding after an SSRC change. Without a seed
 	// this is a no-op and the next packet must re-carry the config as before.
