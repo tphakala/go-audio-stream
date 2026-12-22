@@ -520,6 +520,9 @@ func TestIntegrationUDPControlWatchdogSurvivesIdleControl(t *testing.T) {
 		t.Fatalf("SessionInfo().Transport = %q, want UDP", got)
 	}
 	track := wantTrack1(t, tracksOut)
+	if got := c.Stats().Tracks[0].LastFrameAt; !got.IsZero() {
+		t.Errorf("LastFrameAt = %v before the first datagram, want the zero time", got)
+	}
 
 	// Background Wait so a spurious watchdog ErrReadTimeout surfaces the instant
 	// it funnels rather than being missed.

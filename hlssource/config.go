@@ -51,7 +51,8 @@ type Config struct {
 	// audiostream.ErrReadTimeout. Zero or negative disables it. For a live
 	// stream it must exceed the playlist target duration, since the client is
 	// intentionally idle between reloads; a value shorter than a segment would
-	// trip during that healthy wait.
+	// trip during that healthy wait. Time spent inside a callback does not count
+	// as silence, and a step of the system clock does not matter.
 	ReadIdle time.Duration
 	// TLSConfig is used for https. Nil means verified TLS with the per-request
 	// host as the server name (segments may live on a different CDN host than the

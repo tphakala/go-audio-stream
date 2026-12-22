@@ -465,6 +465,112 @@ func TestReadIdleWatchdog(t *testing.T) {
 	}
 }
 
+// Only datagrams the source accepts count as a sign of life: with SourceIP set,
+// traffic from anywhere else must not hold a dead session open.
+func TestReadIdleIgnoresFilteredDatagrams(t *testing.T) {
+	t.Parallel()
+	c := openOK(t, Config{
+		Mode: ModeRTP, PayloadType: 111, Codec: audiostream.CodecOpus{},
+		ClockRate: 48000, ReadIdle: 500 * time.Millisecond,
+		SourceIP: "192.0.2.1", // TEST-NET-1 (RFC 5737): nobody sends from it
+	})
+	defer func() { _ = c.Close() }()
+
+	conn := senderFor(t, c)
+	stop := make(chan struct{})
+	senderDone := make(chan struct{})
+	go func() {
+		defer close(senderDone)
+		pkt := rtpPacket(111, 1, 0, 1, []byte{1, 2, 3})
+		for {
+			_, _ = conn.Write(pkt) // fails once the source has closed its socket.
+			select {
+			case <-stop:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-senderDone
+	}()
+
+	if err := waitResult(t, c, 5*time.Second); !errors.Is(err, audiostream.ErrReadTimeout) {
+		t.Fatalf("Wait = %v, want ErrReadTimeout", err)
+	}
+	if got := c.Stats().Tracks[0].SourceFiltered; got == 0 {
+		t.Error("SourceFiltered = 0, want foreign traffic to have arrived while the source waited")
+	}
+}
+
+// Every datagram the source accepts restarts the wait, once it has been handled:
+// also one the source then drops, and RTCP on a muxed socket.
+func TestReadIdleCountsAcceptedDatagrams(t *testing.T) {
+	t.Parallel()
+	const readIdle = 500 * time.Millisecond
+
+	t.Run("slow callback", func(t *testing.T) {
+		t.Parallel()
+		inCallback, second := make(chan struct{}), make(chan struct{})
+		c := openOK(t, Config{
+			Mode: ModeRTP, PayloadType: 111, Codec: audiostream.CodecOpus{},
+			ClockRate: 48000, ReadIdle: readIdle,
+			OnFrame: func(f audiostream.Frame) {
+				if f.RTPTime != 1 {
+					close(second)
+					return
+				}
+				close(inCallback)
+				time.Sleep(readIdle + 200*time.Millisecond)
+			},
+		})
+		defer func() { _ = c.Close() }()
+
+		conn := senderFor(t, c)
+		_, _ = conn.Write(rtpPacket(111, 1, 1, 1, []byte{1}))
+		select {
+		case <-inCallback:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the first datagram never arrived")
+		}
+		_, _ = conn.Write(rtpPacket(111, 2, 2, 1, []byte{2})) // waits in the socket meanwhile
+		select {
+		case <-second:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the second datagram never arrived; terminal cause %v", c.termError())
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		datagram []byte
+	}{
+		{"malformed", []byte{0x80, 111, 0}},
+		{"muxed RTCP", buildSR(1, ntpAt(1_000_000_000), 0, 1, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := openOK(t, Config{
+				Mode: ModeRTP, PayloadType: 111, Codec: audiostream.CodecOpus{},
+				ClockRate: 48000, ReadIdle: readIdle, RTCPMux: true,
+			})
+			defer func() { _ = c.Close() }()
+
+			conn := senderFor(t, c)
+			for start := time.Now(); time.Since(start) < 2*readIdle+readIdle/2; time.Sleep(readIdle / 20) {
+				_, _ = conn.Write(tc.datagram)
+			}
+			if err := c.termError(); err != nil {
+				t.Fatalf("source ended under steady traffic: %v", err)
+			}
+			if err := waitResult(t, c, 5*time.Second); !errors.Is(err, audiostream.ErrReadTimeout) {
+				t.Errorf("Wait = %v once the traffic stopped, want ErrReadTimeout", err)
+			}
+		})
+	}
+}
+
 func TestCloseMidStream(t *testing.T) {
 	c := openOK(t, Config{
 		Mode: ModeRTP, PayloadType: 111, Codec: audiostream.CodecOpus{}, ClockRate: 48000,

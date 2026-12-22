@@ -440,11 +440,15 @@ func (c *Client) recoverReader() {
 	}
 }
 
-// recvLoop reads datagrams until a terminal condition. Each read arms a fresh
+// recvLoop reads datagrams until a terminal condition. Each read arms the
 // read-idle deadline (when configured), so an idle socket surfaces as
 // ErrReadTimeout without a separate watchdog goroutine.
 func (c *Client) recvLoop() {
 	buf := make([]byte, c.cfg.readBufSize)
+	// idleSince is when the current wait for the sender began: the start, or the
+	// moment the last accepted datagram had been handled. It comes from time.Now,
+	// whose monotonic reading keeps a wall-clock step from moving the deadline.
+	idleSince := time.Now()
 	for {
 		select {
 		case <-c.closing:
@@ -452,7 +456,7 @@ func (c *Client) recvLoop() {
 		default:
 		}
 		if c.cfg.ReadIdle > 0 {
-			_ = c.conn.SetReadDeadline(time.Now().Add(c.cfg.ReadIdle))
+			_ = c.conn.SetReadDeadline(idleSince.Add(c.cfg.ReadIdle))
 		}
 		n, addr, err := c.conn.ReadFromUDP(buf)
 		if err != nil {
@@ -463,31 +467,39 @@ func (c *Client) recvLoop() {
 			// A datagram from an address outside the allowlist. Count it before any
 			// other accounting (it is not media wire traffic and never reaches the
 			// parser) so an operator can tell an idle socket from one flooded by an
-			// unexpected sender.
+			// unexpected sender. idleSince stays as it is, so foreign traffic cannot
+			// hold a dead session open.
 			c.sourceFiltered.Add(1)
 			continue
 		}
-		now := time.Now()
-		if c.cfg.RTCPMux && isRTCP(buf[:n]) {
-			// Demultiplexed RTCP on the shared media socket (RFC 5761). Handle it off
-			// the media accounting: RTCP bytes are not media wire bytes, and an
-			// RTCP-only sender must not refresh the media liveness clock. The socket
-			// read already re-armed the read-idle deadline, which is unavoidable on a
-			// shared socket and harmless (a peer sending RTCP is alive).
-			c.handleRTCP(buf[:n], now)
-			continue
-		}
-		c.lastReadAt.Store(now.UnixNano())
-		c.wire.Add(uint64(n))
-		if c.cfg.Mode == ModePCM {
-			c.deliverPCM(buf[:n], now)
-			continue
-		}
-		if c.reorder != nil {
-			c.handleRTPReordered(buf[:n], now)
-			continue
-		}
-		c.handleRTP(buf[:n], now)
+		c.handleDatagram(buf[:n], time.Now())
+		// Taken after OnFrame has returned: a callback longer than ReadIdle is not
+		// silence from the sender.
+		idleSince = time.Now()
+	}
+}
+
+// handleDatagram routes one accepted datagram: RTCP on a muxed socket to
+// handleRTCP, everything else to the delivery path of the configured mode.
+func (c *Client) handleDatagram(datagram []byte, now time.Time) {
+	if c.cfg.RTCPMux && isRTCP(datagram) {
+		// Demultiplexed RTCP on the shared media socket (RFC 5761). Handle it off
+		// the media accounting: RTCP bytes are not media wire bytes, and an
+		// RTCP-only sender must not refresh the media liveness clock. It does
+		// restart the read-idle wait in recvLoop, because a peer sending RTCP is
+		// alive.
+		c.handleRTCP(datagram, now)
+		return
+	}
+	c.lastReadAt.Store(now.UnixNano())
+	c.wire.Add(uint64(len(datagram)))
+	switch {
+	case c.cfg.Mode == ModePCM:
+		c.deliverPCM(datagram, now)
+	case c.reorder != nil:
+		c.handleRTPReordered(datagram, now)
+	default:
+		c.handleRTP(datagram, now)
 	}
 }
 

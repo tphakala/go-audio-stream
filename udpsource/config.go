@@ -172,8 +172,14 @@ type Config struct {
 	// counted in Stats, they are simply not delivered.
 	OnFrame func(audiostream.Frame)
 
-	// ReadIdle ends the source with audiostream.ErrReadTimeout when no datagram
-	// arrives within the window. A value <= 0 disables the read-idle watchdog.
+	// ReadIdle ends the source with audiostream.ErrReadTimeout when no accepted
+	// datagram arrives on ListenAddr within the window. A value <= 0 disables the
+	// read-idle watchdog. A datagram that SourceIP filters out does not count, nor
+	// does RTCP on its own port (RTCPListenAddr). Any other datagram on ListenAddr
+	// does, including one the source then drops and RTCP on a muxed socket: the
+	// watchdog answers "is the peer still sending", not "is the audio still
+	// usable". Time spent inside OnFrame does not count as silence, and a step of
+	// the system clock does not matter.
 	ReadIdle time.Duration
 
 	// Logger receives diagnostic logs; nil disables logging.

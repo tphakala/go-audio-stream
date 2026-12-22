@@ -66,11 +66,15 @@ type Config struct {
 	// round-trip, so an rtsps Dial can take up to three of them (connect, TLS
 	// handshake, OPTIONS probe). Zero or negative uses DefaultTimeout.
 	Timeout time.Duration
-	// ReadIdle is the watchdog window: once playing, no interleaved frame
-	// within ReadIdle ends Wait with audiostream.ErrReadTimeout. Zero or
-	// negative disables it. Any interleaved frame counts, including one this
-	// client then drops: the watchdog answers "is the peer still sending", not
-	// "is the audio still usable".
+	// ReadIdle is the watchdog window: once playing, no interleaved frame on any
+	// channel within ReadIdle ends Wait with audiostream.ErrReadTimeout. Over UDP
+	// each track that was set up, a discarded one included, has a window of its
+	// own: no datagram from the negotiated peer on its RTP socket ends the
+	// session, whatever the other tracks and the RTCP sockets receive. Zero or
+	// negative disables it. Such a frame or datagram counts even if this client
+	// then drops it: the watchdog answers "is the peer still sending", not "is the
+	// audio still usable". Time spent inside a callback does not count as silence,
+	// and a step of the system clock does not matter.
 	ReadIdle time.Duration
 	// TLSConfig is used for rtsps. Nil means verified TLS with the URL host as
 	// the server name, unless InsecureTLS is set. A non-nil config is cloned;

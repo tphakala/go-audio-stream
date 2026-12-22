@@ -204,11 +204,9 @@ type track struct {
 	// diagnosis udpsource provides. It stays zero on the TCP-interleaved path.
 	sourceFiltered atomic.Uint64
 	// lastFrameUnixNano is the wall-clock arrival (UnixNano) of the most recent
-	// frame on this track's RTP channel, parsed or not: the per-track media
-	// clock exposed as TrackStats.LastFrameAt. It is distinct from the Client's
-	// lastFrameAt watchdog, which stamps EVERY interleaved frame on any channel
-	// (RTCP included) to prove the peer is alive; this one stamps only media
-	// arriving on this track's RTP channel.
+	// frame on this track's RTP channel, parsed or not, exposed as
+	// TrackStats.LastFrameAt; zero until the first one. It is for Stats only: the
+	// read-idle watchdogs run on monotonic clocks of their own.
 	lastFrameUnixNano atomic.Int64
 
 	// RTCP Receiver Report snapshot: reader writes, keepalive timer reads.

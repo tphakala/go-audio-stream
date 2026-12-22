@@ -4,7 +4,6 @@ import (
 	"context"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // playRange is the default PLAY Range. RFC 2326 defaults to the whole
@@ -45,11 +44,10 @@ func (c *Client) Play(ctx context.Context) error {
 
 	c.seedFromRTPInfo(resp.Header.Get("RTP-Info"))
 
-	// Stamp the watchdog origin before playing is set. armReadDeadline derives
-	// the read deadline from this value, so a zero here plus playing would mean
-	// a 1970 deadline that expired decades ago, killing a healthy stream on its
-	// first read.
-	c.lastFrameAt.Store(time.Now().UnixNano())
+	// The wait for media starts now. This has to come before playing is set:
+	// armReadDeadline would otherwise count from the dial, and a caller that took
+	// longer than ReadIdle to get here would lose the session on its first read.
+	c.idle.Waiting()
 
 	// Take mu for the transition and the timer launch together. wg.Add(1) runs
 	// under mu only after confirming shutdown has not begun, so it can never
@@ -78,9 +76,9 @@ func (c *Client) Play(ctx context.Context) error {
 	c.mu.Unlock()
 
 	// Arm the read-idle watchdog now that playing is set: the reader may be
-	// parked in a deadline-less pre-play read, so re-arm the deadline here to
-	// lastFrameAt+ReadIdle. SetReadDeadline applies to the pending read, so the
-	// watchdog fires even when no frame ever arrives. A no-op when ReadIdle is 0.
+	// parked in a deadline-less pre-play read, so re-arm the deadline here.
+	// SetReadDeadline applies to the pending read, so the watchdog fires even when
+	// no frame ever arrives. A no-op when ReadIdle is 0.
 	c.armReadDeadline()
 
 	// In UDP mode the media arrives on the per-track sockets, not the control
@@ -104,13 +102,6 @@ func (c *Client) Play(ctx context.Context) error {
 func (c *Client) startUDPReceivers(tracks []*track) {
 	media := c.snapshotMedia()
 
-	// Seed each track's media-liveness clock before its receivers start. The
-	// RTP-socket watchdog anchors its deadline to tr.lastFrameUnixNano, so a
-	// zero anchor plus playing would arm a 1970 deadline that expired decades
-	// ago, killing a healthy stream on its first read. This is the per-track
-	// analog of Play's c.lastFrameAt seed, and the store happens-before the
-	// goroutine launch below.
-	now := time.Now().UnixNano()
 	for _, tr := range tracks {
 		m := media[tr.id]
 		if m == nil {
@@ -121,7 +112,6 @@ func (c *Client) startUDPReceivers(tracks []*track) {
 			c.udpWG.Add(-2)
 			continue
 		}
-		tr.lastFrameUnixNano.Store(now)
 		if tr.discard {
 			go c.runDiscardReceiver(tr, m.rtpConn, m.rtpPeer.IP, false)
 			go c.runDiscardReceiver(tr, m.rtcpConn, m.rtcpPeer.IP, true)

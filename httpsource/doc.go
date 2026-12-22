@@ -74,7 +74,8 @@
 // Format are safe from any goroutine, including from inside OnFrame; Wait is safe
 // from other goroutines but must not be called from inside OnFrame, which would
 // deadlock the reader it waits on. A read-idle watchdog (Config.ReadIdle) ends
-// the stream with audiostream.ErrReadTimeout when the peer goes quiet.
+// the stream with audiostream.ErrReadTimeout when the peer goes quiet; time spent
+// inside OnFrame does not count as quiet.
 //
 // Errors are matched with errors.Is against the package sentinels (ErrInvalidURL,
 // ErrConnectionClosed, ErrRequestTimeout, ErrStreamEnded, ErrBadStatus,

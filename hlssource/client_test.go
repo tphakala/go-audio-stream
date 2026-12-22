@@ -62,30 +62,32 @@ func (h *hlsServer) requestCount(path string) int {
 
 func (h *hlsServer) start(t *testing.T) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h.mu.Lock()
-		if h.requests == nil {
-			h.requests = make(map[string]int)
-		}
-		h.requests[r.URL.Path]++
-		h.mu.Unlock()
-		if body, ok := h.segment(r.URL.Path); ok {
-			w.Header().Set("Content-Type", "video/mp2t")
-			_, _ = w.Write(body)
-			return
-		}
-		h.mu.Lock()
-		h.reloads++
-		n := h.reloads
-		fn := h.playlist
-		h.mu.Unlock()
-		body, status := fn(n)
-		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
-	}))
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+func (h *hlsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	if h.requests == nil {
+		h.requests = make(map[string]int)
+	}
+	h.requests[r.URL.Path]++
+	h.mu.Unlock()
+	if body, ok := h.segment(r.URL.Path); ok {
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write(body)
+		return
+	}
+	h.mu.Lock()
+	h.reloads++
+	n := h.reloads
+	fn := h.playlist
+	h.mu.Unlock()
+	body, status := fn(n)
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
 }
 
 func (h *hlsServer) segment(path string) ([]byte, bool) {

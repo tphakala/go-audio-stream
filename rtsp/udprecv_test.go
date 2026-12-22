@@ -122,12 +122,9 @@ func newRecvHarness(t *testing.T, opts harnessOpts) *recvHarness {
 }
 
 // start records the goroutine baseline and launches the RTP receiver under the
-// same udpWG discipline Play uses. It seeds tr.lastFrameUnixNano first, exactly
-// as startUDPReceivers does, so the anchored watchdog is not armed to a 1970
-// deadline on the first read.
+// same udpWG discipline Play uses.
 func (h *recvHarness) start() {
 	h.baseline = runtime.NumGoroutine()
-	h.tr.lastFrameUnixNano.Store(time.Now().UnixNano())
 	h.c.udpWG.Add(1)
 	go h.c.runRTPReceiver(h.tr, h.m)
 }
@@ -135,10 +132,9 @@ func (h *recvHarness) start() {
 // startDiscardRTP records the goroutine baseline and launches the discard
 // receiver on the RTP socket (isRTCP false), the way Play does for a discard
 // track. The sender h.send dials the RTP socket, so h.sendRTP feeds this
-// receiver. It seeds tr.lastFrameUnixNano first, as startUDPReceivers does.
+// receiver.
 func (h *recvHarness) startDiscardRTP() {
 	h.baseline = runtime.NumGoroutine()
-	h.tr.lastFrameUnixNano.Store(time.Now().UnixNano())
 	h.c.udpWG.Add(1)
 	go h.c.runDiscardReceiver(h.tr, h.m.rtpConn, h.m.rtpPeer.IP, false)
 }
@@ -398,6 +394,29 @@ func TestUDPRecvWatchdogTimeout(t *testing.T) {
 	h.cleanup()
 }
 
+// Time spent inside OnFrame is not silence from the peer: a callback longer than
+// ReadIdle must not end a session whose next datagram is already in the socket.
+func TestUDPSlowCallback(t *testing.T) {
+	const readIdle = 300 * time.Millisecond
+	h := newRecvHarness(t, harnessOpts{readIdle: readIdle, playing: true})
+	deliver := h.c.cfg.OnFrame
+	h.c.cfg.OnFrame = func(f audiostream.Frame) {
+		if f.RTPTime == 1 {
+			time.Sleep(readIdle + 100*time.Millisecond)
+		}
+		deliver(f)
+	}
+	h.sendRTP(buildTestRTP(96, 1, 1, 0xABCD, []byte{1}))
+	h.sendRTP(buildTestRTP(96, 2, 2, 0xABCD, []byte{2}))
+	h.start()
+	for want := uint32(1); want <= 2; want++ {
+		if f := h.waitFrame(); f.RTPTime != want {
+			t.Errorf("frame RTPTime = %d, want %d", f.RTPTime, want)
+		}
+	}
+	h.stop()
+}
+
 // The media watchdog anchors to the last accepted-from-peer datagram, not to
 // wall clock at each read, so foreign-source traffic cannot hold a dead session
 // open while accepted traffic keeps it alive.
@@ -412,7 +431,7 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 
 		// Flood foreign-source datagrams faster than ReadIdle. fromPeer drops
 		// them, so they must NOT advance the anchor; the session must still time
-		// out ReadIdle after the seed despite the steady inbound traffic.
+		// out ReadIdle after the start despite the steady inbound traffic.
 		stop := make(chan struct{})
 		senderDone := make(chan struct{})
 		go func() {
@@ -448,40 +467,44 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 		h.cleanup()
 	})
 
-	t.Run("accepted traffic keeps the session alive", func(t *testing.T) {
-		const readIdle = 150 * time.Millisecond
-		h := newRecvHarness(t, harnessOpts{readIdle: readIdle, playing: true})
-		h.start()
-
-		// Send accepted (peer-matching) datagrams every readIdle/3, well inside
-		// the window, for several windows. Each advances the anchor, so the
-		// watchdog must never fire. The margin matches the end-to-end
-		// control-watchdog test's proven timing.
-		ticker := time.NewTicker(readIdle / 3)
-		defer ticker.Stop()
-		span := time.After(readIdle * 3)
-		seq := uint16(100)
-	loop:
-		for {
-			select {
-			case <-span:
-				break loop
-			case <-ticker.C:
-				h.sendRTP(buildTestRTP(96, seq, uint32(seq), 0x0BADC0DE, []byte{byte(seq)}))
-				if f := h.waitFrame(); f.RTPTime != uint32(seq) {
-					t.Fatalf("accepted frame RTPTime = %d, want %d", f.RTPTime, seq)
-				}
-				if err := h.c.termError(); err != nil {
-					t.Fatalf("session died under accepted traffic at seq %d: %v", seq, err)
-				}
-				seq++
+	// Everything the peer sends counts, whether or not it is usable audio.
+	for _, tc := range []struct {
+		name     string
+		datagram []byte
+		discard  bool
+	}{
+		{name: "valid RTP", datagram: buildTestRTP(96, 1, 1, 0x0BADC0DE, []byte{1})},
+		{name: "malformed", datagram: []byte{0x80, 96, 0}},
+		{name: "discarded track", datagram: buildTestRTP(96, 1, 1, 0x0BADC0DE, []byte{1}), discard: true},
+	} {
+		t.Run("peer traffic keeps the session alive: "+tc.name, func(t *testing.T) {
+			const readIdle = 400 * time.Millisecond
+			h := newRecvHarness(t, harnessOpts{readIdle: readIdle, playing: true})
+			start := time.Now()
+			if tc.discard {
+				h.tr.discard = true
+				h.startDiscardRTP()
+			} else {
+				h.start()
 			}
-		}
-		if err := h.c.termError(); err != nil {
-			t.Errorf("termErr = %v, want nil (accepted traffic must keep the session alive)", err)
-		}
-		h.stop()
-	})
+
+			// Traffic for two and a half windows, each datagram restarting the wait. A
+			// twentieth of the window between them leaves a loaded machine room to
+			// stall without letting the watchdog fire.
+			for sent := uint64(1); time.Since(start) < 5*readIdle/2; sent++ {
+				time.Sleep(readIdle / 20)
+				h.sendRTP(tc.datagram)
+				waitCounter(t, h.tr.wireBytes.Load, sent*uint64(len(tc.datagram)), "wireBytes")
+				if err := h.c.termError(); err != nil {
+					t.Fatalf("session died under traffic from the peer at datagram %d: %v", sent, err)
+				}
+			}
+			if got := h.c.Stats().Tracks[0].LastFrameAt; got.Before(start) {
+				t.Errorf("LastFrameAt = %v, want the arrival of the last datagram, after %v", got, start)
+			}
+			h.stop()
+		})
+	}
 }
 
 // A datagram from the negotiated peer is processed; one from any other source
@@ -524,9 +547,6 @@ func TestUDPRecvSourceAddressFilter(t *testing.T) {
 	}
 	if got := dropped.tr.malformed.Load(); got != 0 {
 		t.Errorf("malformed = %d, want 0 (a foreign-source datagram is dropped before the parse)", got)
-	}
-	if got := dropped.c.lastFrameAt.Load(); got != 0 {
-		t.Errorf("lastFrameAt = %d, want 0 (a foreign-source datagram must not feed the watchdog)", got)
 	}
 	// Stats surfaces the per-track counter under the track ID.
 	if got := dropped.c.Stats().Tracks[0].SourceFiltered; got != 1 {
