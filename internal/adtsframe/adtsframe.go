@@ -45,9 +45,6 @@ type Stream struct {
 	// are none. Each covers at least one byte that the one before it does not, so
 	// they never outgrow the buffer.
 	marks []mark
-	// frameAt is when the last byte of the most recently delivered frame was
-	// received.
-	frameAt time.Time
 }
 
 // mark records that the bytes of the buffer up to end, from where the previous
@@ -87,18 +84,18 @@ func (s *Stream) FeedAt(p []byte, at time.Time) {
 	s.marks = append(s.marks, mark{end: len(s.buf), at: at})
 }
 
-// ReceivedAt returns when the last byte of the most recently delivered frame was
-// received. For a frame that NextFrame held back, that is before the feed that
-// released it. It is meaningful only on a Stream that is fed with FeedAt alone.
-func (s *Stream) ReceivedAt() time.Time { return s.frameAt }
-
-// dropMarks deletes the marks that end before the pos-th byte of the buffer.
-func (s *Stream) dropMarks(pos int) {
-	n := 0
-	for n < len(s.marks) && s.marks[n].end < pos {
-		n++
+// ReceivedAt returns when the last byte of the frame that NextFrame has just
+// returned was received. For a frame that NextFrame held back, that is before the
+// feed that released it. Ask before the next call of NextFrame, Compact or Reset,
+// and only on a Stream that is fed with FeedAt alone.
+func (s *Stream) ReceivedAt() time.Time {
+	// The frame ends at off, so this is the first mark that reaches that far.
+	for _, m := range s.marks {
+		if m.end >= s.off {
+			return m.at
+		}
 	}
-	s.marks = slices.Delete(s.marks, 0, n)
+	return time.Time{}
 }
 
 // NextFrame returns the next deliverable raw access unit (its ADTS header
@@ -148,10 +145,6 @@ func (s *Stream) NextFrame() (data []byte, dur time.Duration, ok bool) {
 			continue
 		}
 		s.hdr = h
-		s.dropMarks(s.off)
-		if len(s.marks) > 0 {
-			s.frameAt = s.marks[0].at
-		}
 		return frame[h.HeaderLen:], frameDuration(h), true
 	}
 }
@@ -171,7 +164,7 @@ func (s *Stream) Compact() {
 	}
 	n := copy(s.buf, s.buf[s.off:])
 	s.buf = s.buf[:n]
-	s.dropMarks(s.off + 1) // also the one that ends with the last consumed byte
+	s.marks = slices.DeleteFunc(s.marks, func(m mark) bool { return m.end <= s.off })
 	for i := range s.marks {
 		s.marks[i].end -= s.off
 	}

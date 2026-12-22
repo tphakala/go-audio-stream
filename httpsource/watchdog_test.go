@@ -157,9 +157,7 @@ func TestGoexitInCallbackEndsStream(t *testing.T) {
 		if _, err := peer.Write(pcmMono(80)); err != nil {
 			t.Errorf("write: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-		defer cancel()
-		if err := c.Wait(ctx); !errors.Is(err, audiostream.ErrCallbackExit) {
+		if err := waitResult(t, c, time.Minute); !errors.Is(err, audiostream.ErrCallbackExit) {
 			t.Errorf("Wait = %v, want ErrCallbackExit", err)
 		}
 	})

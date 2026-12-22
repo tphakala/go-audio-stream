@@ -108,11 +108,11 @@ func (s *Stream) Observe(h Header) Update {
 		// stamp than this one, still before the start, shows the second, so keep the
 		// position that the sender returns to after a bad stamp.
 		s.earlyPos, s.earlyTS = pos, h.Timestamp
-	case pos < 0:
-		// The clock did step back: the timeline goes on from that stamp, at 0.
-		ts = uint64(pos - s.earlyPos)
-		s.earlyPos, s.ts64, s.lastTS = 0, ts, h.Timestamp
 	default:
+		if pos < 0 {
+			// The clock did step back: the timeline goes on from that stamp, at 0.
+			ts = uint64(pos - s.earlyPos)
+		}
 		s.earlyPos, s.ts64, s.lastTS = 0, ts, h.Timestamp
 	}
 	return Update{Gap: gap, Timestamp: ts, Duplicate: dup}
