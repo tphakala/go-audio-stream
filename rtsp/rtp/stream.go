@@ -3,8 +3,8 @@ package rtp
 import "math"
 
 // Stream maintains per-track RTP reception state: sequence continuity
-// with wraparound, 64-bit timestamp unwrap that goes on when the sender's
-// clock steps back, and SSRC-change detection.
+// with wraparound, 64-bit timestamp unwrap that normally goes on when the
+// sender's clock steps back, and SSRC-change detection.
 // It is not safe for concurrent use; the RTSP client drives it from its
 // single reader goroutine. The zero value is ready to use.
 type Stream struct {

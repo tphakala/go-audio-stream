@@ -135,7 +135,7 @@ Flag these, they are real defects here:
 - Retaining `Frame.Data` (or a codec slice from `OnCodecUpdate`) past the callback inside the library, or handing out a buffer that is later overwritten.
 - A terminal cause mapped to the wrong sentinel (a `Close` reported as a read timeout, a server teardown reported as `ErrClosed`), or a raw `fmt.Errorf` string where a typed error applies.
 - Credentials (URL userinfo, Authorization values, digest responses) reaching an error, log line, `SourceInfo` or `stream-doctor` output.
-- Timestamp bugs: PTS or RTP unwrap overflow, a discontinuity (SSRC change, reconnect, dropped segment) not reflected in `SeqGap`, PTS that goes backwards for any other reason than decode order, jitter, a late packet or a new SSRC.
+- Timestamp bugs: PTS or RTP unwrap overflow, a discontinuity (SSRC change, reconnect, dropped segment) not reflected in `SeqGap`, PTS that goes backwards for any other reason than decode order, jitter, a late packet, a new SSRC or a limit that the comment of `Stream.place` names.
 - A new allocation on the steady-state deliver path without a benchmark justifying it.
 - A new wire parser without a fuzz target, or a test that cannot fail on the behaviour it names.
 - Windows-hostile code or tests, or 64-bit-only assumptions that break 32-bit targets.
