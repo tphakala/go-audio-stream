@@ -81,9 +81,9 @@ type TrackStats struct {
 	// which is acceptable for a diagnostic.
 	LastFrameAt time.Time
 	// SenderClock is the RTP-to-wall-clock correspondence from the track's
-	// most recent RTCP Sender Report, invalid until one arrives. Only an
-	// RTCP-bearing source (RTSP) ever populates it; other sources leave it
-	// invalid.
+	// most recent RTCP Sender Report, invalid until one arrives. Only the
+	// sources that receive RTCP populate it: rtsp, and udpsource when
+	// RTCPListenAddr or RTCPMux is set. The others leave it invalid.
 	SenderClock SenderClock
 }
 
