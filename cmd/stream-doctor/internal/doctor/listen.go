@@ -21,8 +21,8 @@ import (
 // and CodecL16 have a decode or pass-through path to PCM.
 const unsupportedListenReason = "codec not supported for the listen check"
 
-// noAudioCaptured names a capture without a single frame, both as the report's
-// result phrase and as the ListenResult.SkipReason, whatever the codec.
+// noAudioCaptured is the report's result phrase for a capture without a single
+// frame, and the ListenResult.SkipReason when there is no audio to write.
 const noAudioCaptured = "no audio captured"
 
 // latmInBandUnlearnedReason and latmOutOfBandMissingReason are the two
@@ -45,7 +45,7 @@ const opusMaxFrameSamples = 5760
 // which delivers AAC access units) via go-aac, Opus via go-opus, G.711 and L16
 // pass-through, all written with go-wav.
 // It returns a ListenResult describing what was written, or Skipped with a
-// reason when there is nothing to write (no captured frames) or when the
+// reason when there is nothing to write (no captured audio) or when the
 // track's codec or stream cannot be turned into PCM at all (an unsupported
 // codec, input a decoder refuses to construct against, such as a quirky
 // AudioSpecificConfig, or a capture in which nothing decodes); a quirk of the
@@ -81,6 +81,10 @@ func writeWAVPCM(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderSt
 	total := 0
 	for i := range frames {
 		total += len(frames[i].Data)
+	}
+	if total == 0 {
+		// An empty G.711 or G.726 payload is delivered as a frame without data.
+		return ListenResult{Skipped: true, SkipReason: noAudioCaptured}, nil
 	}
 	pcm := make([]byte, 0, total)
 	for i := range frames {
