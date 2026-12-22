@@ -108,7 +108,8 @@ type Config struct {
 	// it runs on); Close, Stats, Info, and State are safe to call from it. A
 	// panic in OnState is recovered and does not disturb the state machine. An
 	// OnState that calls runtime.Goexit, as t.FailNow does, ends the supervisor
-	// with audiostream.ErrCallbackExit.
+	// with audiostream.ErrCallbackExit, unless something else has ended it before:
+	// the first cause wins.
 	OnState func(StateChange)
 	// Retryable decides whether a session-ending error should trigger a
 	// reconnect (true) or end the supervisor with StateFailed (false). When
@@ -441,8 +442,8 @@ func (s *Supervisor) captureFinal(src audiostream.Source) {
 
 // Wait blocks until the supervisor ends and returns the terminal cause:
 // audiostream.ErrClosed after Close, ctx.Err() if the passed ctx cancels first,
-// or the non-retryable error that ended the last session (StateFailed). The
-// first cause wins. Do not call Wait from inside OnFrame or OnState. It may be
+// or the cause of StateFailed: the non-retryable error of the last session or
+// connect, a recovered panic, or audiostream.ErrCallbackExit. The first cause wins. Do not call Wait from inside OnFrame or OnState. It may be
 // called from more than one goroutine; all callers observe the same cause.
 func (s *Supervisor) Wait(ctx context.Context) error {
 	select {

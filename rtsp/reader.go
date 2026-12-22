@@ -255,9 +255,9 @@ func (c *Client) stepResponse(buf []byte) (n int, usable bool, err error) {
 }
 
 // stepRequest parses one server-initiated request and answers it. A request is no
-// sign of media, so it does not restart the watchdog clock. But the answer can
-// block for up to Config.Timeout while the send buffer is full, and that time is
-// not the peer's silence.
+// sign of media, so it does not restart the watchdog clock. But the answer blocks
+// while the send buffer is full or something else is being written, and that time
+// is not the peer's silence.
 func (c *Client) stepRequest(buf []byte) (n int, usable bool, err error) {
 	req, n, err := ParseRequest(buf)
 	if err != nil {
