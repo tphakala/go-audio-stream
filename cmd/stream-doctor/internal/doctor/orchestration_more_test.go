@@ -95,6 +95,39 @@ func TestRunListenSkipLeavesNoFile(t *testing.T) {
 	}
 }
 
+// TestRunListenNoFramesKeepsExistingFile asserts that a capture without a single
+// frame is reported as a skipped listen check, not as a written WAV of 0.0s, and
+// that a recording already at the --wav path survives it.
+func TestRunListenNoFramesKeepsExistingFile(t *testing.T) {
+	t.Parallel()
+	g711 := rtsp.Track{ID: 0, Media: audiostream.MediaAudio, Codec: audiostream.CodecG711{Law: audiostream.MuLaw}, ClockRate: 8000, Channels: 1}
+	f := &fakeProber{
+		tracks:  []rtsp.Track{g711},
+		session: happySession(),
+		result:  CaptureResult{Reason: EndWatchdog},
+	}
+	wavPath := filepath.Join(t.TempDir(), testWAVName)
+	const earlier = "an earlier recording"
+	if err := os.WriteFile(wavPath, []byte(earlier), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	opts := Options{URL: testTargetURL, Duration: time.Second, WAVPath: wavPath, Report: true}
+
+	var out strings.Builder
+	_, _ = Run(t.Context(), opts, f, &out, io.Discard, testEnv(), fixedClock(time.Millisecond))
+
+	if !strings.Contains(out.String(), "listen: skipped: no audio captured") {
+		t.Errorf("report is missing the skip line for an empty capture:\n%s", out.String())
+	}
+	got, err := os.ReadFile(wavPath)
+	if err != nil {
+		t.Fatalf("reading the --wav path: %v", err)
+	}
+	if string(got) != earlier {
+		t.Errorf("--wav file was replaced by %d bytes, want it left alone", len(got))
+	}
+}
+
 // TestRunListenWritesWAV drives the listen check end to end for a decodable
 // (G.711) track under --report: the WAV is written atomically to the --wav
 // path and the report surfaces the listen result.

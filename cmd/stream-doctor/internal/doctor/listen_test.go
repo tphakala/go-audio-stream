@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	aac "github.com/tphakala/go-aac"
+	aacpcm "github.com/tphakala/go-aac/pcm"
 	"github.com/tphakala/go-opus/opus"
 	wav "github.com/tphakala/go-wav"
 	wavpcm "github.com/tphakala/go-wav/pcm"
@@ -134,21 +136,14 @@ func TestCheckDeclaredLength(t *testing.T) {
 	})
 }
 
-// frameWriter records each Write call as one element, so the AAC test can
-// recover the individual ADTS frames go-aac/pcm.Encoder writes. go-aac
-// v0.3.0 (the version this module depends on, resolved from the module
-// proxy) writes ADTS-framed output only; the raw-access-unit FrameEncoder
-// landed after that release. Each go-aac/pcm.Encoder write of one complete
-// access unit is a single io.Writer.Write call, so stripping the fixed
-// 7-byte ADTS header from each recorded call recovers the same raw access
-// units RTP AAC depacketization would have delivered.
-type frameWriter struct {
-	frames [][]byte
-}
-
-func (fw *frameWriter) Write(p []byte) (int, error) {
-	fw.frames = append(fw.frames, bytes.Clone(p))
-	return len(p), nil
+// wantFrames requires the result to report want frames and the decoded audio to
+// hold exactly those. A streamed encode declares no length in its header, so
+// nothing else notices when one is cut short.
+func wantFrames(t *testing.T, res ListenResult, decoded []byte, want int) {
+	t.Helper()
+	if res.Frames != want || len(decoded) != want*res.Channels*2 {
+		t.Errorf("res.Frames = %d and %d bytes of audio, want %d frames of %d channels", res.Frames, len(decoded), want, res.Channels)
+	}
 }
 
 func TestWriteWAVG711MuLaw(t *testing.T) {
@@ -285,18 +280,12 @@ func TestWriteWAVOpus(t *testing.T) {
 	if res.SampleRate != sampleRate || res.Channels != channels {
 		t.Errorf("res sample rate/channels = %d/%d, want %d/%d", res.SampleRate, res.Channels, sampleRate, channels)
 	}
-	wantSamples := numPackets * samplesPerFrame
-	if res.Frames == 0 || res.Frames > wantSamples*2 {
-		t.Errorf("res.Frames = %d, want a plausible nonzero count near %d", res.Frames, wantSamples)
-	}
 
 	decoded, info := decodeTestWAV(t, buf.Bytes())
 	if info.SampleRate != sampleRate || info.Channels != channels || info.BitDepth != 16 {
 		t.Errorf("decoded StreamInfo = %+v, want %d Hz, %d ch, 16-bit", info, sampleRate, channels)
 	}
-	if len(decoded) == 0 {
-		t.Error("decoded PCM is empty")
-	}
+	wantFrames(t, res, decoded, numPackets*samplesPerFrame)
 }
 
 func TestWriteWAVAAC(t *testing.T) {
@@ -327,18 +316,12 @@ func TestWriteWAVAAC(t *testing.T) {
 	if res.SampleRate != sampleRate || res.Channels != channels {
 		t.Errorf("res sample rate/channels = %d/%d, want %d/%d", res.SampleRate, res.Channels, sampleRate, channels)
 	}
-	wantSamples := numFrames * aac.FrameSize
-	if res.Frames == 0 || res.Frames > wantSamples*2 {
-		t.Errorf("res.Frames = %d, want a plausible nonzero count near %d", res.Frames, wantSamples)
-	}
 
 	decoded, info := decodeTestWAV(t, buf.Bytes())
 	if info.SampleRate != sampleRate || info.Channels != channels || info.BitDepth != 16 {
 		t.Errorf("decoded StreamInfo = %+v, want %d Hz, %d ch, 16-bit", info, sampleRate, channels)
 	}
-	if len(decoded) == 0 {
-		t.Error("decoded PCM is empty")
-	}
+	wantFrames(t, res, decoded, len(frames)*aac.FrameSize)
 }
 
 func TestWriteWAVUnsupported(t *testing.T) {
@@ -360,29 +343,61 @@ func TestWriteWAVUnsupported(t *testing.T) {
 	}
 }
 
-func TestWriteWAVOpusAllCorrupt(t *testing.T) {
+// A unit the decoder rejects costs only itself: the rest of the capture decodes as
+// if it had never been there.
+func TestWriteWAVAACSkipsCorruptUnits(t *testing.T) {
 	t.Parallel()
-	// Structurally invalid Opus packets (RFC 6716: a code 3 packet needs a
-	// frame count byte after the TOC; a code 1 packet needs an even payload
-	// so the two frames split equally), so every decode fails. A capture in
-	// which nothing decodes must be reported as Skipped, never as a
-	// successfully written, empty WAV.
-	frames := []CapturedFrame{
-		{Data: []byte{0xff}},
-		{Data: []byte{0x01, 0x00}},
+	clean, asc := aacListenFrames(t, 48000, 1, 5)
+	corrupt := []CapturedFrame{
+		{Data: bytes.Repeat([]byte{0xde, 0xad}, 200)}, // ErrUnsupportedSBR
+		{Data: clean[0].Data[:len(clean[0].Data)/2]},  // ErrCorruptStream, and another window shape than units 2 and 3
 	}
-	track := rtsp.Track{ID: 0, Media: audiostream.MediaAudio, Codec: audiostream.CodecOpus{}, ClockRate: 48000, Channels: 2}
+	track := rtsp.Track{Codec: audiostream.CodecAAC{AudioSpecificConfig: asc}}
 
-	var buf bytes.Buffer
-	res, err := writeWAV(&buf, track, frames, time.Time{})
+	var want, got bytes.Buffer
+	wantRes, err := writeWAV(&want, track, clean, time.Time{})
 	if err != nil {
-		t.Fatalf("writeWAV returned an error instead of a Skipped result: %v", err)
+		t.Fatalf("writeWAV: %v", err)
 	}
-	if !res.Skipped || res.Written {
-		t.Fatalf("res = %+v, want Skipped and not Written", res)
+	gotRes, err := writeWAV(&got, track, slices.Concat(corrupt, clean[:3], corrupt, clean[3:]), time.Time{})
+	if err != nil {
+		t.Fatalf("writeWAV with corrupt units: %v", err)
 	}
-	if res.SkipReason == "" {
-		t.Error("SkipReason is empty")
+	if gotRes != wantRes || !bytes.Equal(got.Bytes(), want.Bytes()) {
+		t.Errorf("corrupt units changed the output: %+v, want %+v", gotRes, wantRes)
+	}
+}
+
+// A capture in which nothing decodes must be reported as Skipped, never as a
+// successfully written, empty WAV.
+func TestWriteWAVAllCorrupt(t *testing.T) {
+	t.Parallel()
+	_, asc := aacListenFrames(t, 48000, 1, 1)
+	for _, tc := range []struct {
+		name   string
+		codec  audiostream.Codec
+		frames []CapturedFrame
+		reason string
+	}{
+		// Structurally invalid Opus packets (RFC 6716: a code 3 packet needs a
+		// frame count byte after the TOC; a code 1 packet needs an even payload
+		// so the two frames split equally).
+		{"opus", audiostream.CodecOpus{}, []CapturedFrame{{Data: []byte{0xff}}, {Data: []byte{0x01, 0x00}}}, "opus: "},
+		// The decoder's own reason is what tells HE-AAC from a damaged stream.
+		{"aac", audiostream.CodecAAC{AudioSpecificConfig: asc}, []CapturedFrame{{Data: bytes.Repeat([]byte{0xde, 0xad}, 200)}},
+			"aac: no access units decoded: " + aacpcm.ErrUnsupportedSBR.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			res, err := writeWAV(&buf, rtsp.Track{Codec: tc.codec, Channels: 2}, tc.frames, time.Time{})
+			if err != nil {
+				t.Fatalf("writeWAV returned an error instead of a Skipped result: %v", err)
+			}
+			if !res.Skipped || res.Written || !strings.HasPrefix(res.SkipReason, tc.reason) {
+				t.Errorf("res = %+v, want Skipped with a reason that starts with %q", res, tc.reason)
+			}
+		})
 	}
 }
 
@@ -444,9 +459,7 @@ func TestWriteWAVLATM(t *testing.T) {
 	if info.SampleRate != sampleRate || info.Channels != channels || info.BitDepth != 16 {
 		t.Errorf("decoded StreamInfo = %+v, want %d Hz, %d ch, 16-bit", info, sampleRate, channels)
 	}
-	if len(decoded) == 0 {
-		t.Error("decoded PCM is empty")
-	}
+	wantFrames(t, res, decoded, len(frames)*aac.FrameSize)
 
 	// MP4A-LATM delivers AAC access units, so decoding the same frames and ASC
 	// through a CodecAAC track must yield byte-identical WAV output. This proves
