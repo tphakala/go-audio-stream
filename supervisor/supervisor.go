@@ -217,9 +217,10 @@ func (s *Supervisor) run(ctx context.Context) {
 // by runtime.Goexit, into a clean terminal failure. recover reports nil for a
 // Goexit just as for a normal return, so the state tells the two apart. It records
 // the panic or audiostream.ErrCallbackExit as the cause, unless a Close came first,
-// cancels the run context, and closes any live source (outside mu, per the lock
-// discipline) so an end mid-session does not leak it. It runs before close(done),
-// so a Wait unblocks only after all of that.
+// cancels the run context, and closes any live source and waits for it to stop
+// (outside mu, per the lock discipline) so an end mid-session does not leak it. After
+// a panic that wait is bounded, see stopSource. It runs before close(done), so a Wait
+// unblocks only after all of that.
 func (s *Supervisor) recoverRun(ctx context.Context) {
 	r := recover()
 	err := audiostream.ErrCallbackExit
@@ -244,29 +245,43 @@ func (s *Supervisor) recoverRun(ctx context.Context) {
 	}
 	s.runCancel()
 	if cur != nil {
-		_ = cur.Close()
-		if r == nil {
-			s.awaitStopped(ctx, cur)
-		}
+		s.stopSource(ctx, cur, r != nil)
 		s.clearCurrent()
 	}
 	s.setState(StateChange{State: end, Err: s.termError()})
 }
 
-// awaitStopped waits until src, which has been closed, delivers no more frames, as
-// the run loop does before it ends, and keeps its final stats. It is not for a
-// source that panicked: that one may hold a lock and never return. The goroutine is
-// there for a source whose Wait calls runtime.Goexit, which would otherwise cut
-// recoverRun short.
-func (s *Supervisor) awaitStopped(ctx context.Context, src audiostream.Source) {
-	stopped := make(chan struct{})
+// stopTimeout bounds the wait for a source that panicked. An orderly stop fits well
+// within it: the RTSP teardown, the slowest one, can take 2 seconds.
+const stopTimeout = 5 * time.Second
+
+// stopSource closes src, waits until it delivers no more frames, as the run loop does
+// before it ends, and keeps its final stats.
+//
+// A source that panicked may hold a lock for good, and then its Close or Wait never
+// returns. So after a panic the wait ends at stopTimeout and leaves the goroutine
+// behind. The goroutine is also there for a source whose Wait calls runtime.Goexit,
+// which would otherwise cut recoverRun short. When Wait panics or calls runtime.Goexit
+// here too, nothing tells when the source has stopped, and stopSource returns at once.
+func (s *Supervisor) stopSource(ctx context.Context, src audiostream.Source, panicked bool) {
+	stopped, stop := context.WithCancel(context.Background())
 	go func() {
-		defer close(stopped)
+		// Deferred, so that a panic or a runtime.Goexit in one step does not skip the
+		// next ones.
+		defer stop()
 		defer func() { _ = recover() }()
-		_ = src.Wait(ctx)
-		s.captureFinal(src)
+		defer s.captureFinal(src)
+		defer func() { _ = src.Wait(ctx) }()
+		_ = src.Close()
 	}()
-	<-stopped
+	if !panicked {
+		<-stopped.Done()
+		return
+	}
+	// Not on the run context, which is already cancelled.
+	if s.clk.sleep(stopped, stopTimeout) == nil && s.logger != nil {
+		s.logger.Warn("supervisor: the source did not stop after its panic", "waited", stopTimeout)
+	}
 }
 
 // loop drives connect, deliver, and reconnect until a terminal condition. It
@@ -313,8 +328,9 @@ func (s *Supervisor) loop(ctx context.Context) {
 		// Capture the final session stats and identity BEFORE clearing current,
 		// so the last session's counters survive the reconnect gap (correction 5).
 		s.captureFinal(src)
-		_ = src.Close()
+		// Cleared first, so that recoverRun does not close it again if Close panics.
 		s.clearCurrent()
+		_ = src.Close()
 
 		if ctx.Err() != nil {
 			s.finishClosed()
@@ -446,6 +462,11 @@ func (s *Supervisor) captureFinal(src audiostream.Source) {
 // connect, a recovered panic, or audiostream.ErrCallbackExit. The first cause
 // wins. Do not call Wait from inside OnFrame or OnState. It may be called from
 // more than one goroutine; all callers observe the same cause.
+//
+// The live source has stopped when Wait returns, so OnFrame is not called again. There
+// are two exceptions: a source that panicked and did not stop within 5 seconds, and one
+// whose Wait panics or calls runtime.Goexit again when the supervisor waits for it to
+// stop. Nothing then tells when it has stopped, so the supervisor ends at once.
 func (s *Supervisor) Wait(ctx context.Context) error {
 	select {
 	case <-s.done:
@@ -461,7 +482,8 @@ func (s *Supervisor) Wait(ctx context.Context) error {
 // from any goroutine, including from inside OnFrame. It cancels the run context,
 // which unblocks an in-flight Factory, the live source's Wait, and any backoff
 // sleep; Wait afterwards returns audiostream.ErrClosed unless an earlier cause
-// had already ended the supervisor. Close returns nil.
+// had already ended the supervisor. Close returns nil. The live source is closed on
+// the supervising goroutine, so a panic in its Close does not reach the caller.
 func (s *Supervisor) Close() error {
 	s.initiateShutdown(audiostream.ErrClosed)
 	return nil

@@ -46,6 +46,7 @@ type fakeSource struct {
 	entered     chan struct{}
 	enterOnce   sync.Once
 	closeCount  atomic.Int32
+	closed      chan struct{} // closed by the first Close
 	stats       audiostream.Stats
 	info        audiostream.SourceInfo
 }
@@ -53,7 +54,7 @@ type fakeSource struct {
 var _ audiostream.Source = (*fakeSource)(nil)
 
 func newFakeSource(id int) *fakeSource {
-	return &fakeSource{id: id, entered: make(chan struct{})}
+	return &fakeSource{id: id, entered: make(chan struct{}), closed: make(chan struct{})}
 }
 
 func (f *fakeSource) Wait(ctx context.Context) error {
@@ -79,7 +80,9 @@ func (f *fakeSource) Wait(ctx context.Context) error {
 }
 
 func (f *fakeSource) Close() error {
-	f.closeCount.Add(1)
+	if f.closeCount.Add(1) == 1 {
+		close(f.closed)
+	}
 	return nil
 }
 
@@ -734,7 +737,7 @@ func TestLiveSourcePanicClosesSource(t *testing.T) {
 	s := newWithClock(Config{Factory: ff.make}, clk)
 
 	// The run goroutine must reach a terminal failure and Wait must unblock with
-	// a non-nil cause (mustWait fails on a hang, proving no goroutine leak).
+	// a non-nil cause.
 	done := make(chan error, 1)
 	go func() { done <- s.Wait(t.Context()) }()
 	select {
@@ -749,10 +752,144 @@ func TestLiveSourcePanicClosesSource(t *testing.T) {
 		t.Errorf("State = %v, want Failed", s.State())
 	}
 	// recoverRun must have Closed the live source exactly once so it does not leak.
+	// The fake clock lets the bound on that expire at once, so it can still be under way.
+	awaitClose(t, src.closed, "close of the live source")
 	if got := src.closeCount.Load(); got != 1 {
 		t.Errorf("live source Close count = %d, want 1 (recoverRun must close it)", got)
 	}
 }
+
+// brokenSource is a source that panics while it still delivers.
+type brokenSource struct {
+	lingeringSource
+	panicWait  int  // how many of the next calls of Wait panic
+	panicStats bool // the next Stats panics
+	onClose    func(stopped chan struct{})
+}
+
+func (b *brokenSource) Wait(ctx context.Context) error {
+	if b.panicWait > 0 {
+		b.panicWait--
+		panic("brokenSource: Wait boom")
+	}
+	return b.lingeringSource.Wait(ctx)
+}
+
+func (b *brokenSource) Stats() audiostream.Stats {
+	if b.panicStats {
+		b.panicStats = false
+		panic("brokenSource: Stats boom")
+	}
+	return b.lingeringSource.Stats()
+}
+
+func (b *brokenSource) Close() error {
+	_ = b.fakeSource.Close()
+	if b.onClose != nil {
+		b.onClose(b.stopped)
+	}
+	return nil
+}
+
+// After a panic the supervisor ends once the source has stopped, so that no frame
+// comes after Wait, but it does not wait for longer than stopTimeout. When Wait panics
+// every time, nothing tells when the source has stopped, and it ends at once.
+func TestSourcePanicStop(t *testing.T) {
+	t.Parallel()
+	boom := func(chan struct{}) { panic("brokenSource: Close boom") }
+	for _, tc := range []struct {
+		name       string
+		panicWait  int
+		panicStats bool
+		onClose    func(stopped chan struct{})
+		stopAfter  time.Duration
+		want       time.Duration
+	}{
+		{"the source stops", 1, false, nil, time.Second, time.Second},
+		{"the source does not stop", 1, false, nil, time.Hour, stopTimeout},
+		{"Wait panics every time", 2, false, nil, time.Second, 0},
+		{"Close does not return", 1, false, func(stopped chan struct{}) { <-stopped }, time.Hour, stopTimeout},
+		{"Wait and Close panic", 1, false, boom, time.Second, time.Second},
+		{"only Close panics", 0, false, boom, time.Second, time.Second},
+		{"Stats panics after the session", 0, true, nil, time.Second, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				src := &brokenSource{
+					lingeringSource: lingeringSource{newFakeSource(1), make(chan struct{})},
+					panicWait:       tc.panicWait,
+					panicStats:      tc.panicStats,
+					onClose:         tc.onClose,
+				}
+				src.info = audiostream.SourceInfo{URL: urlOne}
+				time.AfterFunc(tc.stopAfter, func() { close(src.stopped) })
+
+				start := time.Now()
+				s := New(Config{Factory: func(context.Context) (audiostream.Source, error) { return src, nil }})
+				if err := s.Wait(t.Context()); err == nil {
+					t.Error("Wait = nil, want the panic as the cause")
+				}
+				if got := time.Since(start); got != tc.want {
+					t.Errorf("ended after %v, want %v", got, tc.want)
+				}
+				if s.State() != StateFailed {
+					t.Errorf("State = %v, want Failed", s.State())
+				}
+				if got := src.closeCount.Load(); got != 1 {
+					t.Errorf("Close count = %d, want 1", got)
+				}
+				if tc.want < stopTimeout && s.Info().URL != urlOne {
+					t.Errorf("Info().URL = %q, want what the source reported last", s.Info().URL)
+				}
+				<-src.stopped // or the bubble would end with a goroutine blocked on it
+			})
+		})
+	}
+}
+
+// A panic of the live source's Stats or Info reaches whoever asked the supervisor for
+// them, and the supervisor goes on.
+func TestStatsPanicReachesCaller(t *testing.T) {
+	t.Parallel()
+	src := &panickingStats{lingeringSource{newFakeSource(1), make(chan struct{})}}
+	connected := make(chan struct{})
+	s := newWithClock(Config{
+		Factory: func(context.Context) (audiostream.Source, error) { return src, nil },
+		OnState: func(sc StateChange) {
+			if sc.State == StateConnected {
+				close(connected)
+			}
+		},
+	}, newFakeClock())
+	awaitClose(t, connected, "session live")
+
+	for name, call := range map[string]func(){
+		"Stats": func() { s.Stats() },
+		"Info":  func() { s.Info() },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s did not panic", name)
+				}
+			}()
+			call()
+		}()
+	}
+	if got := s.State(); got != StateConnected {
+		t.Errorf("State = %v, want Connected", got)
+	}
+	_ = s.Close()
+	close(src.stopped)
+	mustWait(t, s, audiostream.ErrClosed)
+}
+
+// panickingStats is a source whose Stats and Info panic on every call.
+type panickingStats struct{ lingeringSource }
+
+func (panickingStats) Stats() audiostream.Stats     { panic("panickingStats: Stats boom") }
+func (panickingStats) Info() audiostream.SourceInfo { panic("panickingStats: Info boom") }
 
 // TestOnStatePanicRecovered pins the emit panic-recovery branch (supervisor.go
 // emit): a panicking Config.OnState callback must be recovered and must not

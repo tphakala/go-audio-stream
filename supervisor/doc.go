@@ -66,4 +66,11 @@
 // without Close leaks its goroutine. Close is idempotent and safe from any
 // goroutine, including from inside OnFrame. Wait blocks until the supervisor has
 // fully stopped and returns the terminal cause.
+//
+// A source that panics in its own Wait ends the Supervisor. It is closed and gets 5
+// seconds to stop, after which the Supervisor ends all the same. A source whose Wait
+// panics or calls runtime.Goexit again when the Supervisor waits for it to stop is not
+// waited for any longer, since nothing then tells when it has stopped. In these two
+// cases OnFrame can still be called after the Supervisor's Wait has returned. A panic
+// of the source's Stats or Info called through the Supervisor reaches the caller.
 package supervisor
