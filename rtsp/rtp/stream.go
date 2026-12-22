@@ -105,9 +105,8 @@ func (s *Stream) Observe(h Header) Update {
 		s.early, s.earlyTS = true, h.Timestamp
 	case early:
 		// The clock did step back: the timeline goes on from that stamp, at 0.
-		s.early, s.ts64, s.lastTS = false, 0, s.earlyTS
-		ts, _ = s.extendTS(h.Timestamp)
-		s.ts64, s.lastTS = ts, h.Timestamp
+		ts = uint64(h.Timestamp - s.earlyTS)
+		s.early, s.ts64, s.lastTS = false, ts, h.Timestamp
 	default:
 		s.early, s.ts64, s.lastTS = false, ts, h.Timestamp
 	}

@@ -310,15 +310,7 @@ func TestStallPastReadIdle(t *testing.T) {
 		}
 		lastFrame := time.Now()
 
-		// Bounded, because a watchdog that never fires would keep fake time running.
-		ctx, cancel := context.WithTimeout(t.Context(), 10*readIdle)
-		defer cancel()
-		if err := s.client.Wait(ctx); !errors.Is(err, audiostream.ErrReadTimeout) {
-			t.Errorf("Wait = %v, want ErrReadTimeout", err)
-		}
-		if got := time.Since(lastFrame); got != readIdle {
-			t.Errorf("session ended %v after the last frame, want %v", got, readIdle)
-		}
+		s.wantTimeoutAt(t, lastFrame.Sub(s.start)+readIdle)
 		<-s.served
 		if n := len(s.keepalives); n == 0 || s.keepalives[n-1].Before(lastFrame) {
 			t.Errorf("keepalives at %v after Play, want one during the silence", s.sinceStart(s.keepalives))

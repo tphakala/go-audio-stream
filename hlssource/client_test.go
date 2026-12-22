@@ -570,26 +570,17 @@ func TestHeldFrameKeepsReceiveTime(t *testing.T) {
 					},
 					playlist: func(int) (string, int) { return buildMediaPlaylist(10, tc.seq, true, tc.segs), http.StatusOK },
 				}
-				srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == segURL2 {
 						time.Sleep(fetch)
 					}
 					origin.ServeHTTP(w, r)
-				}))
+				})
 				start := time.Now()
 				var got []time.Duration
-				cfg := Config{Timeout: time.Hour, OnFrame: func(f audiostream.Frame) { got = append(got, f.ReceivedAt.Sub(start)) }}
-				cfg.applyDefaults()
-				c := &Client{
-					cfg:      cfg,
-					httpc:    srv.Client(),
-					baseCtx:  t.Context(),
-					demux:    newTSDemux(),
-					media:    &mediaPlaylist{targetDuration: reload, segments: []mediaSegment{{seq: 1, uri: memHost + segURL1}}},
-					mediaURL: mustURL(t, memHost+memPlaylist),
-					closing:  make(chan struct{}),
-					done:     make(chan struct{}),
-				}
+				cfg := &Config{OnFrame: func(f audiostream.Frame) { got = append(got, f.ReceivedAt.Sub(start)) }}
+				c := newMemClient(t, handler, cfg, newTSDemux(),
+					&mediaPlaylist{targetDuration: reload, segments: []mediaSegment{{seq: 1, uri: memHost + segURL1}}})
 				go c.reader()
 				if err := c.Wait(t.Context()); !errors.Is(err, ErrStreamEnded) {
 					t.Errorf("Wait = %v, want ErrStreamEnded", err)

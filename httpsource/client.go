@@ -560,13 +560,11 @@ func (c *Client) termError() error {
 // the loop (an OnFrame callback, above all) into shutdown, so such a panic
 // becomes a clean stream end rather than a process crash. When the loop ends it
 // performs the terminal teardown and, as its final act, closes done.
-//
-// ErrCallbackExit is recorded without a condition, because recover cannot see
-// runtime.Goexit. Every other end of the loop has recorded its cause by then, and
-// the first cause wins.
 func (c *Client) reader() {
 	defer close(c.done)
 	defer c.teardown()
+	// Unconditional, because recover cannot see runtime.Goexit. Every other end has
+	// recorded its cause by then, and the first cause wins.
 	defer c.initiateShutdown(audiostream.ErrCallbackExit)
 	defer c.recoverReader()
 	c.readLoop()

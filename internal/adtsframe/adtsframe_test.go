@@ -213,7 +213,7 @@ func TestReceivedAt(t *testing.T) {
 		{"confirmed by the next feed", [][]byte{a, slices.Concat(b, a[:adts.MinHeaderLen])}, false, []int64{0, 1}},
 		{"confirmed two feeds later", [][]byte{a, b[:3], b[3:]}, true, []int64{0, 2}},
 		{"completed by the next feed", [][]byte{a[:20], slices.Concat(a[20:], b)}, true, []int64{1, 1}},
-		{"held back until the end", [][]byte{a}, true, []int64{0}},
+		{"held back until the end", [][]byte{a, b[:3]}, true, []int64{0}},
 		// Garbage follows the held frame, so it was a false sync.
 		{"a false sync held back", [][]byte{a, slices.Concat(make([]byte, adts.MinHeaderLen), b)}, true, []int64{1}},
 	} {

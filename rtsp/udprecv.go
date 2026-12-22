@@ -69,8 +69,8 @@ func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 		now := time.Now()
 		// Wire and liveness evidence for every datagram, stamped before the
 		// Reorderer so a datagram that is later dropped, held, or rejected still
-		// counts as bandwidth and as proof the track is producing.
-		wait.Waiting()
+		// counts as bandwidth and as proof the track is producing. The wait starts
+		// over for each of them too, on both ways out of this iteration.
 		tr.lastFrameUnixNano.Store(now.UnixNano())
 		tr.wireBytes.Add(uint64(n))
 
@@ -78,6 +78,7 @@ func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 		pkt, perr := rtp.ParsePacket(datagram)
 		if perr != nil {
 			tr.malformed.Add(1)
+			wait.Waiting()
 			continue
 		}
 

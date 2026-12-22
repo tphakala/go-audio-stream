@@ -40,31 +40,39 @@ func startMem(t *testing.T, handler http.Handler, live bool, onFrame func(audios
 	if err != nil {
 		t.Fatalf("newFMP4Demux: %v", err)
 	}
-	// Requests get far longer than ReadIdle, so only the watchdog can give up on one.
-	cfg := Config{Timeout: time.Hour, ReadIdle: memReadIdle, OnFrame: onFrame, OnCodecUpdate: onCodecUpdate}
-	cfg.applyDefaults()
-	ctx, cancel := context.WithCancel(t.Context())
-	c := &Client{
-		cfg:     cfg,
-		httpc:   httptest.NewTestServer(t, handler).Client(),
-		baseCtx: ctx,
-		cancel:  cancel,
-		demux:   demux,
-		initURI: memHost + initURL,
-		asc:     wantASC,
-		pending: []pendingAU{{data: []byte{1}}},
-		media: &mediaPlaylist{endList: !live, targetDuration: 10 * time.Second, segments: []mediaSegment{
+	c := newMemClient(t, handler, &Config{ReadIdle: memReadIdle, OnFrame: onFrame, OnCodecUpdate: onCodecUpdate}, demux,
+		&mediaPlaylist{endList: !live, targetDuration: 10 * time.Second, segments: []mediaSegment{
 			{seq: 1, uri: memHost + fragURL1, initURI: memHost + initURL2},
-		}},
-		mediaURL: mustURL(t, memHost+memPlaylist),
-		closing:  make(chan struct{}),
-		done:     make(chan struct{}),
-	}
+		}})
+	c.initURI = memHost + initURL
+	c.asc = wantASC
+	c.pending = []pendingAU{{data: []byte{1}}}
 	c.idle.Start()
 	c.wg.Add(1)
 	go c.watchdog()
 	go c.reader()
 	return c
+}
+
+// newMemClient returns a Client that is ready to read media from handler over an
+// in-memory network and reloads it from memPlaylist. No goroutine runs yet.
+func newMemClient(t *testing.T, handler http.Handler, cfg *Config, demux segmentDemuxer, media *mediaPlaylist) *Client {
+	t.Helper()
+	// Requests get far longer than ReadIdle, so only the watchdog can give up on one.
+	cfg.Timeout = time.Hour
+	cfg.applyDefaults()
+	ctx, cancel := context.WithCancel(t.Context())
+	return &Client{
+		cfg:      *cfg,
+		httpc:    httptest.NewTestServer(t, handler).Client(),
+		baseCtx:  ctx,
+		cancel:   cancel,
+		demux:    demux,
+		media:    media,
+		mediaURL: mustURL(t, memHost+memPlaylist),
+		closing:  make(chan struct{}),
+		done:     make(chan struct{}),
+	}
 }
 
 // TestSlowCallbackIsNotIdle covers callbacks that run longer than ReadIdle: the

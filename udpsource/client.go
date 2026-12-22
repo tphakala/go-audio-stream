@@ -427,12 +427,10 @@ func (c *Client) Format() audiostream.AudioFormat {
 // reader is the single reader goroutine. A deferred recover funnels a panic (an
 // OnFrame callback above all) into shutdown, so it becomes a clean end rather
 // than a crash. When the loop ends it closes done.
-//
-// ErrCallbackExit is recorded without a condition, because recover cannot see
-// runtime.Goexit. Every other end of the loop has recorded its cause by then, and
-// the first cause wins.
 func (c *Client) reader() {
 	defer close(c.done)
+	// Unconditional, because recover cannot see runtime.Goexit. Every other end has
+	// recorded its cause by then, and the first cause wins.
 	defer c.initiateShutdown(audiostream.ErrCallbackExit)
 	defer c.recoverReader()
 	c.recvLoop()

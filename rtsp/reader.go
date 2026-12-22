@@ -32,13 +32,11 @@ var errBufferFull = errors.New("rtsp: read buffer limit exceeded")
 // loop calls directly. It does not cover the terminal sequence that runs after it,
 // nor any other goroutine. When the framing loop ends, it performs the
 // terminal teardown and, as its final act, closes done.
-//
-// ErrCallbackExit is recorded without a condition, because recover cannot see
-// runtime.Goexit. Every other end of the loop has recorded its cause by then, and
-// the first cause wins.
 func (c *Client) reader() {
 	defer close(c.done)
 	defer c.teardownAndJoin()
+	// Unconditional, because recover cannot see runtime.Goexit. Every other end has
+	// recorded its cause by then, and the first cause wins.
 	defer c.initiateShutdown(audiostream.ErrCallbackExit)
 	defer c.recoverReader()
 	c.readLoop()
