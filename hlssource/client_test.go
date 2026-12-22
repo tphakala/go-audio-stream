@@ -425,6 +425,61 @@ func TestWatchdogFiresOnStalledSegment(t *testing.T) {
 	}
 }
 
+// A media sequence can jump further than an int holds. The drop is then reported as
+// the largest SeqGap, and a gap segment next to it must not wrap the sum.
+func TestSequenceJumpNextToGapKeepsSeqGapPositive(t *testing.T) {
+	col := &collector{}
+	c := &Client{
+		cfg:   Config{OnFrame: col.onFrame},
+		demux: &fmp4Demux{},
+		media: &mediaPlaylist{segments: []mediaSegment{{seq: math.MaxInt + 2, gap: true}}},
+	}
+	c.processNewSegments()
+	c.deliverAU([]byte{1}, time.Millisecond, time.Unix(1, 0))
+	if got := col.frames[0].SeqGap; got != math.MaxInt {
+		t.Errorf("SeqGap = %d, want %d", got, math.MaxInt)
+	}
+}
+
+// A frame that is cut off where the audio breaks is counted as malformed there,
+// and only once.
+func TestCutFrameIsCountedOnce(t *testing.T) {
+	es, _ := adtsStream(2, 40)
+	next, _ := adtsStream(1, 40)
+	seg := buildTSSegment(append(es, next[:20]...), 0x1000, 0x0100)
+
+	t.Run("at a loss", func(t *testing.T) {
+		c := &Client{demux: newTSDemux()}
+		if err := c.demux.demux(seg, false, func([]byte, time.Duration) {}); err != nil {
+			t.Fatalf("demux: %v", err)
+		}
+		for i := range 2 {
+			if err := c.processSegment(mediaSegment{gap: true, duration: time.Second}, false); err != nil {
+				t.Fatalf("processSegment: %v", err)
+			}
+			if got := c.Stats().Tracks[0].Malformed; got != 1 {
+				t.Errorf("Malformed = %d after %d gap segments, want 1", got, i+1)
+			}
+		}
+	})
+	t.Run("at the end of the stream", func(t *testing.T) {
+		body := buildMediaPlaylist(1, 0, true, []segSpec{{uri: segRel0, duration: 1.0}})
+		h := &hlsServer{segments: map[string][]byte{segURL0: seg}, playlist: func(int) (string, int) { return body, http.StatusOK }}
+		srv := h.start(t)
+		c, err := Open(t.Context(), Config{URL: srv.URL + "/vod.m3u8"})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = c.Close() }()
+		if err := c.Wait(t.Context()); !errors.Is(err, ErrStreamEnded) {
+			t.Fatalf("Wait = %v, want ErrStreamEnded", err)
+		}
+		if got := c.Stats().Tracks[0].Malformed; got != 1 {
+			t.Errorf("Malformed = %d at the end of the stream, want 1", got)
+		}
+	})
+}
+
 func TestLiveWindowDropSignalsSeqGap(t *testing.T) {
 	fastReload(t)
 	s0, au0 := adtsStream(2, 40)
@@ -656,7 +711,7 @@ func TestDiscontinuityDrivesDemuxResetEndToEnd(t *testing.T) {
 	// A media playlist carrying EXT-X-DISCONTINUITY before its second segment must
 	// drive a demux reset through the client: both segments' access units arrive,
 	// in order and byte-identical, with strictly increasing PTS. The internal
-	// framer swap is covered by the demux unit test; here we prove the tag threads
+	// framer reset is covered by the demux unit test; here we prove the tag threads
 	// parse -> processSegment discontinuity flag -> demux end to end.
 	s0, au0 := adtsStream(2, 40)
 	s1, au1 := adtsStream(2, 48)
