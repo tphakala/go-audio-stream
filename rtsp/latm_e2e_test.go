@@ -284,9 +284,25 @@ func TestLATMOutOfBandMalformedConfigLogsOnce(t *testing.T) {
 // dropping latmDepack on the success path would silently degrade every
 // out-of-band track to raw, which only this end-to-end test would catch.
 func TestOutOfBandLATMSuccessEndToEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		asc          []byte
+	}{
+		{"complete config", "400024203fc0", []byte{0x12, 0x10}},
+		// From GStreamer, for HE-AAC.
+		{"config ends after the ASC", "40002620adcb30", []byte{0x13, 0x10, 0x56, 0xE5, 0x98}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testOutOfBandLATM(t, tc.config, tc.asc)
+		})
+	}
+}
+
+func testOutOfBandLATM(t *testing.T, config string, wantASC []byte) {
+	t.Helper()
 	s := testserver.New(t, testserver.Options{Handle: func(sc *testserver.ServerConn) {
 		pairs, err := sc.Handshake(testserver.HandshakeConfig{
-			SDP:            latmOutOfBandSDP,
+			SDP:            strings.Replace(latmOutOfBandSDP, "400024203fc0", config, 1),
 			SessionID:      testSessionID,
 			SessionTimeout: testTimeoutS,
 		})
@@ -300,7 +316,11 @@ func TestOutOfBandLATMSuccessEndToEnd(t *testing.T) {
 	c, events := latmDeliverClient(t, s.URL("/stream"), rtsp.PreferTCP)
 	defer closeAndWait(t, c)
 
-	describeSetupPlay(t, c, nil)
+	tracks := describeSetupPlay(t, c, nil)
+	latm, _ := tracks[0].Codec.(audiostream.CodecMP4ALATM)
+	if !bytes.Equal(latm.AudioSpecificConfig, wantASC) {
+		t.Errorf("AudioSpecificConfig = % x, want % x", latm.AudioSpecificConfig, wantASC)
+	}
 
 	// Out-of-band: the ASC was resolved at Describe, so OnCodecUpdate must not
 	// fire and the first (and only) event is the decoded frame. An in-band track

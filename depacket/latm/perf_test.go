@@ -192,8 +192,8 @@ func BenchmarkDepacketizeInBandSameMux(b *testing.B) {
 }
 
 // buildInBandResendBadFrameLengthType builds a resend-config (useSameStreamMux
-// 0) in-band AudioMuxElement whose AudioSpecificConfig parses cleanly (so
-// parseASC packs the scratch buffer in place, extracting 12 10) but whose
+// 0) in-band AudioMuxElement whose AudioSpecificConfig parses cleanly (so it is
+// packed into the scratch buffer in place, extracting 12 10) but whose
 // frameLengthType is 1, which parseStreamMuxConfigBits rejects with
 // ErrUnsupportedMux immediately after the ASC. It is the mid-parse failure the
 // ascBuf double buffer exists to contain: the in-place scratch write must not
@@ -219,10 +219,10 @@ func buildInBandResendBadFrameLengthType() []byte {
 
 // TestInBandResendConfigMidParseFailurePreservesConfig is the regression test
 // for the double buffer's reason to exist: a resend-config packet that fails
-// AFTER parseASC has already written the scratch buffer must leave the retained
+// AFTER the ASC has been written to the scratch buffer must leave the retained
 // ASC byte-for-byte intact. The two explicit-rate packets first are
 // load-bearing: they leave d.ascBuf a live 5-byte buffer, so the failing
-// packet's parseASC mutates that buffer in place rather than a fresh
+// packet's ASC overwrites that buffer in place rather than a fresh
 // allocation. The failing packet carries a DIFFERENT (2-byte) ASC, so a
 // single-buffer design that aliased the scratch onto d.asc would visibly
 // corrupt the retained 5-byte ASC here.

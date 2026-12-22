@@ -8,8 +8,8 @@ import (
 	"github.com/tphakala/go-audio-stream/depacket/latm"
 )
 
-// V1 is the out-of-band StreamMuxConfig test vector (hand-verified): AAC-LC, 44.1 kHz, stereo, one subframe, frameLengthType 0.
-// Decodes to ASC 12 10.
+// V1 is the out-of-band StreamMuxConfig test vector (hand-verified): AAC-LC,
+// 44.1 kHz, stereo, one subframe, frameLengthType 0. Decodes to ASC 12 10.
 var V1 = []byte{0x40, 0x00, 0x24, 0x20, 0x3F, 0xC0}
 
 // V2 is the out-of-band AudioMuxElement test vector paired with V1:

@@ -4,28 +4,30 @@ package flac
 
 import "math/bits"
 
-// Block size and sampling rate codes that store the value behind the coded number,
-// or that are not allowed.
+// Block size and sampling rate codes that store the value behind the coded
+// number or in the STREAMINFO block, or that are not allowed.
 const (
-	size8Bit      = 6
-	size16Bit     = 7
-	rateKHz       = 12
-	rateHz        = 13
-	rateTensHz    = 14
-	rateForbidden = 15
+	size8Bit       = 6
+	size16Bit      = 7
+	rateStreamInfo = 0
+	rateKHz        = 12
+	rateHz         = 13
+	rateTensHz     = 14
+	rateForbidden  = 15
 )
 
 // maxBlockSize is the largest block a stream may use (RFC 9639 section 8.2). The
 // header could store one more.
 const maxBlockSize = 65535
 
-// rateByCode maps the 4-bit rate code to Hz. Code 0 leaves the rate to STREAMINFO.
+// rateByCode maps the 4-bit rate code to Hz.
 var rateByCode = [rateKHz]int{0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000}
 
-// FrameLength returns the block size and sampling rate in the header of a FLAC frame
-// (RFC 9639 section 9.1), or 0, 0 when it is not a valid one. rate is 0 when the
-// header leaves it to the STREAMINFO block.
-func FrameLength(frame []byte) (samples, rate int) {
+// FrameLength returns the block size and sampling rate in the header of a FLAC
+// frame (RFC 9639 section 9.1), or 0, 0 when it is not a valid one. streamRate
+// is the rate in the STREAMINFO block, for a header that leaves it out; 0
+// without one.
+func FrameLength(frame []byte, streamRate int) (samples, rate int) {
 	if len(frame) < 5 || frame[0] != 0xff || frame[1]&^1 != 0xf8 {
 		return 0, 0
 	}
@@ -65,6 +67,8 @@ func FrameLength(frame []byte) (samples, rate int) {
 	}
 	code := frame[2] & 0x0f
 	switch code {
+	case rateStreamInfo:
+		rate = streamRate
 	case rateKHz:
 		rate = field(1) * 1000
 	case rateHz:

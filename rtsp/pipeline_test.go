@@ -617,7 +617,7 @@ func TestDeliverRaw(t *testing.T) {
 
 func TestDeliverAACSingleAU(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
 	tr.baseSet.Store(true)
 	au := []byte{0x11, 0x22, 0x33}
 	pkt := rtp.Packet{Header: rtp.Header{Timestamp: 100, Marker: true}, Payload: buildAUHeaders(au)}
@@ -679,7 +679,7 @@ func TestDeliverAACMultipleAUs(t *testing.T) {
 
 func TestDeliverAACMalformed(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
 	tr.baseSet.Store(true)
 	// A one-byte payload is too short for the AU-headers-length field.
 	pkt := rtp.Packet{Header: rtp.Header{Marker: true}, Payload: []byte{0x00}}
@@ -699,7 +699,7 @@ func TestDeliverAACMalformed(t *testing.T) {
 // fragment-start packet delivered no frame to carry it.
 func TestDeliverAACSeqGapCarriesToReassembledAU(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
 	tr.baseSet.Store(true)
 
 	// A packet was lost right before the fragment start. The fragment-start
@@ -736,7 +736,7 @@ func TestDeliverAACSeqGapCarriesToReassembledAU(t *testing.T) {
 // frame, and a plain gap in between (resetDepacketizer(false)) must not wipe it.
 func TestDeliverAACMalformedRetainsGap(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
 	tr.baseSet.Store(true)
 
 	// A malformed packet (one byte, too short for the AU-headers-length) carrying
@@ -766,7 +766,7 @@ func TestDeliverAACMalformedRetainsGap(t *testing.T) {
 // frame completes.
 func TestDeliverAACAccumulatesStrandedGaps(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
 	tr.baseSet.Store(true)
 
 	// Two malformed packets, each carrying a distinct gap, deliver no frame; the
@@ -788,7 +788,7 @@ func TestDeliverAACAccumulatesStrandedGaps(t *testing.T) {
 // source's first frame.
 func TestDeliverAACSSRCResetClearsPendingGap(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
 	tr.baseSet.Store(true)
 
 	// A malformed packet leaves a gap of 3 pending.
@@ -812,7 +812,7 @@ func TestDeliverAACSSRCResetClearsPendingGap(t *testing.T) {
 // later frame reporting SeqGap 0 rather than a stale accumulated gap.
 func TestDeliverAACNilOnFrameDrainsPendingGap(t *testing.T) {
 	t.Parallel()
-	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t), auSamples: 1024}
+	tr := &track{id: 0, kind: deliverAAC, clockRate: 16000, aac: newAACDepacketizer(t)}
 	tr.baseSet.Store(true)
 
 	// Fragment start and completion, both with a nil callback. The gap of 4 is

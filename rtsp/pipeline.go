@@ -588,10 +588,10 @@ func (tr *track) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 	}
 }
 
-// deliverLATM runs the RFC 3016 MP4A-LATM depacketizer and delivers one
-// frame per access unit, exactly like deliverAAC: RTPTime is the packet
-// timestamp for every AU, PTS advances by the length of the AUs before it, and SeqGap
-// is drained (from tr.pendingGap) onto the first AU only. A malformed packet
+// deliverLATM runs the RFC 3016 MP4A-LATM depacketizer and delivers one frame
+// per access unit, exactly like deliverAAC: RTPTime is the packet timestamp for
+// every AU, PTS advances by the length of the AUs before it, and SeqGap is
+// drained (from tr.pendingGap) onto the first AU only. A malformed packet
 // counts as malformed and yields no frame, retaining the pending gap for the
 // next delivered frame. Unlike AAC, LATM never buffers a fragment across
 // packets, so the only path that completes no AU is the malformed one.
@@ -814,10 +814,7 @@ func (tr *track) deliverFLAC(pkt rtp.Packet, up rtp.Update, now time.Time, onFra
 		// completes the frame.
 		return
 	}
-	samples, rate := flachdr.FrameLength(frame)
-	if samples != 0 && rate == 0 {
-		rate = tr.flacRate
-	}
+	samples, rate := flachdr.FrameLength(frame, tr.flacRate)
 	tr.deliverOne(frame, tr.checkedGap(up, 0, samples, rate), pkt, up, now, onFrame)
 }
 
@@ -932,7 +929,8 @@ func (tr *track) mediaGap(up rtp.Update, offset uint32, samples, rate int) time.
 	return tr.gap.Next(ts, tr.clockRate, uint64(samples), uint64(rate))
 }
 
-// checkedGap is like mediaGap, for a codec whose declared frame length can be wrong.
+// checkedGap is like mediaGap, for a codec whose declared frame length can be
+// wrong.
 func (tr *track) checkedGap(up rtp.Update, offset uint64, samples, rate int) time.Duration {
 	if up.Duplicate {
 		tr.checked.Repeat(up.Timestamp+offset, tr.clockRate, uint64(samples), uint64(rate))

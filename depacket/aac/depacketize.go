@@ -108,9 +108,8 @@ func (d *Depacketizer) parseAUHeaders(payload []byte) (headers []auHeader, dataS
 // next call to Depacketize or Reset; copy to retain.
 //
 // marker is the RTP marker bit; rtpTime is unused by the transform. Any
-// malformed input
-// returns a sentinel error and never panics; on a fragment error the
-// reassembly state is reset so the next packet starts clean.
+// malformed input returns a sentinel error and never panics; on a fragment
+// error the reassembly state is reset so the next packet starts clean.
 func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) ([][]byte, error) {
 	_ = rtpTime // the caller owns the clock.
 

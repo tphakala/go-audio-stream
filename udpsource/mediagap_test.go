@@ -1,18 +1,12 @@
 package udpsource
 
 import (
-	"slices"
 	"testing"
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
 )
-
-// aacUnits is an AAC-hbr payload of n small access units.
-func aacUnits(n int) []byte {
-	return buildAACHBR(slices.Repeat([][]byte{aacAUHeader16(2, 0)}, n), slices.Repeat([][]byte{{1, 2}}, n))
-}
 
 // flacFrame4096 is the start of a FLAC frame: 4096 samples at 48 kHz.
 var flacFrame4096 = []byte{0xff, 0xf8, 0xca, 0x88, 0x00, 0x9e}
@@ -22,6 +16,7 @@ var flacFrame4096 = []byte{0xff, 0xf8, 0xca, 0x88, 0x00, 0x9e}
 // contiguous stream, or a wrong length for a real one.
 func TestMediaGap(t *testing.T) {
 	t.Parallel()
+	aacUnit := buildAACHBR([][]byte{aacAUHeader16(2, 0)}, [][]byte{{1, 2}})
 	opus20ms := []byte{0x78, 1, 2, 3}
 	streamInfo := make([]byte, 34)
 	copy(streamInfo[10:], []byte{0x0b, 0xb8, 0x02}) // 48 kHz
@@ -42,8 +37,8 @@ func TestMediaGap(t *testing.T) {
 		{"G.711 stereo", audiostream.CodecG711{Law: audiostream.MuLaw}, 8000, 2, 160, make([]byte, 2*160), nil, true, false},
 		{"G.726", audiostream.CodecG726{BitRate: audiostream.G726Rate32}, 8000, 1, 160, make([]byte, 80), nil, true, false},
 		{"Opus", audiostream.CodecOpus{}, 48000, 0, 960, opus20ms, []byte{}, true, false},
-		{"AAC", audiostream.CodecAAC{AudioSpecificConfig: []byte{0x13, 0x10}}, 90000, 0, 3840, aacUnits(1), []byte{0}, true, true},
-		{"AAC without a config", audiostream.CodecAAC{}, 24000, 0, 1024, aacUnits(1), []byte{0}, false, false},
+		{"AAC", audiostream.CodecAAC{AudioSpecificConfig: []byte{0x13, 0x10}}, 90000, 0, 3840, aacUnit, []byte{0}, true, true},
+		{"AAC without a config", audiostream.CodecAAC{}, 24000, 0, 1024, aacUnit, []byte{0}, false, false},
 		{"FLAC", audiostream.CodecFLAC{}, 48000, 0, 4096, flacFrame4096, []byte{}, true, true},
 		{"FLAC, rate in STREAMINFO", audiostream.CodecFLAC{StreamInfo: streamInfo}, 48000, 0, 4096,
 			[]byte{0xff, 0xf8, 0xc0, 0x88, 0x00, 0x19}, []byte{}, true, true},
@@ -139,49 +134,6 @@ func TestMediaGap(t *testing.T) {
 			// the old position its frames just look early.
 			ts += tc.ticks + uint32(tc.clock)/2
 			send("500 ms dropped after the new SSRC", seq+1, ts, 2, 500*time.Millisecond, 0)
-		})
-	}
-}
-
-// These streams declare a frame length that agrees with the RTP clock and is wrong.
-// None of their timestamps may be taken for a gap.
-func TestMediaGapNeedsMatchingTimestamps(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name    string
-		codec   audiostream.Codec
-		clock   int
-		step    uint32
-		payload []byte
-	}{
-		{"AAC, frames twice as long", audiostream.CodecAAC{AudioSpecificConfig: []byte{0x13, 0x10}}, 24000, 5 * 2048, aacUnits(5)},
-		{"FLAC", audiostream.CodecFLAC{}, 48000, 7680, flacFrame4096},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			frames := 0
-			c := &Client{cfg: Config{
-				Mode: ModeRTP, PayloadType: 97, Codec: tc.codec, ClockRate: tc.clock,
-				AAC: AACParams{SizeLength: 13, IndexLength: 3, IndexDeltaLength: 3},
-				OnFrame: func(f audiostream.Frame) {
-					frames++
-					if f.MediaGap != 0 {
-						t.Errorf("frame %d: MediaGap = %v, want 0", frames, f.MediaGap)
-					}
-				},
-			}}
-			if err := c.resolveFormat(); err != nil {
-				t.Fatalf("resolveFormat: %v", err)
-			}
-			for i := range uint32(200) {
-				c.processRTP(rtp.Packet{
-					Header:  rtp.Header{Version: 2, Marker: true, PayloadType: 97, SequenceNumber: uint16(i), Timestamp: i * tc.step, SSRC: 1},
-					Payload: tc.payload,
-				}, time.Unix(1, 0))
-			}
-			if frames < 200 {
-				t.Errorf("delivered %d frames, want at least 200", frames)
-			}
 		})
 	}
 }

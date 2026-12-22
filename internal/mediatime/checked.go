@@ -14,9 +14,9 @@ const (
 	maxGapRun = 8
 )
 
-// Offset is where the next frame of a packet starts, in RTP ticks after the packet's
-// timestamp. It counts exactly as Gap does, so that the frames of one packet never
-// seem to have a gap between them. The zero value is the first frame.
+// Offset is where the next frame of a packet starts, in RTP ticks after the
+// packet's timestamp. It counts exactly as Gap does, so that the frames of one
+// packet never seem to have a gap between them. The zero value is the first frame.
 type Offset struct{ pos Gap }
 
 // Ticks returns the offset in whole ticks.
@@ -35,15 +35,17 @@ func (o *Offset) Add(samples, clock, rate uint64) {
 // reports nothing until the timestamps have moved in step with the length for one
 // second, because a length that is too short would report a gap before every frame.
 //
-// Comparing the declared rate with the RTP clock does not find such a stream. FFmpeg,
-// copying HE-AAC as MP4A-LATM, declares both as 48000 while a frame lasts 2048 ticks,
-// not 1024. MediaMTX drops the SBR extension from the config, and then both say 24000.
+// Comparing the declared rate with the RTP clock does not find such a stream.
+// FFmpeg, copying HE-AAC as MP4A-LATM, declares both as 48000 while a frame
+// lasts 2048 ticks, not 1024. MediaMTX drops the SBR extension from the config,
+// and then both say 24000.
 //
-// The timestamps may neither run ahead of the media nor fall behind it. Without the
-// second bound, a burst of packets under one stamp makes up for a length that is too
-// short, and confirms it.
+// The timestamps may neither run ahead of the media nor fall behind it. Without
+// the second bound, a burst of packets under one stamp makes up for a length that
+// is too short, and confirms it.
 //
-// Do not use it for Opus: with DTX a stream may never have one second without a gap.
+// Do not use it for Opus: with DTX a stream may never have one second without a
+// gap.
 //
 // The zero value is ready to use. It is not safe for concurrent use.
 type CheckedGap struct {
@@ -57,8 +59,8 @@ type CheckedGap struct {
 
 // Next is like Gap.Next for a frame that starts offset ticks into a packet stamped
 // ts, but returns 0 while the length is not confirmed. A new length has to be
-// confirmed again. So does one with which 8 packets in a row begin with a gap, since
-// a relay can change to another source under the same SSRC.
+// confirmed again. So does one with which 8 packets in a row begin with a gap,
+// since a relay can change to another source under the same SSRC.
 func (c *CheckedGap) Next(ts, offset, clock, samples, rate uint64) time.Duration {
 	if samples != c.samples || rate != c.rate {
 		*c = CheckedGap{samples: samples, rate: rate}
@@ -100,8 +102,8 @@ func (c *CheckedGap) Repeat(ts, clock, samples, rate uint64) {
 }
 
 // check confirms the length once a stretch of one second is complete, or begins a
-// new one at ts. That also restarts gap: it may be ahead of the stream after packets
-// that shared a stamp, and would hide part of the next real gap.
+// new one at ts. That also restarts gap: it may be ahead of the stream after
+// packets that shared a stamp, and would hide part of the next real gap.
 func (c *CheckedGap) check(ts, clock uint64) {
 	media, tolerance := c.media.Ticks(), clock/precision
 	if !c.begun || ts < c.start || ts-c.start > media+tolerance || ts-c.start+tolerance < media {

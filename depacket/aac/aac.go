@@ -48,9 +48,9 @@ var (
 )
 
 // Config holds the RFC 3640 MPEG4-GENERIC AU-header field widths for mode
-// AAC-hbr. The caller maps these from its SDP fmtp parameters (see sdp.AACParams). The common
-// AAC-hbr case is SizeLength=13, IndexLength=3, IndexDeltaLength=3, but
-// New honors whatever valid values it is given.
+// AAC-hbr. The caller maps these from its SDP fmtp parameters (see
+// sdp.AACParams). The common AAC-hbr case is SizeLength=13, IndexLength=3,
+// IndexDeltaLength=3, but New honors whatever valid values it is given.
 type Config struct {
 	// SizeLength is the AU-size field width in bits (AAC-hbr: 13).
 	SizeLength int

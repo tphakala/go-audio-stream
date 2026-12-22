@@ -42,17 +42,17 @@ func (d *Depacketizer) checkSubFrames() error {
 
 // Depacketize processes one RTP payload and returns the access units it carries,
 // in order. A payload holds one AudioMuxElement in the common case (one access
-// unit for the single-subframe case, numSubFrames+1 for a multi-subframe one),
-// but RFC 3016 permits more than one AudioMuxElement per payload, and every
-// element is now consumed rather than the first alone with the rest silently
-// dropped. The access units follow each other without a break, across elements
-// too. A wholly zero trailing remainder is treated as byte-alignment or RTP
-// padding and dropped. A malformed leading (first) element returns a sentinel error with no
-// access units; a malformed trailing element delivers the complete leading
-// elements and stops. More than MaxMuxElements elements delivers the leading
-// MaxMuxElements and drops the rest (a bound against a crafted payload; legitimate
-// traffic never packs that many). Any error is a sentinel and never a panic, and
-// a non-nil error always means no access units were produced.
+// unit for the single-subframe case, numSubFrames+1 for a multi-subframe one), but
+// RFC 3016 permits more than one AudioMuxElement per payload, and every element is
+// now consumed rather than the first alone with the rest silently dropped. The
+// access units follow each other without a break, across elements too. A wholly
+// zero trailing remainder is treated as byte-alignment or RTP padding and dropped.
+// A malformed leading (first) element returns a sentinel error with no access
+// units; a malformed trailing element delivers the complete leading elements and
+// stops. More than MaxMuxElements elements delivers the leading MaxMuxElements and
+// drops the rest (a bound against a crafted payload; legitimate traffic never
+// packs that many). Any error is a sentinel and never a panic, and a non-nil error
+// always means no access units were produced.
 //
 // A limitation of consuming several elements in one call: an inline config change
 // mid-payload (a second in-band element with useSameStreamMux==0 carrying a
@@ -195,9 +195,10 @@ func (d *Depacketizer) depacketizeInBand(payload []byte) ([]AU, error) {
 // depacketizeInBandElement parses one in-band AudioMuxElement from br, appending
 // its access units to d.aus (backed by d.inBandData). It reads the leading
 // useSameStreamMux bit and, when 0, the inline StreamMuxConfig (retained);
-// useSameStreamMux==1 requires a previously retained config. It leaves br byte-aligned at the element's end. On any error
-// it returns the sentinel and leaves the partial appends for the caller to roll
-// back; br is left wherever the failure occurred.
+// useSameStreamMux==1 requires a previously retained config. It leaves br
+// byte-aligned at the element's end. On any error it returns the sentinel and
+// leaves the partial appends for the caller to roll back; br is left wherever
+// the failure occurred.
 func (d *Depacketizer) depacketizeInBandElement(br *bitReader) error {
 	useSameStreamMux, ok := br.read(1)
 	if !ok {

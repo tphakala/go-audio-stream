@@ -61,10 +61,11 @@ func (r *bitReader) sampleRate() int {
 	return 0
 }
 
-// Parse returns how long one frame is: samples per channel, counted at rate. That is
-// the core rate; with SBR a decoder puts out up to twice the samples at up to twice
-// the rate, which lasts as long. rate is 0 when the config names no usable one.
-// Without a usable config samples is 1024, the length nearly every sender uses.
+// Parse returns how long one frame is: samples per channel, counted at rate. That
+// is the core rate; with SBR a decoder puts out up to twice the samples at up to
+// twice the rate, which lasts as long. rate is 0 when the config names no usable
+// one. Without a usable config samples is 1024, the length nearly every sender
+// uses.
 func Parse(config []byte) (samples, rate int) {
 	r := bitReader{buf: config}
 	objectType := r.objectType()
@@ -94,8 +95,9 @@ func Parse(config []byte) (samples, rate int) {
 	}
 }
 
-// RateOn returns rate if a sender may pair it with an RTP clock of clock Hz, else 0:
-// the clock is the core rate, twice that for HE-AAC, or 90000 (RFC 3016 section 5.3).
+// RateOn returns rate if a sender may pair it with an RTP clock of clock Hz,
+// else 0: the clock is the core rate, twice that for HE-AAC, or 90000 (RFC 3016
+// section 5.3).
 func RateOn(clock, rate int) int {
 	if clock == rate || clock == 2*rate || clock == 90000 {
 		return rate

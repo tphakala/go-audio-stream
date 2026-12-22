@@ -931,10 +931,7 @@ func (c *Client) deliverFLAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 	if c.cfg.OnFrame == nil {
 		return
 	}
-	samples, rate := flachdr.FrameLength(frame)
-	if samples != 0 && rate == 0 {
-		rate = c.flacRate
-	}
+	samples, rate := flachdr.FrameLength(frame, c.flacRate)
 	c.cfg.OnFrame(audiostream.Frame{
 		TrackID:    0,
 		Data:       frame,

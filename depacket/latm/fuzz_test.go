@@ -20,7 +20,7 @@ func truncs(buf []byte) [][]byte {
 }
 
 // buildStreamMuxConfigCoreCoderDelay is a StreamMuxConfig whose ASC sets
-// dependsOnCoreCoder to 1 with coreCoderDelay 0x123, the one parseASC branch
+// dependsOnCoreCoder to 1 with coreCoderDelay 0x123, the one skipASC branch
 // the hand-verified v1/v3 vectors never exercise. Built field by field with
 // the bitWriter from multisubframe_test.go (same package) rather than
 // hand-computed hex, mirroring writeV3Header there. Otherwise identical to

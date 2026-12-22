@@ -7,6 +7,7 @@ import (
 
 func TestFrameLength(t *testing.T) {
 	t.Parallel()
+	const streamRate = 44100
 	for _, tc := range []struct {
 		name, header  string
 		addCRC        bool // header has none
@@ -19,7 +20,7 @@ func TestFrameLength(t *testing.T) {
 		{"16-bit size, rate in tens of Hz", "fff87e0800012b12bf03", false, 300, 47990},
 
 		{"coded number of 7 bytes, 8-bit size", "fff96a08fe8080808080807f", true, 128, 48000},
-		{"rate in STREAMINFO", "fff8508800", true, 4608, 0},
+		{"rate in STREAMINFO", "fff8508800", true, 4608, streamRate},
 
 		{"wrong CRC", "fff8ca88009f", false, 0, 0},
 		{"cut before the CRC", "fff8ca8800", false, 0, 0},
@@ -40,7 +41,7 @@ func TestFrameLength(t *testing.T) {
 			if tc.addCRC {
 				header = append(header, crc8(header))
 			}
-			if samples, rate := FrameLength(header); samples != tc.samples || rate != tc.rate {
+			if samples, rate := FrameLength(header, streamRate); samples != tc.samples || rate != tc.rate {
 				t.Errorf("FrameLength(%x) = %d, %d, want %d, %d", header, samples, rate, tc.samples, tc.rate)
 			}
 		})
@@ -68,7 +69,7 @@ func FuzzFrameLength(f *testing.F) {
 		f.Add(frame)
 	}
 	f.Fuzz(func(t *testing.T, frame []byte) {
-		samples, rate := FrameLength(frame)
+		samples, rate := FrameLength(frame, 0)
 		if samples < 0 || samples > maxBlockSize || rate < 0 || rate > 655350 || samples == 0 && rate != 0 {
 			t.Errorf("FrameLength = %d, %d", samples, rate)
 		}

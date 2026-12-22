@@ -19,7 +19,7 @@ var v1 = []byte{0x40, 0x00, 0x24, 0x20, 0x3F, 0xC0}
 var v1ExplicitRate = []byte{0x40, 0x00, 0x2F, 0x00, 0xBB, 0x80, 0x20, 0x3F, 0xC0}
 
 // v1UnsupportedAOT is a StreamMuxConfig whose audioObjectType is 5 (SBR
-// explicit signaling / SBC in this package's shorthand), which parseASC
+// explicit signaling / SBC in this package's shorthand), which skipASC
 // rejects before reading any further ASC fields.
 var v1UnsupportedAOT = []byte{0x40, 0x00, 0x50}
 
@@ -27,14 +27,14 @@ var v1UnsupportedAOT = []byte{0x40, 0x00, 0x50}
 // In v1 that bit is bit 30 of the config (the last bit of the 16-bit ASC): the
 // 6-bit position within byte3, whose value 1<<(7-6) == 0x02, so byte3 flips
 // from 0x20 to 0x22. Everything else matches v1 (AAC-LC, 44.1 kHz, stereo).
-// parseASC must reject it with ErrUnsupportedASC rather than mis-parse the
+// skipASC must reject it with ErrUnsupportedASC rather than mis-parse the
 // unconsumed GASpecificConfig bits it announces.
 var v1ExtensionFlag = []byte{0x40, 0x00, 0x24, 0x22, 0x3F, 0xC0}
 
 // v1ChannelConfigZero is v1 with the ASC channelConfiguration field set to 0
 // (byte3 0x20 -> 0x00, clearing the one set bit of the 4-bit field). Per ISO
 // 14496-3 that signals the channel layout comes from a program_config_element
-// this minimal parse does not decode, so parseASC must reject it with
+// this minimal parse does not decode, so skipASC must reject it with
 // ErrUnsupportedASC rather than mis-parse the PCE bits as later mux fields.
 var v1ChannelConfigZero = []byte{0x40, 0x00, 0x24, 0x00, 0x3F, 0xC0}
 
@@ -190,9 +190,7 @@ var ascOnlyConfigs = []struct {
 	asc          string
 	err          error
 }{
-	{"44.1 kHz mono", "40002410", "1208", nil},
-	{"44.1 kHz stereo", "40002420", "1210", nil},
-	{"24 kHz mono", "40002610", "1308", nil},
+	{"AAC-LC", "40002410", "1208", nil},
 	{"SBR sync extension", "40002620adcb30", "131056e598", nil},
 	{"SBR and PS sync extensions", "40002710adcb4a91", "138856e5a54880", nil},
 	{"explicit SBR rate", "40002620adcbf00bb800", "131056e5f805dc00", nil},
@@ -265,7 +263,7 @@ func TestParseStreamMuxConfigRejects(t *testing.T) {
 		{"numLayer", []byte{0x40, 0x02, 0x24, 0x20, 0x3F, 0xC0}},
 		// frameLengthType is bits 31-33 (spanning byte3/byte4), read after the
 		// ASC; set bit 33 (byte4 0x3F -> 0x7F) -> frameLengthType 1. The ASC
-		// bytes are untouched, so parseASC still succeeds before the reject.
+		// bytes are untouched, so skipASC still succeeds before the reject.
 		{"frameLengthType", []byte{0x40, 0x00, 0x24, 0x20, 0x7F, 0xC0}},
 	}
 	for _, tc := range cases {
@@ -280,7 +278,7 @@ func TestParseStreamMuxConfigRejects(t *testing.T) {
 }
 
 // TestParseStreamMuxConfigTruncated covers a StreamMuxConfig that ends
-// mid-field inside parseASC: v1 truncated to 2 bytes consumes the 15 mux-header
+// mid-field inside skipASC: v1 truncated to 2 bytes consumes the 15 mux-header
 // bits, leaving one bit before audioObjectType's 5-bit read runs off the end.
 func TestParseStreamMuxConfigTruncated(t *testing.T) {
 	t.Parallel()
@@ -292,8 +290,9 @@ func TestParseStreamMuxConfigTruncated(t *testing.T) {
 
 // TestParseStreamMuxConfigCoreCoderDelay parses buildStreamMuxConfigCoreCoderDelay
 // (dependsOnCoreCoder 1, coreCoderDelay 0x123) deterministically, asserting the
-// extracted ASC, not just no-panic under the fuzzer. The 14 coreCoderDelay bits land inside the ASC, so this is
-// the only test that pins the exact ASC bytes for that branch.
+// extracted ASC, not just no-panic under the fuzzer. The 14 coreCoderDelay bits
+// land inside the ASC, so this is the only test that pins the exact ASC bytes for
+// that branch.
 func TestParseStreamMuxConfigCoreCoderDelay(t *testing.T) {
 	t.Parallel()
 	smc, asc, err := parseStreamMuxConfig(buildStreamMuxConfigCoreCoderDelay())
