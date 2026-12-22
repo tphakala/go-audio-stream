@@ -245,6 +245,10 @@ func TestReceivedAt(t *testing.T) {
 					s.FeedAt(piece, time.Unix(int64(i), 0))
 					drain()
 					s.Compact()
+					// Marks for bytes that are gone would pile up on a stream without frames.
+					if len(s.marks) > len(s.buf) {
+						t.Errorf("%d marks for %d buffered bytes", len(s.marks), len(s.buf))
+					}
 				}
 			}
 			if tc.eof {
