@@ -85,7 +85,8 @@ Tests run offline with no real peers.
 - **HTTP and HLS**: `httptest` servers and in-repo fixtures (`hlssource/fixture_test.go`, `fixture_fmp4_test.go`, `testdata/fixtures/`). Fixtures derived from real captures must be scrubbed of LAN details and credentials.
 - **Fuzzing**: every wire parser has a `Fuzz*` target; the full list is in `task fuzz`. Seed corpora live under `testdata/fuzz`. Add new targets to the Taskfile.
 - **Supervisor**: driven with an injected clock (`supervisor/clock.go`) and a fake `Factory`; never real sleeps.
-- **Races**: CI runs `go test -race` on Linux and Windows. Join every goroutine a test starts. The library is also used on 32-bit ARM (the release ships a `linux/arm` stream-doctor), so avoid 64-bit-only assumptions.
+- **Races**: CI runs `go test -race` on Linux and Windows. Join every goroutine a test starts.
+- **32 bits**: the library is also used on 32-bit ARM (the release ships a `linux/arm` stream-doctor), so avoid 64-bit-only assumptions. CI and `task check` run the tests a second time with `GOARCH=386`, where `int` is 32 bits.
 - Dependent module: `cmd/stream-doctor` has byte-exact golden test data under `internal/doctor/testdata`; `.gitattributes` forces LF so Windows runners match.
 
 New behaviour gets a test through the relevant seam. A bug fix gets a regression test that fails before the fix. A test must be able to fail: check the assertion would break if the fixed line were reverted, and avoid fixtures where every path yields the same result. Benchmarks and `AllocsPerRun` tests back any performance or allocation claim.
@@ -95,7 +96,7 @@ New behaviour gets a test through the relevant seam. A bug fix gets a regression
 Go 1.27 and golangci-lint v2.16.0 (pinned in `ci.yml`). Tasks are in `Taskfile.yml`.
 
 ```
-task check        # library gate: build, vet (amd64 and arm64), lint, gofmt, race tests
+task check        # library gate: build, vet (amd64 and arm64), lint, gofmt, race tests, 32-bit tests
 task doctor:check # same gate for the cmd/stream-doctor module
 task check:all    # both; run this before pushing
 task fuzz         # every fuzz target, 2m each

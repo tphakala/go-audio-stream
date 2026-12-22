@@ -28,6 +28,10 @@ jobs:
         run: go vet ./...
       - name: Test (race)
         run: go test -race ./...
+      # The release ships a linux/arm stream-doctor, where int is 32 bits.
+      - name: Test (32-bit)
+        if: runner.os == 'Linux'
+        run: GOARCH=386 go test ./...
 
   lint:
     runs-on: ubuntu-latest

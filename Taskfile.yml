@@ -22,6 +22,12 @@ tasks:
     cmds:
       - go test -race ./...
 
+  test:32bit:
+    desc: Run all tests as a 32-bit build (the release ships a linux/arm binary)
+    platforms: [linux, windows]
+    cmds:
+      - GOARCH=386 go test ./...
+
   vet:
     desc: Run go vet for amd64 and arm64
     cmds:
@@ -86,13 +92,14 @@ tasks:
       - go mod verify
 
   check:
-    desc: Full local gate (build, vet, lint, fmt, race tests)
+    desc: Full local gate (build, vet, lint, fmt, race tests, 32-bit tests)
     cmds:
       - task: build
       - task: vet
       - task: lint
       - task: fmt
       - task: test:race
+      - task: test:32bit
 
   doctor:build:
     desc: Build the stream-doctor module
