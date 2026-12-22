@@ -2,6 +2,7 @@ package adtsframe
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 )
 
@@ -13,6 +14,7 @@ import (
 func FuzzStream(f *testing.F) {
 	stream, _ := adtsFrames(2, 30)
 	f.Add(stream)
+	f.Add(slices.Concat(adtsHeaderFull(aacProfile, aacSRIdx, aacChanCfg, 2000, 0, false), stream)) // a cut frame ahead
 	f.Add([]byte{0xFF, 0xF1, 0x50, 0x80, 0x00, 0x1F, 0xFC})
 	f.Add(bytes.Repeat([]byte{0xFF}, 64))
 	f.Add(bytes.Repeat([]byte{0xFF, 0xF1}, 32))

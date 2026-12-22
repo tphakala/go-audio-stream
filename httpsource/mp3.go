@@ -41,11 +41,14 @@ type mp3Stream struct {
 	// A synced stream trusts a frame with no lookahead left (the stream tail).
 	synced bool
 	// ended is set at EOF: the final frame is then delivered without a following
-	// header to confirm it.
+	// header to confirm it, and a header whose frame is not whole no longer holds up
+	// the frames behind it.
 	ended bool
 	// gaps counts discard events (leading garbage, a false sync, or a truncated
 	// final frame). It is the framer's malformed-frame equivalent.
 	gaps uint64
+	// hdr is the header of the last frame delivered, the zero header until then.
+	hdr mp3.Header
 }
 
 // compile-time: mp3Stream implements compressedFramer.
@@ -78,18 +81,21 @@ func (s *mp3Stream) next() (frame []byte, hdr mp3.Header, ok bool) {
 			return nil, mp3.Header{}, false
 		}
 		if i > 0 {
-			// Bytes before the header are garbage: sync is lost, so the next
-			// candidate must be reconfirmed rather than trusted on the stale flag.
+			// Bytes before the header are garbage.
 			s.discard(i)
-			s.synced = false
 			rem = s.buf[s.off:]
 		}
 		if len(rem) < h.FrameLen {
-			return nil, mp3.Header{}, false // wait for the whole frame
+			next := s.nextWhole(rem)
+			if next == 0 {
+				return nil, mp3.Header{}, false // wait for the whole frame
+			}
+			s.discard(next)
+			continue
 		}
 		if len(rem) >= h.FrameLen+mp3.HeaderLen {
 			switch {
-			case headerConsistent(rem, h):
+			case headerConsistent(rem[h.FrameLen:], h):
 				s.synced = true
 			case s.synced:
 				// This frame's own header is valid and the whole frame is present, but
@@ -113,7 +119,30 @@ func (s *mp3Stream) next() (frame []byte, hdr mp3.Header, ok bool) {
 		}
 		frame = s.buf[s.off : s.off+h.FrameLen]
 		s.off += h.FrameLen
+		s.hdr = h
 		return frame, h, true
+	}
+}
+
+// nextWhole returns where the next whole frame in rem starts, for a rem that begins
+// with a header whose frame it does not hold, or 0 when there is none or more bytes
+// may arrive. It accepts a frame on the same terms as nextWhole in
+// internal/adtsframe, for the same reasons.
+func (s *mp3Stream) nextWhole(rem []byte) int {
+	if !s.ended {
+		return 0
+	}
+	for at := 1; ; at++ {
+		i, h, found := scanHeader(rem[at:])
+		if !found {
+			return 0
+		}
+		at += i
+		end := at + h.FrameLen
+		if end+mp3.HeaderLen <= len(rem) && headerConsistent(rem[end:], h) ||
+			end == len(rem) && s.hdr.FrameLen > 0 && sameFormat(h, s.hdr) {
+			return at
+		}
 	}
 }
 
@@ -138,9 +167,11 @@ func (s *mp3Stream) startID3Skip(rem []byte) {
 	s.id3Skip = id3v2TagLen(rem)
 }
 
-// discard advances past n unusable bytes and counts one gap.
+// discard advances past n unusable bytes and counts one gap. Sync is lost with them,
+// so the next candidate must be confirmed again.
 func (s *mp3Stream) discard(n int) {
 	s.off += n
+	s.synced = false
 	s.gaps++
 }
 
@@ -162,7 +193,7 @@ func (s *mp3Stream) dropUnsynced(remLen int) {
 }
 
 // Finish counts a truncated final frame once, called after the EOF drain when
-// unconsumed bytes remain that could not form a whole frame.
+// unconsumed bytes remain that hold no whole frame.
 func (s *mp3Stream) Finish() {
 	if len(s.buf)-s.off > 0 {
 		s.gaps++
@@ -232,15 +263,16 @@ func scanHeader(rem []byte) (int, mp3.Header, bool) {
 	return 0, mp3.Header{}, false
 }
 
-// headerConsistent reports whether the header at the next-frame offset (h's
-// FrameLen bytes past the start of rem) is a valid header of the same version,
-// layer, and sampling rate. rem must hold at least FrameLen+HeaderLen bytes.
-func headerConsistent(rem []byte, h mp3.Header) bool {
-	next, err := mp3.Parse(binary.BigEndian.Uint32(rem[h.FrameLen : h.FrameLen+mp3.HeaderLen]))
-	if err != nil {
-		return false
-	}
-	return next.Version == h.Version && next.Layer == h.Layer && next.SampleRate == h.SampleRate
+// headerConsistent reports whether next begins with a valid header of the same
+// format as h. next must hold at least HeaderLen bytes.
+func headerConsistent(next []byte, h mp3.Header) bool {
+	n, err := mp3.Parse(binary.BigEndian.Uint32(next))
+	return err == nil && sameFormat(n, h)
+}
+
+// sameFormat reports whether a and b have the same version, layer, and sampling rate.
+func sameFormat(a, b mp3.Header) bool {
+	return a.Version == b.Version && a.Layer == b.Layer && a.SampleRate == b.SampleRate
 }
 
 // setupMP3 configures a compressed MPEG audio (MP3) source. An MP3 stream has no
@@ -264,8 +296,9 @@ func (s *mp3Stream) NextFrame() (data []byte, dur time.Duration, ok bool) {
 	return frame, mp3FrameDuration(hdr), true
 }
 
-// SetEOF marks the stream ended so next delivers the final frame that has no
-// following header to confirm it.
+// SetEOF marks the stream ended, so that next delivers the final frame that has no
+// following header to confirm it. Behind a header whose own frame never arrived in
+// full, it delivers the whole frames that nextWhole can tell from payload.
 func (s *mp3Stream) SetEOF() { s.ended = true }
 
 // GapCount is the running discard count, surfaced as the source's malformed

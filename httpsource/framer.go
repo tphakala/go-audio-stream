@@ -21,7 +21,9 @@ type compressedFramer interface {
 	NextFrame() (data []byte, dur time.Duration, ok bool)
 	Compact()
 	// SetEOF marks the stream ended so the framer delivers a final frame that
-	// has no following header to confirm it.
+	// has no following header to confirm it, and those whole frames behind a
+	// header whose own frame never arrived in full that it can tell from
+	// payload.
 	SetEOF()
 	// Finish counts a truncated final frame once, after the EOF drain.
 	Finish()
@@ -53,8 +55,8 @@ func (c *Client) readCompressed() {
 		if err != nil {
 			cause := c.classifyReadErr(err)
 			if errors.Is(cause, ErrStreamEnded) {
-				// Deliver a final frame that has no following header to confirm
-				// it, then count any truncated tail.
+				// Deliver the frames that were waiting for more bytes, then count
+				// any truncated tail.
 				c.framer.SetEOF()
 				c.drainCompressed(time.Now())
 				c.framer.Finish()

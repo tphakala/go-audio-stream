@@ -31,7 +31,8 @@ type Stream struct {
 	// A synced stream trusts a frame with no lookahead left (the stream tail).
 	synced bool
 	// ended is set at end of stream: the final frame is then delivered without a
-	// following header to confirm it.
+	// following header to confirm it, and a header whose frame is not whole no longer
+	// holds up the frames behind it.
 	ended bool
 	// gaps counts discard events (leading garbage, a false sync, a dropped
 	// multi-block frame, or a truncated final frame). It is the framer's
@@ -112,21 +113,23 @@ func (s *Stream) NextFrame() (data []byte, dur time.Duration, ok bool) {
 			return nil, 0, false
 		}
 		if i > 0 {
-			// Bytes before the header are garbage: sync is lost, so the next
-			// candidate must be reconfirmed rather than trusted on the stale flag.
+			// Bytes before the header are garbage.
 			s.discard(i)
-			s.synced = false
 			rem = s.buf[s.off:]
 		}
 		if len(rem) < h.FrameLen {
-			return nil, 0, false // wait for the whole frame
+			next := s.nextWhole(rem)
+			if next == 0 {
+				return nil, 0, false // wait for the whole frame
+			}
+			s.discard(next)
+			continue
 		}
 		if len(rem) >= h.FrameLen+adts.MinHeaderLen {
 			if !Consistent(rem[h.FrameLen:], h) {
 				// A false sync: the bytes at the next-frame offset are not a
 				// consistent ADTS header. Advance one byte and rescan.
 				s.discard(1)
-				s.synced = false
 				continue
 			}
 			s.synced = true
@@ -146,6 +149,33 @@ func (s *Stream) NextFrame() (data []byte, dur time.Duration, ok bool) {
 		}
 		s.hdr = h
 		return frame[h.HeaderLen:], frameDuration(h), true
+	}
+}
+
+// nextWhole returns where the next whole frame in rem starts, for a rem that begins
+// with a header whose frame it does not hold. It returns 0 when there is none, and
+// before the end of the stream, when the missing bytes may still arrive.
+//
+// Such a header is false, its frame was cut off, or it is the last frame of a stream
+// that ended early. In the last case what follows is payload, where a header can turn
+// up by chance. So a frame counts only when a header of the same configuration
+// follows it, or when it ends exactly at the end of the stream and has the
+// configuration of the last frame delivered.
+func (s *Stream) nextWhole(rem []byte) int {
+	if !s.ended {
+		return 0
+	}
+	for at := 1; ; at++ {
+		i, h, found := scanADTS(rem[at:])
+		if !found {
+			return 0
+		}
+		at += i
+		end := at + h.FrameLen
+		if end+adts.MinHeaderLen <= len(rem) && Consistent(rem[end:], h) ||
+			end == len(rem) && s.hdr.FrameLen > 0 && sameConfig(h, s.hdr) {
+			return at
+		}
 	}
 }
 
@@ -171,12 +201,13 @@ func (s *Stream) Compact() {
 	s.off = 0
 }
 
-// SetEOF marks the stream ended so the final frame is delivered without a
-// following header to confirm it.
+// SetEOF marks the stream ended, so that NextFrame delivers the final frame without
+// a following header to confirm it. Behind a header whose own frame never arrived in
+// full, it delivers the whole frames that nextWhole can tell from payload.
 func (s *Stream) SetEOF() { s.ended = true }
 
 // Finish counts a truncated final frame once, called after the EOF drain when
-// unconsumed bytes remain that could not form a whole frame.
+// unconsumed bytes remain that hold no whole frame.
 func (s *Stream) Finish() {
 	if len(s.buf)-s.off > 0 {
 		s.gaps++
@@ -187,9 +218,11 @@ func (s *Stream) Finish() {
 // counter.
 func (s *Stream) GapCount() uint64 { return s.gaps }
 
-// discard advances past n unusable bytes and counts one gap.
+// discard advances past n unusable bytes and counts one gap. Sync is lost with them,
+// so the next candidate must be confirmed again.
 func (s *Stream) discard(n int) {
 	s.off += n
+	s.synced = false
 	s.gaps++
 }
 
@@ -235,12 +268,14 @@ func scanADTS(rem []byte) (int, adts.Header, bool) {
 // probe (httpsource) can confirm a candidate frame the same way the framer does.
 func Consistent(next []byte, h adts.Header) bool {
 	n, err := adts.Parse(next)
-	if err != nil {
-		return false
-	}
-	return n.AudioObjectType == h.AudioObjectType &&
-		n.SampleRateIndex == h.SampleRateIndex &&
-		n.ChannelConfig == h.ChannelConfig
+	return err == nil && sameConfig(n, h)
+}
+
+// sameConfig reports whether a and b carry the same codec configuration.
+func sameConfig(a, b adts.Header) bool {
+	return a.AudioObjectType == b.AudioObjectType &&
+		a.SampleRateIndex == b.SampleRateIndex &&
+		a.ChannelConfig == b.ChannelConfig
 }
 
 // frameDuration is one AAC frame's presentation duration, 1024 samples over the

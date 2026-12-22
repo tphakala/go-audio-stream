@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -335,6 +336,90 @@ func TestMP3FramerReconfirmsAfterLostSync(t *testing.T) {
 	}
 }
 
+// A header at the end of the stream can claim more bytes than are left. When its
+// frame was cut off, the whole frames behind it are still delivered if a header behind
+// them or the end confirms them. When it is the last frame, nothing is, and it counts
+// once.
+func TestMP3Tail(t *testing.T) {
+	stream, frames := mp3Frames(4)
+	two := stream[2*mp3FrameLen:]
+	// The start of a 320 kbps frame of 1044 bytes, more than any tail here holds.
+	cut := append([]byte{0xFF, 0xFB, 0xE0, 0x00}, make([]byte, 20)...)
+	id3v1 := append([]byte("TAG"), make([]byte, 125)...)
+	// 128 kbps at 48 kHz.
+	otherRate := append([]byte{0xFF, 0xFB, 0x94, 0x00}, make([]byte, 380)...)
+	for _, tc := range []struct {
+		name  string
+		first int // whole frames ahead of the tail
+		tail  []byte
+		want  int // frames delivered from the tail
+		gaps  uint64
+	}{
+		{"cut frame, 2 frames", 2, slices.Concat(cut, two), 2, 1},
+		{"cut frame, 2 frames, ID3v1 tag", 2, slices.Concat(cut, two, id3v1), 2, 3},
+		{"cut frame, one frame at the very end", 2, slices.Concat(cut, two[:mp3FrameLen]), 1, 1},
+		{"cut frame, one frame of another rate at the very end", 2, slices.Concat(cut, otherRate), 0, 1},
+		{"cut frame, 2 frames, none before", 0, slices.Concat(cut, stream[:2*mp3FrameLen]), 2, 1},
+		{"cut frame, one frame, none before", 0, slices.Concat(cut, two[:mp3FrameLen]), 0, 1},
+		// Nothing confirms these, neither a header behind them nor the end.
+		{"cut frame, one frame, 2 bytes", 2, slices.Concat(cut, two[:mp3FrameLen+2]), 0, 1},
+		{"cut frame with a header in its payload", 2, slices.Concat(cut, two[:4], make([]byte, 500)), 0, 1},
+		{"cut frame alone", 2, cut, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &mp3Stream{}
+			s.Feed(slices.Concat(stream[:tc.first*mp3FrameLen], tc.tail))
+			s.SetEOF()
+			got := drainMP3(s)
+			s.Finish()
+			if want := frames[:tc.first+tc.want]; !slices.EqualFunc(got, want, bytes.Equal) {
+				t.Errorf("delivered %d frames, want the first %d", len(got), len(want))
+			}
+			if s.GapCount() != tc.gaps {
+				t.Errorf("GapCount = %d, want %d", s.GapCount(), tc.gaps)
+			}
+		})
+	}
+}
+
+// drainMP3 returns every frame the framer can yield now.
+func drainMP3(s *mp3Stream) [][]byte {
+	var got [][]byte
+	for {
+		frame, _, ok := s.next()
+		if !ok {
+			return got
+		}
+		got = append(got, frame)
+	}
+}
+
+// Before the end of the stream a frame that is not whole yet is waited for, also when
+// its payload looks like frames. A frame that comes with garbage ahead of it waits for
+// a header behind it.
+func TestMP3HoldsUnconfirmedFrame(t *testing.T) {
+	stream, _ := mp3Frames(2)
+	for _, tc := range []struct {
+		name string
+		next []byte
+	}{
+		{"not whole yet", append([]byte{0xFF, 0xFB, 0xE0, 0x00}, stream...)}, // 1044 bytes
+		{"behind garbage", append(make([]byte, 20), stream[:mp3FrameLen]...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &mp3Stream{}
+			s.Feed(stream)
+			if got := drainMP3(s); len(got) != 2 {
+				t.Fatalf("delivered %d frames, want 2", len(got))
+			}
+			s.Feed(tc.next)
+			if got := drainMP3(s); len(got) != 0 {
+				t.Errorf("delivered %d more frames, want 0", len(got))
+			}
+		})
+	}
+}
+
 // TestMP3AllGarbageNeverSyncs covers a stream that never contains a valid frame:
 // zero frames delivered, an orderly end, and a nonzero malformed count.
 func TestMP3AllGarbageNeverSyncs(t *testing.T) {
@@ -474,6 +559,7 @@ func TestMP3ConnLossMidStream(t *testing.T) {
 func FuzzMP3Stream(f *testing.F) {
 	seed, _ := mp3Frames(2)
 	f.Add(seed, 7)
+	f.Add(append([]byte{0xFF, 0xFB, 0xE0, 0x00}, seed...), 7) // a cut frame ahead
 	f.Add(append(id3v2Tag(20), seed...), 3)
 	f.Add([]byte("no audio here at all"), 5)
 	f.Fuzz(func(t *testing.T, data []byte, chunk int) {
