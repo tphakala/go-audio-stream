@@ -823,6 +823,27 @@ func TestOnStateGoexitBecomesFailed(t *testing.T) {
 	})
 }
 
+// TestSourceWaitGoexitBecomesFailed covers a source whose own Wait ends the
+// goroutine that calls it, each time: the supervisor still reports the failure.
+func TestSourceWaitGoexitBecomesFailed(t *testing.T) {
+	t.Parallel()
+	factory := func(context.Context) (audiostream.Source, error) { return exitingSource{newFakeSource(1)}, nil }
+	rec := &stateRecorder{}
+	s := newWithClock(Config{Factory: factory, OnState: rec.onState}, newFakeClock())
+	mustWait(t, s, audiostream.ErrCallbackExit)
+	if got, want := rec.states(), []State{StateConnecting, StateConnected, StateFailed}; !slices.Equal(got, want) {
+		t.Errorf("states = %v, want %v", got, want)
+	}
+}
+
+// exitingSource is a source whose Wait calls runtime.Goexit.
+type exitingSource struct{ *fakeSource }
+
+func (exitingSource) Wait(context.Context) error {
+	runtime.Goexit()
+	return nil
+}
+
 // TestCloseBeforeOnStateGoexitWins covers an OnState that closes the supervisor and
 // then ends its goroutine: the first cause wins, and the state agrees with it.
 func TestCloseBeforeOnStateGoexitWins(t *testing.T) {
