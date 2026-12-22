@@ -20,7 +20,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.x'
+          go-version: '1.27'
+          check-latest: true
       - name: Build
         run: go build ./...
       - name: Vet
@@ -36,7 +37,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.x'
+          go-version: '1.27'
+          check-latest: true
           cache-dependency-path: |
             go.sum
             cmd/stream-doctor/go.sum
@@ -51,11 +53,11 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.15.0
+          version: v2.16.0
       - name: golangci-lint (stream-doctor)
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.15.0
+          version: v2.16.0
           working-directory: cmd/stream-doctor
 
   doctor:
@@ -69,7 +71,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.x'
+          go-version: '1.27'
+          check-latest: true
           cache-dependency-path: cmd/stream-doctor/go.sum
       - name: Build stream-doctor
         working-directory: cmd/stream-doctor

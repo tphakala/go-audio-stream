@@ -92,7 +92,7 @@ New behaviour gets a test through the relevant seam. A bug fix gets a regression
 
 ## Commands
 
-Go 1.27 and golangci-lint v2.15.0 (pinned in `ci.yml`). Tasks are in `Taskfile.yml`.
+Go 1.27 and golangci-lint v2.16.0 (pinned in `ci.yml`). Tasks are in `Taskfile.yml`.
 
 ```
 task check        # library gate: build, vet (amd64 and arm64), lint, gofmt, race tests
@@ -104,7 +104,7 @@ task tidy         # go mod tidy and verify
 
 The library and `cmd/stream-doctor` are separate modules, so `go build ./...` at the root does not cover the CLI; use the `doctor:*` tasks or `check:all`. CI also builds and tests on `windows-latest`, so avoid Unix-only assumptions (path separators, signals, file modes) in code and tests.
 
-The project tracks the latest stable Go and tooling. When a new Go minor ships, bump `go.mod`, `cmd/stream-doctor/go.mod` and `go-version` in both workflows together; the golangci-lint version string in `ci.yml` is bumped by hand. Use current language and standard library features; do not add shims for older Go.
+The project tracks the latest stable Go and tooling. When a new Go minor ships, bump `go.mod`, `cmd/stream-doctor/go.mod` and `go-version` in both workflows together. Every `setup-go` step names the minor version only and sets `check-latest: true`, so CI and the release binaries are built with the latest patch; never pin one. The golangci-lint version string in `ci.yml` is bumped by hand. Use current language and standard library features; do not add shims for older Go.
 
 Releases are tag-driven (`v*.*.*` triggers `release.yml`, which cross-builds stream-doctor with `CGO_ENABLED=0` and the version injected through `-ldflags`, then drafts a release).
 
@@ -115,7 +115,7 @@ Releases are tag-driven (`v*.*.*` triggers `release.yml`, which cross-builds str
 - Package docs are real documentation and are kept in sync with behaviour: each source's `doc.go` states its scope, terminal causes and what is out of scope. Update it, and the README Status section, whenever scope changes. Doc claims that are false for some transport or source are defects.
 - Deliberately coarse behaviour is documented where it is implemented (Receiver Reports carry no jitter or fraction-lost, only AAC-hbr among RFC 3640 modes, AAC PTS interpolation assumes 1024 samples per frame). Do not paper over these; either fix them or keep the note accurate.
 - Comments explain why (the protocol quirk, the failure being avoided), cite the RFC or spec section where one applies, and match the surrounding density.
-- Adding a codec touches: a `Codec*` variant in `codec.go`, `PayloadKindFor` in `format.go`, SDP mapping in `rtsp/sdp/codec.go`, a depacketizer under `depacket/`, delivery in `rtsp/pipeline.go` and `udpsource` (with the frame length for `MediaGap` if it can be worked out), tests and a fuzz target, `stream-doctor` reporting, and the README coverage list.
+- Adding a codec touches: a `Codec*` variant in `codec.go`, `PayloadKindFor` in `format.go`, SDP mapping in `rtsp/sdp/codec.go`, a depacketizer under `depacket/`, delivery in `rtsp/pipeline.go` and `udpsource` (with the frame length for `MediaGap` if it can be worked out), tests and a fuzz target, `stream-doctor` reporting, the README coverage list, and the depacketizer list in the release text of `release.yml`.
 - Adding a source means implementing `audiostream.Source`, a compile-time assertion for it (see `httpsource/source_assert_test.go`), the read-idle watchdog returning `ErrReadTimeout`, credential-stripped `Info`, and a note in `supervisor` docs if it has per-session state a consumer must know about.
 - Commits follow Conventional Commits with a scope: `feat(rtsp): ...`, `fix(hlssource): ...`, `chore: ...`.
 
