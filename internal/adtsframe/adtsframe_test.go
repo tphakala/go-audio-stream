@@ -240,9 +240,12 @@ func TestReceivedAt(t *testing.T) {
 				}
 			}
 			for i, p := range tc.feeds {
-				s.FeedAt(p, time.Unix(int64(i), 0))
-				drain()
-				s.Compact()
+				// In pieces with the same time, as the packets of a TS segment come.
+				for piece := range slices.Chunk(p, 16) {
+					s.FeedAt(piece, time.Unix(int64(i), 0))
+					drain()
+					s.Compact()
+				}
 			}
 			if tc.eof {
 				s.SetEOF()
