@@ -295,6 +295,10 @@ func renderCapture(b *strings.Builder, r *Report) {
 		fmt.Fprintf(b, captureInt, "src-filtered", c.SourceFiltered)
 	}
 	fmt.Fprintf(b, captureInt, "max gap", c.MaxGap)
+	// Shown only when nonzero, like src-filtered: most sources never have one.
+	if c.MediaGaps > 0 {
+		fmt.Fprintf(b, captureStr, "media gap", mediaGapCell(&c))
+	}
 	fmt.Fprintf(b, "  %-14s%.1f kbit/s\n", "bitrate", c.Bitrate/1000)
 	if c.WireBytes > 0 {
 		fmt.Fprintf(b, "  %-14s%.1f kbit/s\n", "wire bitrate", c.WireBitrate/1000)
@@ -306,6 +310,13 @@ func renderCapture(b *strings.Builder, r *Report) {
 	if r.Kind != SourceHTTP {
 		fmt.Fprintf(b, captureStr, "sender clock", senderClockCell(&c))
 	}
+}
+
+// mediaGapCell renders the missing media time shared by both renderers:
+// "3.020s (count 2, largest 3.000s)".
+func mediaGapCell(c *CaptureStats) string {
+	return fmt.Sprintf("%.3fs (count %d, largest %.3fs)",
+		c.MediaGapTotal.Seconds(), c.MediaGaps, c.MediaGapMax.Seconds())
 }
 
 // lastFrameCell renders the last-frame value shared by both renderers:

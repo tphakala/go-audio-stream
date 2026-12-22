@@ -303,7 +303,7 @@ func TestRTSPProberOnFrameCopies(t *testing.T) {
 	p.audioTrackID.Store(1)
 
 	data := []byte{1, 2, 3}
-	p.onFrame(audiostream.Frame{TrackID: 1, Data: data, RTPTime: 42})
+	p.onFrame(audiostream.Frame{TrackID: 1, Data: data, RTPTime: 42, MediaGap: time.Second})
 	data[0] = 99 // mutate the caller's buffer after delivery
 
 	p.sink.mu.Lock()
@@ -315,6 +315,10 @@ func TestRTSPProberOnFrameCopies(t *testing.T) {
 	}
 	if got[0].Data[0] != 1 {
 		t.Errorf("stored Data[0] = %d, want 1 (mutation after delivery must not affect the copy)", got[0].Data[0])
+	}
+
+	if got[0].MediaGap != time.Second {
+		t.Errorf("stored MediaGap = %v, want 1s", got[0].MediaGap)
 	}
 
 	// A frame on a non-audio track must be ignored.
