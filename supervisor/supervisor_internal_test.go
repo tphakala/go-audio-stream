@@ -821,6 +821,28 @@ func TestOnStateGoexitBecomesFailed(t *testing.T) {
 	})
 }
 
+// TestCloseBeforeOnStateGoexitWins covers an OnState that closes the supervisor and
+// then ends its goroutine: the first cause wins, and the state agrees with it.
+func TestCloseBeforeOnStateGoexitWins(t *testing.T) {
+	t.Parallel()
+	ff := &fakeFactory{steps: []*factoryStep{{src: newFakeSource(1)}}}
+	var s *Supervisor
+	assigned := make(chan struct{})
+	s = newWithClock(Config{Factory: ff.make, OnState: func(sc StateChange) {
+		if sc.State == StateConnected {
+			<-assigned
+			_ = s.Close()
+			runtime.Goexit()
+		}
+	}}, newFakeClock())
+	close(assigned)
+
+	mustWait(t, s, audiostream.ErrClosed)
+	if s.State() != StateClosed {
+		t.Errorf("State = %v, want Closed", s.State())
+	}
+}
+
 // lingeringSource is a source whose OnFrame is still running when it is told to
 // end: its Wait returns once stopped is closed, whatever its context does.
 type lingeringSource struct {
