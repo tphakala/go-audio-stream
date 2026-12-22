@@ -364,6 +364,7 @@ func (c *Client) resolveFormat() error {
 		if err := c.resolveRTPCodec(); err != nil {
 			return err
 		}
+		c.stream.ClockRate = c.cfg.ClockRate
 		// A PCM codec (G.711, L16, G.726) delivers interleaved s16le, so its
 		// channel count must be known: it is reported in the format descriptor
 		// and sizes the sample frames L16 is cut to and MediaGap is counted in.
@@ -779,7 +780,7 @@ func (c *Client) deliverRTP(pkt rtp.Packet, up rtp.Update, now time.Time) {
 		TrackID:    0,
 		Data:       out,
 		RTPTime:    pkt.Header.Timestamp,
-		PTS:        mediatime.PTSFromSamples(c.relTicks(up.Timestamp), c.cfg.ClockRate),
+		PTS:        c.ptsOf(up.Timestamp),
 		ReceivedAt: now,
 		SeqGap:     gap,
 		MediaGap:   c.mediaGap(up.Timestamp, out),
@@ -823,16 +824,9 @@ func (c *Client) checkedGap(ts, offset uint64, samples, rate int) time.Duration 
 	return c.checked.Next(ts, offset, uint64(c.cfg.ClockRate), uint64(samples), uint64(rate))
 }
 
-// relTicks rebases an absolute unwrapped RTP timestamp to the media origin
-// (tsBase). A conformant sender keeps the timestamp monotonic with the sequence,
-// so this is a plain subtraction; the guard clamps a non-conformant sender whose
-// forward-sequence packet carries a timestamp before the origin to 0 rather than
-// letting the unsigned subtraction wrap to a nonsense PTS.
-func (c *Client) relTicks(ts uint64) uint64 {
-	if ts > c.tsBase {
-		return ts - c.tsBase
-	}
-	return 0
+// ptsOf returns the presentation time of an unwrapped RTP timestamp.
+func (c *Client) ptsOf(ts uint64) time.Duration {
+	return mediatime.PTS(ts, c.tsBase, c.cfg.ClockRate)
 }
 
 // deliverAAC depacketizes one RTP payload through the AAC-hbr depacketizer and
@@ -885,7 +879,7 @@ func (c *Client) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 			TrackID:    0,
 			Data:       aus[i],
 			RTPTime:    pkt.Header.Timestamp,
-			PTS:        mediatime.PTSFromSamples(c.relTicks(up.Timestamp+offset), c.cfg.ClockRate),
+			PTS:        c.ptsOf(up.Timestamp + offset),
 			ReceivedAt: now,
 			SeqGap:     seqGap,
 			MediaGap:   c.checkedGap(up.Timestamp, offset, c.auSamples, c.auRate),
@@ -936,7 +930,7 @@ func (c *Client) deliverFLAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 		TrackID:    0,
 		Data:       frame,
 		RTPTime:    pkt.Header.Timestamp,
-		PTS:        mediatime.PTSFromSamples(c.relTicks(up.Timestamp), c.cfg.ClockRate),
+		PTS:        c.ptsOf(up.Timestamp),
 		ReceivedAt: now,
 		SeqGap:     gap,
 		MediaGap:   c.checkedGap(up.Timestamp, 0, samples, rate),

@@ -39,9 +39,27 @@
 // Reorderer, then drains them into the same depacketize-and-deliver pipeline the
 // interleaved reader uses, so OnFrame sees no difference between the two.
 //
-// Frame.PTS is unwrapped from the RTP clock and starts at 0 with the first
-// packet (or at the origin Play's RTP-Info names), Frame.RTPTime is the
-// packet's own timestamp, and Frame.SeqGap comes from sequence-number tracking.
+// Frame.PTS is unwrapped from the RTP clock and starts at 0 with the first packet
+// (or at the origin Play's RTP-Info names), Frame.RTPTime is the packet's own
+// timestamp, and Frame.SeqGap comes from sequence-number tracking. When the
+// sender's clock steps back, PTS normally goes on from the last packet with the
+// sender's own spacing. PTS follows a small step back, which looks like jitter: up
+// to about half a second when the packets are close together, more when they are
+// far apart. A step back of more than half the 32-bit timestamp range looks like a
+// jump forward, and a new SSRC starts PTS over at 0. A silence, a loss or a bad
+// timestamp around a step, or an unusual decode order of video, can be misread,
+// and PTS can then go back or stay off for good. Over TCP, a late packet from
+// before the step can get a PTS that is ahead by the whole step. The PTS of the
+// frames after it is not affected, but MediaGap can miss a loss for about half a
+// second.
+//
+// When the sequence numbers start over together with the clock, the packets look
+// late until the numbers have passed the old highest one. Over UDP they are dropped
+// until then. Over TCP they are delivered, and PTS goes back with the clock if the
+// numbers start over at most 100 back, or a little further after a small step.
+// Numbers that start over from more than 32768 back look like a jump forward
+// instead: PTS goes on, and SeqGap reports packets that were never lost.
+//
 // Frame.MediaGap compares the RTP timestamps with the length of the frames, so
 // it is measured for L16, G.711, G.726, Opus on its 48000 Hz clock and MP3. It
 // is also measured for AAC and MP4A-LATM, when this library can read the frame

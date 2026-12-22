@@ -112,11 +112,7 @@ func (c *Client) writeAuthorizedRequest(req *Request) error {
 	if err != nil {
 		return err
 	}
-	if err := c.armWriteDeadline(c.cfg.Timeout); err != nil {
-		return err
-	}
-	_, err = c.conn.Write(raw)
-	return err
+	return c.send(raw)
 }
 
 // marshalBareRequest builds and marshals a request that deliberately bypasses

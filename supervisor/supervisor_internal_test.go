@@ -27,9 +27,12 @@ var errFlaky = errors.New("supervisor_test: flaky connection lost")
 // the StateFailed path.
 var errPermanent = errors.New("supervisor_test: permanent failure")
 
-// urlOne is the identity URL of the first fake session, reused across the
-// live/gap Stats/Info assertions.
-const urlOne = "rtsp://one/stream"
+// urlOne and urlTwo are the identity URLs of the first and second fake session,
+// reused across the live/gap Stats/Info assertions.
+const (
+	urlOne = "rtsp://one/stream"
+	urlTwo = "rtsp://two/stream"
+)
 
 // fakeSource is an rtsp-free audiostream.Source for tests. Wait either returns
 // its programmed error immediately or blocks until block is closed (or ctx
@@ -46,6 +49,7 @@ type fakeSource struct {
 	entered     chan struct{}
 	enterOnce   sync.Once
 	closeCount  atomic.Int32
+	closed      chan struct{} // closed by the first Close
 	stats       audiostream.Stats
 	info        audiostream.SourceInfo
 }
@@ -53,7 +57,7 @@ type fakeSource struct {
 var _ audiostream.Source = (*fakeSource)(nil)
 
 func newFakeSource(id int) *fakeSource {
-	return &fakeSource{id: id, entered: make(chan struct{})}
+	return &fakeSource{id: id, entered: make(chan struct{}), closed: make(chan struct{})}
 }
 
 func (f *fakeSource) Wait(ctx context.Context) error {
@@ -79,7 +83,9 @@ func (f *fakeSource) Wait(ctx context.Context) error {
 }
 
 func (f *fakeSource) Close() error {
-	f.closeCount.Add(1)
+	if f.closeCount.Add(1) == 1 {
+		close(f.closed)
+	}
 	return nil
 }
 
@@ -734,7 +740,7 @@ func TestLiveSourcePanicClosesSource(t *testing.T) {
 	s := newWithClock(Config{Factory: ff.make}, clk)
 
 	// The run goroutine must reach a terminal failure and Wait must unblock with
-	// a non-nil cause (mustWait fails on a hang, proving no goroutine leak).
+	// a non-nil cause.
 	done := make(chan error, 1)
 	go func() { done <- s.Wait(t.Context()) }()
 	select {
@@ -749,10 +755,189 @@ func TestLiveSourcePanicClosesSource(t *testing.T) {
 		t.Errorf("State = %v, want Failed", s.State())
 	}
 	// recoverRun must have Closed the live source exactly once so it does not leak.
+	// The fake clock lets the bound on that expire at once, so it can still be under way.
+	awaitClose(t, src.closed, "close of the live source")
 	if got := src.closeCount.Load(); got != 1 {
 		t.Errorf("live source Close count = %d, want 1 (recoverRun must close it)", got)
 	}
 }
+
+// brokenSource is a source that fails while it still delivers.
+type brokenSource struct {
+	lingeringSource
+	failWait   int    // how many of the next calls of Wait fail
+	fail       func() // how they do, by a panic or by runtime.Goexit
+	panicStats bool   // the next Stats panics
+	blockStats bool   // Stats takes an hour
+	onClose    func(stopped chan struct{})
+}
+
+func (b *brokenSource) Wait(ctx context.Context) error {
+	if b.failWait > 0 {
+		b.failWait--
+		b.fail()
+	}
+	return b.lingeringSource.Wait(ctx)
+}
+
+func (b *brokenSource) Stats() audiostream.Stats {
+	if b.panicStats {
+		b.panicStats = false
+		panic("brokenSource: Stats boom")
+	}
+	if b.blockStats {
+		time.Sleep(time.Hour)
+	}
+	return b.lingeringSource.Stats()
+}
+
+func (b *brokenSource) Close() error {
+	_ = b.fakeSource.Close()
+	if b.onClose != nil {
+		b.onClose(b.stopped)
+	}
+	return nil
+}
+
+// When the source itself ends the run loop, the supervisor ends once the source has
+// stopped, so that no frame comes after Wait, but it does not wait for longer than
+// stopTimeout. When Wait fails every time, nothing tells when the source has stopped,
+// and it does not wait. When OnState ends the loop, the limit is only for the stats.
+// Stats and Info are those of the last source, or zero when it did not get to report
+// them, but never those of the session before.
+func TestSourceFailureStop(t *testing.T) {
+	t.Parallel()
+	boom := func() { panic("brokenSource: Wait boom") }
+	closeBoom := func(chan struct{}) { panic("brokenSource: Close boom") }
+	closeBlocks := func(stopped chan struct{}) { <-stopped }
+	for _, tc := range []struct {
+		name      string
+		src       brokenSource
+		stopAfter time.Duration
+		want      time.Duration
+		exit      bool // OnState ends the loop, before the source is waited for
+	}{
+		{"Wait panics, the source stops", brokenSource{failWait: 1, fail: boom}, time.Second, time.Second, false},
+		{"Wait panics, the source does not stop", brokenSource{failWait: 1, fail: boom}, time.Hour, stopTimeout, false},
+		{"Wait panics every time", brokenSource{failWait: 2, fail: boom}, time.Second, 0, false},
+		{"Wait panics, Close does not return", brokenSource{failWait: 1, fail: boom, onClose: closeBlocks}, time.Hour, stopTimeout, false},
+		{"Wait and Close panic", brokenSource{failWait: 1, fail: boom, onClose: closeBoom}, time.Second, time.Second, false},
+		{"only Close panics", brokenSource{onClose: closeBoom}, time.Second, time.Second, false},
+		{"Stats panics after the session", brokenSource{panicStats: true}, time.Second, time.Second, false},
+		{"Stats panics after the session, Close does not return", brokenSource{panicStats: true, onClose: func(chan struct{}) { time.Sleep(time.Hour) }}, time.Second, time.Second + stopTimeout, false},
+		{"Wait exits, the source stops", brokenSource{failWait: 1, fail: runtime.Goexit}, time.Second, time.Second, false},
+		{"Wait exits, the source does not stop", brokenSource{failWait: 1, fail: runtime.Goexit}, time.Hour, stopTimeout, false},
+		{"Wait exits every time", brokenSource{failWait: 2, fail: runtime.Goexit}, time.Second, 0, false},
+		{"Wait exits, Close does not return", brokenSource{failWait: 1, fail: runtime.Goexit, onClose: closeBlocks}, time.Hour, stopTimeout, false},
+		{"Wait exits, Stats does not return", brokenSource{failWait: 1, fail: runtime.Goexit, blockStats: true}, time.Second, stopTimeout, false},
+		{"Wait exits every time, Stats does not return", brokenSource{failWait: 2, fail: runtime.Goexit, blockStats: true}, time.Second, stopTimeout, false},
+		{"OnState exits, the source takes long to stop", brokenSource{}, time.Hour, time.Hour, true},
+		{"OnState exits, Wait panics", brokenSource{failWait: 1, fail: boom}, time.Second, 0, true},
+		{"OnState exits, Stats does not return", brokenSource{blockStats: true}, time.Second, time.Second + stopTimeout, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				before := newFakeSource(1)
+				before.waitErr = errFlaky
+				before.info = audiostream.SourceInfo{URL: urlOne}
+				before.stats.Tracks = map[int]audiostream.TrackStats{0: {Packets: 1}}
+				src := &tc.src
+				src.lingeringSource = lingeringSource{newFakeSource(2), make(chan struct{})}
+				src.info = audiostream.SourceInfo{URL: urlTwo}
+				src.stats.Tracks = map[int]audiostream.TrackStats{0: {Packets: 2}}
+
+				var start time.Time
+				sources := []audiostream.Source{before, src}
+				var log bytes.Buffer
+				s := New(Config{Logger: slog.New(slog.NewTextHandler(&log, nil)), Factory: func(context.Context) (audiostream.Source, error) {
+					next := sources[0]
+					sources = sources[1:]
+					if next == src {
+						start = time.Now()
+						time.AfterFunc(tc.stopAfter, func() { close(src.stopped) })
+					}
+					return next, nil
+				}, OnState: func(sc StateChange) {
+					if tc.exit && sc.State == StateConnected && len(sources) == 0 {
+						runtime.Goexit()
+					}
+				}})
+				if err := s.Wait(t.Context()); err == nil {
+					t.Error("Wait = nil, want the failure as the cause")
+				}
+				if got := time.Since(start); got != tc.want {
+					t.Errorf("ended after %v, want %v", got, tc.want)
+				}
+				if s.State() != StateFailed {
+					t.Errorf("State = %v, want Failed", s.State())
+				}
+				if got := src.closeCount.Load(); got != 1 {
+					t.Errorf("Close count = %d, want 1", got)
+				}
+				wantURL, wantPackets := urlTwo, uint64(2)
+				gaveUp := tc.want >= stopTimeout && tc.want != tc.stopAfter
+				if gaveUp {
+					wantURL, wantPackets = "", 0
+				}
+				if got := strings.Contains(log.String(), "gave up on a source"); got != gaveUp {
+					t.Errorf("logged that it gave up: %t, want %t", got, gaveUp)
+				}
+				if got := s.Info().URL; got != wantURL {
+					t.Errorf("Info().URL = %q, want %q", got, wantURL)
+				}
+				if got := s.Stats().Tracks[0].Packets; got != wantPackets {
+					t.Errorf("Stats: Packets = %d, want %d", got, wantPackets)
+				}
+				// Whatever blocks for an hour has to be over, or the bubble could not end.
+				time.Sleep(3 * time.Hour)
+			})
+		})
+	}
+}
+
+// A panic of the live source's Stats or Info reaches whoever asked the supervisor for
+// them, and the supervisor goes on.
+func TestStatsPanicReachesCaller(t *testing.T) {
+	t.Parallel()
+	src := &panickingStats{lingeringSource{newFakeSource(1), make(chan struct{})}}
+	connected := make(chan struct{})
+	s := newWithClock(Config{
+		Factory: func(context.Context) (audiostream.Source, error) { return src, nil },
+		OnState: func(sc StateChange) {
+			if sc.State == StateConnected {
+				close(connected)
+			}
+		},
+	}, newFakeClock())
+	awaitClose(t, connected, "session live")
+
+	for name, call := range map[string]func(){
+		"Stats": func() { s.Stats() },
+		"Info":  func() { s.Info() },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s did not panic", name)
+				}
+			}()
+			call()
+		}()
+	}
+	if got := s.State(); got != StateConnected {
+		t.Errorf("State = %v, want Connected", got)
+	}
+	_ = s.Close()
+	close(src.stopped)
+	mustWait(t, s, audiostream.ErrClosed)
+}
+
+// panickingStats is a source whose Stats and Info panic on every call.
+type panickingStats struct{ lingeringSource }
+
+func (panickingStats) Stats() audiostream.Stats     { panic("panickingStats: Stats boom") }
+func (panickingStats) Info() audiostream.SourceInfo { panic("panickingStats: Info boom") }
 
 // TestOnStatePanicRecovered pins the emit panic-recovery branch (supervisor.go
 // emit): a panicking Config.OnState callback must be recovered and must not
@@ -796,13 +981,13 @@ func TestOnStateGoexitBecomesFailed(t *testing.T) {
 		src := lingeringSource{newFakeSource(1), make(chan struct{})}
 		src.stats.Tracks = map[int]audiostream.TrackStats{0: {Packets: 7}}
 		factory := func(context.Context) (audiostream.Source, error) { return src, nil }
-		s := newWithClock(Config{Factory: factory, OnState: func(sc StateChange) {
+		s := New(Config{Factory: factory, OnState: func(sc StateChange) {
 			if sc.State != StateConnecting {
 				runtime.Goexit()
 			}
-		}}, newFakeClock())
+		}})
 
-		synctest.Wait()
+		time.Sleep(2 * stopTimeout) // the limit for a failed source does not apply
 		select {
 		case <-s.done:
 			t.Error("the supervisor ended while its source was still running")

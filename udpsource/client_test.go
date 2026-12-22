@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -697,6 +698,31 @@ func TestRTPBackwardTimestampClampsPTS(t *testing.T) {
 	// not underflow to a nonsense (clamped-huge) value.
 	if pts := col.snapshot()[1].PTS; pts != 0 {
 		t.Errorf("backward-timestamp frame PTS = %v, want 0 (clamped, not underflowed)", pts)
+	}
+}
+
+// The clock rate from the Config must reach the tracking of the RTP clock, or a clock
+// that steps back takes PTS with it.
+func TestRTPClockStepKeepsPTSGoing(t *testing.T) {
+	t.Parallel()
+	var got []time.Duration
+	c := &Client{cfg: Config{
+		Mode: ModeRTP, PayloadType: 111, Codec: audiostream.CodecOpus{}, ClockRate: 48000,
+		OnFrame: func(f audiostream.Frame) { got = append(got, f.PTS) },
+	}}
+	if err := c.resolveFormat(); err != nil {
+		t.Fatalf("resolveFormat: %v", err)
+	}
+	const back = 15 * 48000
+	for i, ts := range []uint32{800000, 800960, 801920 - back, 802880 - back} {
+		c.processRTP(rtp.Packet{
+			Header:  rtp.Header{Version: 2, PayloadType: 111, SequenceNumber: uint16(i), Timestamp: ts, SSRC: 7},
+			Payload: []byte{0x78, 1, 2, 3},
+		}, time.Unix(1, 0))
+	}
+	const ms = time.Millisecond
+	if want := []time.Duration{0, 20 * ms, 40 * ms, 60 * ms}; !slices.Equal(got, want) {
+		t.Errorf("PTS = %v, want %v", got, want)
 	}
 }
 

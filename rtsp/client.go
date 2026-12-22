@@ -153,6 +153,9 @@ type Client struct {
 
 	// writeMu serializes every socket write.
 	writeMu sync.Mutex
+	// unsent is the rest of a message that a failed write sent only in part, see write.
+	// Guarded by writeMu.
+	unsent []byte
 
 	// pendMu guards pending, the CSeq rendezvous table.
 	pendMu  sync.Mutex
@@ -649,15 +652,49 @@ func (c *Client) commitState(method string) {
 	c.state = dest
 }
 
-// writeMessage serializes one socket write under writeMu with a Timeout-bound
-// write deadline.
+// writeMessage serializes one message under writeMu, with a Timeout-bound write
+// deadline.
 func (c *Client) writeMessage(raw []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.send(raw)
+}
+
+// send writes one message with a Timeout-bound write deadline. The caller holds
+// writeMu.
+func (c *Client) send(raw []byte) error {
 	if err := c.armWriteDeadline(c.cfg.Timeout); err != nil {
 		return err
 	}
-	_, err := c.conn.Write(raw)
+	return c.write(raw)
+}
+
+// write writes one message under the write deadline already set. The caller holds
+// writeMu and does not change raw afterwards.
+//
+// A write that times out can have sent the first part of a message. The server still
+// waits for the rest and would take the next message for it, so the rest is kept and
+// sent first. A message of which nothing was sent is dropped. This works on plain TCP
+// only: over TLS every write after one that has timed out fails.
+func (c *Client) write(raw []byte) error {
+	if err := c.writeUnsent(); err != nil {
+		return err
+	}
+	n, err := c.conn.Write(raw)
+	if err != nil && n > 0 {
+		c.unsent = raw[n:]
+	}
+	return err
+}
+
+// writeUnsent writes the rest of a half-sent message, if there is one, under the write
+// deadline already set. The caller holds writeMu.
+func (c *Client) writeUnsent() error {
+	if len(c.unsent) == 0 {
+		return nil
+	}
+	n, err := c.conn.Write(c.unsent)
+	c.unsent = c.unsent[n:]
 	return err
 }
 

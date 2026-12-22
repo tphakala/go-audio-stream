@@ -2,8 +2,8 @@
 // sources. Gap measures the media missing between the frames of an RTP stream.
 // PTSFromSamples computes presentation times: an RTP timestamp (a sample count
 // at the media clock rate) and a running PCM sample count map to one the same
-// way, through one split-seconds helper. The rtsp client still carries its own
-// equivalent copy of that arithmetic for its PTS.
+// way, through one split-seconds helper. PTS does it for a timestamp on a
+// timeline that does not begin at 0.
 package mediatime
 
 import (
@@ -33,4 +33,14 @@ func PTSFromSamples(samples uint64, clockRate int) time.Duration {
 	}
 	frac := (samples % rate) * uint64(time.Second) / rate
 	return time.Duration(sec)*time.Second + time.Duration(frac)
+}
+
+// PTS returns the presentation time of the unwrapped RTP timestamp ts on a timeline
+// that begins at origin. A timestamp before the origin (a late packet, or jitter
+// around the first one) gives 0.
+func PTS(ts, origin uint64, clockRate int) time.Duration {
+	if ts <= origin {
+		return 0
+	}
+	return PTSFromSamples(ts-origin, clockRate)
 }

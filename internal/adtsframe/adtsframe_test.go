@@ -225,6 +225,11 @@ func TestReceivedAt(t *testing.T) {
 			slices.Concat(adtsHeaderFull(aacProfile, aacSRIdx, aacChanCfg, 200, 0, false), a, b),
 			slices.Concat(a, b, a, b),
 		}, true, []int64{0, 0, 1, 1, 1, 1}},
+		// The same at the end of the stream, where no feed can show it.
+		{"whole frames behind a false sync at the end", [][]byte{
+			slices.Concat(adtsHeaderFull(aacProfile, aacSRIdx, aacChanCfg, 2000, 0, false), a, b),
+			a,
+		}, true, []int64{0, 0, 1}},
 		// Garbage follows the held frame, so it was a false sync.
 		{"a false sync held back", [][]byte{a, slices.Concat(make([]byte, adts.MinHeaderLen), b)}, true, []int64{1}},
 	} {
@@ -262,17 +267,78 @@ func TestReceivedAt(t *testing.T) {
 	}
 }
 
-func TestStreamCountsTruncatedTail(t *testing.T) {
-	f, _ := adtsFrame(1, 40) // frameLen 47
-	s := NewStream(0)
-	s.Feed(f[:20]) // header plus a partial payload, short of frameLen
-	s.SetEOF()
-	if got := drainAll(s); len(got) != 0 {
-		t.Fatalf("delivered %d AUs from a truncated frame, want 0", len(got))
+// A header at the end of the stream can claim more bytes than are left. When it is
+// false, or its frame was cut off, the whole frames behind it are still delivered if a
+// header behind them or the end confirms them.
+// When it is the last frame, nothing is, and it counts once.
+func TestStreamTail(t *testing.T) {
+	frame, _ := adtsFrame(9, 40)
+	stream, aus := adtsFrames(5, 40)
+	// Longer than any tail here, so nothing follows it that could tell more.
+	long, _ := adtsFrame(7, 2000)
+	cut := long[:100]
+	otherRate := slices.Concat(adtsHeaderFull(aacProfile, aacSRIdx+1, aacChanCfg, len(frame), 0, false), frame[adts.MinHeaderLen:])
+	for _, tc := range []struct {
+		name  string
+		first int // whole frames ahead of the tail
+		tail  []byte
+		want  [][]byte
+		gaps  uint64
+	}{
+		{"false header, 5 frames", 2, slices.Concat(cut[:adts.MinHeaderLen], stream), aus, 1},
+		{"cut frame, 5 frames, cut frame", 2, slices.Concat(cut, stream, cut), aus, 2},
+		{"cut frame, one frame at the very end", 2, slices.Concat(cut, stream[:len(frame)]), aus[:1], 1},
+		// Nothing confirms the frame, neither a header behind it nor the end.
+		{"cut frame, one frame, 3 bytes", 2, slices.Concat(cut, frame, frame[:3]), nil, 1},
+		{"cut frame with a header in its payload", 2, slices.Concat(cut, frame[:adts.MinHeaderLen], make([]byte, 60)), nil, 1},
+		{"cut frame, one frame of another rate at the very end", 2, slices.Concat(cut, otherRate), nil, 1},
+		{"cut frame alone", 0, cut, nil, 1},
+		{"cut frame, one frame, none before", 0, slices.Concat(cut, frame), nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStream(0)
+			s.Feed(slices.Concat(slices.Repeat(frame, tc.first), tc.tail))
+			s.SetEOF()
+			got := drainAll(s)
+			s.Finish()
+			if len(got) < tc.first || !slices.EqualFunc(got[tc.first:], tc.want, bytes.Equal) {
+				t.Errorf("delivered %d access units, want %d and then %d", len(got), tc.first, len(tc.want))
+			}
+			if s.GapCount() != tc.gaps {
+				t.Errorf("GapCount = %d, want %d", s.GapCount(), tc.gaps)
+			}
+		})
 	}
-	s.Finish()
-	if s.GapCount() != 1 {
-		t.Errorf("GapCount = %d, want 1 for the truncated tail", s.GapCount())
+}
+
+// Before the end of the stream a frame that is not whole yet is waited for, also when
+// its payload looks like frames.
+func TestStreamWaitsForWholeFrame(t *testing.T) {
+	payload, _ := adtsFrames(3, 40)
+	frame := slices.Concat(adtsHeaderFull(aacProfile, aacSRIdx, aacChanCfg, adts.MinHeaderLen+len(payload)+50, 0, false), payload, make([]byte, 50))
+	s := NewStream(0)
+	s.Feed(frame[:len(frame)-50])
+	if got := drainAll(s); len(got) != 0 {
+		t.Fatalf("delivered %d access units before the frame was whole, want 0", len(got))
+	}
+	s.Feed(frame[len(frame)-50:])
+	s.SetEOF()
+	if got := drainAll(s); len(got) != 1 || !bytes.Equal(got[0], frame[adts.MinHeaderLen:]) {
+		t.Errorf("delivered %d access units, want the whole one", len(got))
+	}
+}
+
+// Garbage costs the sync, so a frame that comes with it waits for a header behind it.
+func TestStreamHoldsFrameBehindGarbage(t *testing.T) {
+	stream, _ := adtsFrames(2, 40)
+	s := NewStream(0)
+	s.Feed(stream)
+	if got := drainAll(s); len(got) != 2 {
+		t.Fatalf("delivered %d access units, want 2", len(got))
+	}
+	s.Feed(slices.Concat(make([]byte, 20), stream[:len(stream)/2]))
+	if got := drainAll(s); len(got) != 0 {
+		t.Errorf("delivered %d access units behind garbage, want 0 until a header confirms it", len(got))
 	}
 }
 

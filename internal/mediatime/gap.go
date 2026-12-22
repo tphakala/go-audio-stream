@@ -38,15 +38,16 @@ type Gap struct {
 // timestamp on a clock of clock Hz, and holds samples sample frames at rate Hz.
 // It is 0 for the first frame and when clock or rate is 0.
 //
-// Frames that start more than half a second before the position can mean that the
-// sender's timeline stepped back, or that its sample clock has run ahead of its
-// RTP clock by that much, and then measuring has to restart from them. It does so
-// once a run of such frames has advanced by more than half a second and holds
-// more than half a second of media. The first half rules out a burst sent under
-// one stamp, which holds media while its stamps stand still. The second rules out
-// a few bad stamps, which can jump but hold little media. Restarting on either
-// would move the position back and turn the return to normal into a false gap. A
-// gap in the stream before the restart is not reported. Some bursts still restart
+// Frames that start more than half a second before the position can mean that one
+// stamp far ahead moved the position too far, that the sender's clock took a small
+// step back (rtp.Stream takes the larger ones out of ts), or that its sample clock
+// has run ahead of its RTP clock by that much. Measuring then has to restart from
+// them. It does so once a run of such frames has advanced by more than half a second
+// and holds more than half a second of media. The first half rules out a burst sent
+// under one stamp, which holds media while its stamps stand still. The second rules
+// out a few bad stamps, which can jump but hold little media. Restarting on either
+// would move the position back and turn the return to normal into a false gap. A gap
+// in the stream before the restart is not reported. Some bursts still restart
 // measuring by mistake, such as one of several seconds whose stamps advance, but
 // slower than its media.
 //

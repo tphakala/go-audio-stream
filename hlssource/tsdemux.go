@@ -240,9 +240,10 @@ func (d *tsDemux) drain(onAU onAUFunc) {
 	}
 }
 
-// end flushes the final buffered frame at true stream end (VOD ENDLIST fully
-// consumed, or Close), delivering a last access unit that has no following header
-// to confirm it.
+// end flushes the framer where its byte stream ends: at the end of a VOD playlist
+// and before every reset. It delivers a last access unit that has no following header
+// to confirm it, and those whole ones behind a header whose own frame is not complete
+// that can be told from payload. Close does not flush.
 func (d *tsDemux) end(onAU onAUFunc) {
 	d.framer.SetEOF()
 	d.drain(onAU)

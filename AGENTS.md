@@ -32,7 +32,7 @@ A change that violates one is wrong even if tests pass.
 2. **Depacketize, never decode.** `AudioFormat.SampleRate` and `Channels` are set only for `KindPCMS16LE`, where the library produced the PCM; for every other kind they are 0 because the advertised rate is untrustworthy (an AAC RTP clock is often 90000). `PayloadKindFor` is the single source of truth for codec to kind. Adding a codec means classifying it there.
 3. **Frame data is borrowed.** `Frame.Data` aliases library memory and is valid only for the `OnFrame` call. Never hand a consumer a slice you will reuse without saying so, and never retain one past the callback in library code.
 4. **Delivery is configured at construction.** `OnFrame` and `OnCodecUpdate` are `Config` fields, not methods on `Source`, so delivery is race-free however early the peer sends. Do not add a registration method.
-5. **Concurrency contract of `Source`.** `Close`, `Stats` and `Info` are safe from any goroutine, including from inside `OnFrame`. `Wait` must never be called from inside `OnFrame` (it deadlocks the reader it waits on). `Close` is idempotent. After `Wait` returns, `OnFrame` is never called again. A `Client` owns a socket and a goroutine and must be released with `Close`.
+5. **Concurrency contract of `Source`.** `Close`, `Stats` and `Info` are safe from any goroutine, including from inside `OnFrame`. `Wait` must never be called from inside `OnFrame` (it deadlocks the reader it waits on). `Close` is idempotent. After `Wait` returns, `OnFrame` is never called again, except by a supervised source whose `Wait` panicked or called `runtime.Goexit` and that then did not stop within 5 seconds, or whose `Wait` does so while the supervisor waits for it to stop. A `Client` owns a socket and a goroutine and must be released with `Close`.
 6. **Typed terminal causes.** `Wait` returns `audiostream.ErrClosed` after `Close`, the caller's `ctx.Err()` if it cancels first, `audiostream.ErrReadTimeout` when the read-idle watchdog expires, `audiostream.ErrCallbackExit` when a callback ended its goroutine with `runtime.Goexit`, and protocol causes as typed errors matchable with `errors.Is`/`errors.As`. The first cause wins. Redirects surface as `*audiostream.RedirectError` (matches `ErrRedirect`). Never return an opaque string error where a sentinel applies.
 7. **Parsers are total and capped.** Anything parsed from the network (SDP, RTP, RTCP, RTSP messages, interleaved framing, Transport and Session headers, WAV/ADTS/MP3/TS/fMP4 framing, m3u8) never panics, never allocates unbounded memory from a peer-controlled length, and returns a typed error on bad input. New parsers get a fuzz target and an entry in `task fuzz`.
 8. **Bounded waits.** Every wait, retry and resync loop is bounded or wakes on `Close`. Open-phase `ctx` bounds only the open (`httpsource.Open`, `udpsource.Open`, `hlssource.Open` detach the stream from it); `Close` ends the stream.
@@ -53,8 +53,8 @@ rtsp/                 RTSP client. Wire layer (message, request, transport, stat
                       is pure; session layer (client, describe, setup, play, reader, keepalive, udp,
                       udprecv, pipeline, state) owns the socket and reader goroutine
 rtsp/sdp/             SDP parser and writer (RFC 8866 subset RTSP needs)
-rtsp/rtp/             RTP/RTCP parse and marshal, Stream (sequence tracking, timestamp unwrap, SSRC
-                      re-baseline), Reorderer, NTP and SenderClock helpers
+rtsp/rtp/             RTP/RTCP parse and marshal, Stream (sequence tracking, timestamp unwrap,
+                      clock steps, SSRC re-baseline), Reorderer, NTP and SenderClock helpers
 httpsource/           HTTP progressive client; WAV, L16, MP3, ADTS AAC framers
 udpsource/            Raw UDP source (ModeRTP / ModePCM), opt-in Reorder and RTCP
 hlssource/            HLS client, playlist parser, TS and fMP4 demuxers
@@ -75,7 +75,7 @@ tools/tools.go        Anchors lint-only deps for `go mod tidy`
 testdata/fixtures/    Scrubbed, committed protocol fixtures
 ```
 
-Frame production differs by source and consumers rely on it: RTSP and `udpsource` `ModeRTP` take PTS from the unwrapped RTP clock and report `SeqGap` from sequence tracking; `httpsource` and `ModePCM` derive PTS from the delivered-sample count and report RTPTime and SeqGap as 0; `hlssource` accumulates PTS from access-unit durations and reports dropped or `EXT-X-GAP` segments as `SeqGap`. `MediaGap` is measured from RTP timestamps for the codecs whose frame length the library works out: L16, G.711, G.726, Opus and MP3, and AAC, MP4A-LATM and FLAC once the timestamps have confirmed the declared length for a second, which starts over when the length changes or a run of gaps speaks against it (`mediatime.CheckedGap`). It also comes from the declared duration of `EXT-X-GAP` segments; everywhere else it is 0. Keep that consistent when touching a source.
+Frame production differs by source and consumers rely on it: RTSP and `udpsource` `ModeRTP` take PTS from the unwrapped RTP clock, which normally goes on when the sender's clock steps back (`rtp.Stream`, whose comments give examples of when it does not), and report `SeqGap` from sequence tracking; `httpsource` and `ModePCM` derive PTS from the delivered-sample count and report RTPTime and SeqGap as 0; `hlssource` accumulates PTS from access-unit durations and reports dropped or `EXT-X-GAP` segments as `SeqGap`. `MediaGap` is measured from RTP timestamps for the codecs whose frame length the library works out: L16, G.711, G.726, Opus and MP3, and AAC, MP4A-LATM and FLAC once the timestamps have confirmed the declared length for a second, which starts over when the length changes or a run of gaps speaks against it (`mediatime.CheckedGap`). It also comes from the declared duration of `EXT-X-GAP` segments; everywhere else it is 0. Keep that consistent when touching a source.
 
 A depacketizer carries reassembly state for one RTP stream and is not safe for concurrent use. Depacketizers return raw access units and, where the config can change, the length of each; the caller (pipeline) owns clocks, ticks, PTS and `Frame` construction. Only `depacket/mp3` is given the clock and returns tick offsets.
 
@@ -135,7 +135,7 @@ Flag these, they are real defects here:
 - Retaining `Frame.Data` (or a codec slice from `OnCodecUpdate`) past the callback inside the library, or handing out a buffer that is later overwritten.
 - A terminal cause mapped to the wrong sentinel (a `Close` reported as a read timeout, a server teardown reported as `ErrClosed`), or a raw `fmt.Errorf` string where a typed error applies.
 - Credentials (URL userinfo, Authorization values, digest responses) reaching an error, log line, `SourceInfo` or `stream-doctor` output.
-- Timestamp bugs: PTS or RTP unwrap overflow, a discontinuity (SSRC change, reconnect, dropped segment) not reflected in `SeqGap`, PTS that goes backwards.
+- Timestamp bugs: PTS or RTP unwrap overflow, a discontinuity (SSRC change, reconnect, dropped segment) not reflected in `SeqGap`, PTS that goes backwards for any other reason than decode order, jitter, a late packet or a new SSRC.
 - A new allocation on the steady-state deliver path without a benchmark justifying it.
 - A new wire parser without a fuzz target, or a test that cannot fail on the behaviour it names.
 - Windows-hostile code or tests, or 64-bit-only assumptions that break 32-bit targets.

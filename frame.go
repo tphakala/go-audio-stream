@@ -19,8 +19,11 @@ type Frame struct {
 	// Report.
 	RTPTime uint32
 	// PTS is the presentation time relative to the first received
-	// frame of the track, computed from the unwrapped RTP timestamp
-	// and the track clock rate.
+	// frame of the track. For an RTP source it is computed from the
+	// unwrapped RTP timestamp and the track clock rate. It normally goes
+	// on when the sender's clock steps back, follows a small step back as
+	// jitter, and starts over at 0 with a new SSRC. The package
+	// documentation of the RTP sources says more.
 	PTS time.Duration
 	// ReceivedAt is the local receive time of the completing packet.
 	ReceivedAt time.Time
