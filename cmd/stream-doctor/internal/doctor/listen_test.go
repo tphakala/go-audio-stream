@@ -368,6 +368,34 @@ func TestWriteWAVAACSkipsCorruptUnits(t *testing.T) {
 	}
 }
 
+// The bext chunk and the reported start name the WAV's first sample, so units the
+// decoder rejects before it must move the start along.
+func TestWriteWAVAACCorruptStartKeepsClock(t *testing.T) {
+	t.Parallel()
+	frames, asc := aacListenFrames(t, 48000, 1, 5)
+	track := rtsp.Track{Codec: audiostream.CodecAAC{AudioSpecificConfig: asc}}
+	// A capture does not have to start at PTS 0.
+	for i := range frames {
+		frames[i].PTS += time.Second
+	}
+	start := time.Date(2026, 8, 4, 9, 12, 0, 0, time.UTC)
+
+	var want, got bytes.Buffer
+	wantRes, err := writeWAV(&want, track, frames[2:], start.Add(frames[2].PTS-frames[0].PTS))
+	if err != nil {
+		t.Fatalf("writeWAV: %v", err)
+	}
+	frames[0].Data = bytes.Repeat([]byte{0xde, 0xad}, 200)
+	frames[1].Data = frames[0].Data
+	gotRes, err := writeWAV(&got, track, frames, start)
+	if err != nil {
+		t.Fatalf("writeWAV with corrupt units: %v", err)
+	}
+	if gotRes != wantRes || !bytes.Equal(got.Bytes(), want.Bytes()) {
+		t.Errorf("result = %+v, want %+v and the same bytes, bext chunk included", gotRes, wantRes)
+	}
+}
+
 // A capture in which nothing decodes must be reported as Skipped, never as a
 // successfully written, empty WAV.
 func TestWriteWAVAllCorrupt(t *testing.T) {

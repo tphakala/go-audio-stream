@@ -216,11 +216,7 @@ func decodeAACAccessUnits(w io.Writer, frames []CapturedFrame, senderStart time.
 	}
 	rate, channels := dec.SampleRate(), dec.Channels()
 
-	enc, err := wavpcm.NewEncoder(w, wavpcm.Config{SampleRate: rate, BitDepth: 16, Channels: channels, Format: wav.SampleFormatPCM, Bext: buildBext(senderStart, rate)})
-	if err != nil {
-		return ListenResult{}, err
-	}
-
+	var enc *wavpcm.Encoder // opened at the first unit that decodes
 	var pcm []byte
 	var totalSamples int
 	var rejected string // the decoder's reason for the last unit it refused
@@ -230,17 +226,28 @@ func decodeAACAccessUnits(w io.Writer, frames []CapturedFrame, senderStart time.
 			rejected = decErr.Error()
 			continue
 		}
+		if enc == nil {
+			// The bext chunk dates the WAV's first sample, which belongs to this
+			// unit and not to the rejected ones before it.
+			if !senderStart.IsZero() {
+				senderStart = senderStart.Add(frames[i].PTS - frames[0].PTS)
+			}
+			enc, err = wavpcm.NewEncoder(w, wavpcm.Config{SampleRate: rate, BitDepth: 16, Channels: channels, Format: wav.SampleFormatPCM, Bext: buildBext(senderStart, rate)})
+			if err != nil {
+				return ListenResult{}, err
+			}
+		}
 		if _, werr := enc.Write(out); werr != nil {
 			return ListenResult{}, werr
 		}
 		pcm = out
 		totalSamples += n
 	}
+	if enc == nil {
+		return ListenResult{Skipped: true, SkipReason: reasonPrefix + ": no access units decoded: " + rejected}, nil
+	}
 	if err := enc.Close(); err != nil {
 		return ListenResult{}, err
-	}
-	if totalSamples == 0 {
-		return ListenResult{Skipped: true, SkipReason: reasonPrefix + ": no access units decoded: " + rejected}, nil
 	}
 
 	return ListenResult{
