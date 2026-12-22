@@ -52,6 +52,10 @@ func NewStream(sizeHint int) *Stream {
 	return &Stream{buf: make([]byte, 0, sizeHint)}
 }
 
+// Reset returns the Stream to its initial state. It keeps the buffer, which ends
+// the validity of every slice NextFrame returned.
+func (s *Stream) Reset() { *s = Stream{buf: s.buf[:0]} }
+
 // Feed appends freshly read bytes to the buffer.
 func (s *Stream) Feed(p []byte) { s.buf = append(s.buf, p...) }
 

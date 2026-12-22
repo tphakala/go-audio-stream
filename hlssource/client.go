@@ -684,11 +684,8 @@ func (c *Client) processNewSegments() bool {
 // breakDomain ends the demuxer's continuity domain just before a loss is recorded.
 // The demuxer may still hold a frame back, waiting for a header to confirm it, and
 // that frame comes from before the loss: flushed later, it would carry the loss and
-// be timed after it. A loss that directly follows another finds nothing to flush.
+// be timed after it.
 func (c *Client) breakDomain() {
-	if c.pendingDisc {
-		return
-	}
 	now := time.Now()
 	c.demux.resetDomain(func(au []byte, dur time.Duration) { c.deliverAU(au, dur, now) })
 	c.syncMalformed()

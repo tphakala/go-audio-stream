@@ -207,10 +207,22 @@ func TestTSDemuxGapCountAccumulatesAcrossReset(t *testing.T) {
 	if afterFirst == 0 {
 		t.Fatal("gapCount = 0 after leading garbage, want > 0")
 	}
-	// A discontinuity replaces the framer; the prior count must not be lost.
+	// A discontinuity clears the framer; the prior count must not be lost.
 	_ = collectAUs(t, d, seg2, true)
 	if d.gapCount() < afterFirst {
 		t.Errorf("gapCount = %d after reset, want >= %d (accumulated)", d.gapCount(), afterFirst)
+	}
+}
+
+// Every loss resets the demuxer, and a playlist can list MaxSegmentsPerPlaylist gap
+// segments in a row without a single fetch, so a reset must not allocate.
+func TestTSDemuxResetAllocatesNothing(t *testing.T) {
+	d := newTSDemux()
+	allocs := testing.AllocsPerRun(100, func() {
+		d.resetDomain(func([]byte, time.Duration) { t.Error("an empty demuxer delivered a frame") })
+	})
+	if allocs != 0 {
+		t.Errorf("a reset allocates %v times, want 0", allocs)
 	}
 }
 

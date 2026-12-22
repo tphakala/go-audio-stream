@@ -281,6 +281,7 @@ func TestExtXGapAdvancesAndSignalsLoss(t *testing.T) {
 		{uri: segRel0, duration: 1.0},
 		{uri: segRel1, duration: 1.0, discontinuity: true},
 		{uri: "gap.ts", duration: 1.0, gap: true},
+		{uri: "gap2.ts", duration: 0.5, gap: true},
 		{uri: "s2.ts", duration: 1.0},
 	})
 	h := &hlsServer{segments: segs, playlist: func(int) (string, int) { return body, http.StatusOK }}
@@ -297,15 +298,15 @@ func TestExtXGapAdvancesAndSignalsLoss(t *testing.T) {
 	if want := firstAfterGap + len(au2); col.count() != want {
 		t.Fatalf("delivered %d AUs, want %d (gap not fetched)", col.count(), want)
 	}
-	// The first frame after the gap carries it, and no other: one lost segment in
-	// SeqGap and its declared second in MediaGap. The clock must agree, so PTS steps
+	// The first frame after the two gaps carries both, and no other: two lost segments
+	// in SeqGap and their declared 1.5 s in MediaGap. The clock must agree, so PTS steps
 	// by the frame duration plus whatever MediaGap reports.
 	frameDur := col.frames[1].PTS
 	for i, f := range col.frames {
 		var want time.Duration
 		wantSeqGap := 0
 		if i == firstAfterGap {
-			want, wantSeqGap = time.Second, 1
+			want, wantSeqGap = 1500*time.Millisecond, 2
 		}
 		if f.MediaGap != want || f.SeqGap != wantSeqGap {
 			t.Errorf("frame %d MediaGap = %v, SeqGap = %d, want %v and %d", i, f.MediaGap, f.SeqGap, want, wantSeqGap)
@@ -320,8 +321,7 @@ func TestExtXGapAdvancesAndSignalsLoss(t *testing.T) {
 // and no segment of it needs a fetch.
 func TestExtXGapDurationsSaturate(t *testing.T) {
 	col := &collector{}
-	// pendingDisc as after an earlier gap, so that no demuxer is needed.
-	c := &Client{cfg: Config{OnFrame: col.onFrame}, pendingDisc: true}
+	c := &Client{cfg: Config{OnFrame: col.onFrame}, demux: &fmp4Demux{}}
 	const frameDur = 20 * time.Millisecond
 	for range 2 {
 		for range 200_000 {
