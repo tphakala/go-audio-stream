@@ -1,7 +1,9 @@
 package rtsp
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
 )
@@ -255,5 +257,19 @@ func TestActiveTrackForeignPayloadTypeNotUsable(t *testing.T) {
 	}
 	if got := match.packets.Load(); got != 1 {
 		t.Errorf("packets = %d, want 1 (the declared payload type is delivered)", got)
+	}
+}
+
+// The watchdog's deadline must carry a monotonic reading. Without one the
+// runtime compares it with the wall clock, and a clock step (NTP setting the time
+// of a board without an RTC) ends a live session or hides a dead one.
+func TestReadDeadlineIsMonotonic(t *testing.T) {
+	conn := newScriptedConn(nil)
+	c := newClient(&Config{ReadIdle: time.Second}, conn, &target{})
+	c.playing.Store(true)
+	c.armReadDeadline()
+	// time.Time exposes its monotonic reading only through String.
+	if got := conn.readDeadline.String(); !strings.Contains(got, " m=") {
+		t.Errorf("read deadline %q has no monotonic reading", got)
 	}
 }

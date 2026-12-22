@@ -99,7 +99,8 @@ type Config struct {
 	// within ReadIdle ends Wait with audiostream.ErrReadTimeout. Zero or
 	// negative disables it. Any read counts, including one this source then
 	// drops for a nil OnFrame: the watchdog answers "is the peer still sending",
-	// not "is the audio still usable".
+	// not "is the audio still usable". Time spent inside OnFrame does not count as
+	// silence, and a step of the system clock does not matter.
 	ReadIdle time.Duration
 	// TLSConfig is used for https. Nil means verified TLS with the URL host as
 	// the server name, unless InsecureTLS is set. A non-nil config is cloned; an

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
+	"github.com/tphakala/go-audio-stream/internal/idle"
 )
 
 // Client is a single HLS audio source. Open fetches the playlist, resolves a
@@ -87,10 +88,13 @@ type Client struct {
 	baseCtx context.Context
 	cancel  context.CancelFunc
 
-	// lastReadAt is the watchdog clock (UnixNano): the reader stamps it on every
-	// successful playlist or segment body read and the watchdog derives its
-	// deadline from it.
+	// lastReadAt is the wall-clock time (UnixNano) of the last successful
+	// playlist, initialization-segment or segment body read, for Stats.
 	lastReadAt atomic.Int64
+	// idle is the watchdog clock: the reader restarts it on each of those reads
+	// and suspends it around the callbacks, and the watchdog derives its deadline
+	// from it.
+	idle idle.Clock
 
 	closeOnce sync.Once
 	closing   chan struct{}
@@ -202,6 +206,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	c.lastReadAt.Store(time.Now().UnixNano())
+	c.idle.Start()
 	if cfg.ReadIdle > 0 {
 		c.wg.Add(1)
 		go c.watchdog()
@@ -834,6 +839,8 @@ func (c *Client) reinitFMP4(initURI string) error {
 		c.cfg.Logger.Info("hlssource: initialization segment changed; audio configuration updated",
 			"url", c.url, "asc", hex.EncodeToString(asc))
 	}
+	c.idle.Handling() // both as in deliverAU
+	defer c.idle.Waiting()
 	c.cfg.OnCodecUpdate(audiostream.CodecUpdate{
 		TrackID: 0,
 		Codec:   audiostream.CodecAAC{AudioSpecificConfig: bytes.Clone(asc)},
@@ -871,6 +878,14 @@ func (c *Client) deliverAU(data []byte, dur time.Duration, now time.Time) {
 	if c.cfg.OnFrame == nil {
 		return
 	}
+	// The watchdog runs on its own goroutine, so without this it would take a
+	// callback longer than ReadIdle for a silent peer. One segment read is
+	// followed by all of its frames, so a consumer that plays them in real time
+	// spends most of the session here. The wait resumes in a defer because a
+	// callback can end this goroutine (runtime.Goexit), and then only the watchdog
+	// is left to end the source.
+	c.idle.Handling()
+	defer c.idle.Waiting()
 	c.cfg.OnFrame(audiostream.Frame{
 		TrackID:    0,
 		Data:       data,
@@ -916,8 +931,11 @@ func (c *Client) reloadWait(delivered bool) bool {
 func (c *Client) reqBaseCtx() context.Context { return c.baseCtx }
 
 // stampRead records a successful playlist, initialization-segment, or segment
-// body read for the watchdog.
-func (c *Client) stampRead() { c.lastReadAt.Store(time.Now().UnixNano()) }
+// body read, for Stats and the watchdog.
+func (c *Client) stampRead() {
+	c.lastReadAt.Store(time.Now().UnixNano())
+	c.idle.Waiting()
+}
 
 // syncMalformed publishes the demuxer's running framer-discard count as the
 // source's malformed counter, mirroring how httpsource surfaces GapCount. The
@@ -953,25 +971,12 @@ func (c *Client) teardown() {
 }
 
 // watchdog ends the stream with audiostream.ErrReadTimeout when no successful
-// playlist or segment read arrives within Config.ReadIdle. It re-arms from its
-// own goroutine, so a healthy stream is never spuriously killed, and exits on
+// playlist or segment read arrives within Config.ReadIdle of waiting for one.
+// Time spent inside a callback does not count (see deliverAU). It exits on
 // closing.
 func (c *Client) watchdog() {
 	defer c.wg.Done()
-	timer := time.NewTimer(c.cfg.ReadIdle)
-	defer timer.Stop()
-	for {
-		select {
-		case <-c.closing:
-			return
-		case <-timer.C:
-			deadline := time.Unix(0, c.lastReadAt.Load()).Add(c.cfg.ReadIdle)
-			if rem := time.Until(deadline); rem > 0 {
-				timer.Reset(rem)
-				continue
-			}
-			c.initiateShutdown(audiostream.ErrReadTimeout)
-			return
-		}
+	if c.idle.Expired(c.cfg.ReadIdle, c.closing) {
+		c.initiateShutdown(audiostream.ErrReadTimeout)
 	}
 }

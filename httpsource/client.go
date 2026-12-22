@@ -14,6 +14,7 @@ import (
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
+	"github.com/tphakala/go-audio-stream/internal/idle"
 	"github.com/tphakala/go-audio-stream/internal/mediatime"
 )
 
@@ -86,11 +87,12 @@ type Client struct {
 	// malformed/short-stream behavior.
 	openReadClassifier func(error) error
 
-	// lastReadAt is the watchdog clock (UnixNano): the reader stamps it on every
-	// read and the watchdog reads it to derive its deadline. Open stamps it once
-	// before spawning the watchdog so the first timer tick does not evaluate a
-	// 1970 deadline and kill a healthy stream.
+	// lastReadAt is the wall-clock time (UnixNano) of the last body read, for
+	// Stats. Open stamps it once.
 	lastReadAt atomic.Int64
+	// idle is the watchdog clock: the reader restarts it on every read and
+	// suspends it around OnFrame, and the watchdog derives its deadline from it.
+	idle idle.Clock
 
 	closeOnce sync.Once
 	closing   chan struct{}
@@ -269,9 +271,10 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	openFinished = true
 	openMu.Unlock()
 
-	// Stamp the watchdog clock before spawning the watchdog, so its first tick
+	// Start the watchdog clock before spawning the watchdog, so its first tick
 	// measures from now rather than from the zero time.
 	c.lastReadAt.Store(time.Now().UnixNano())
+	c.idle.Start()
 	if cfg.ReadIdle > 0 {
 		c.wg.Add(1)
 		go c.watchdog()
@@ -617,12 +620,18 @@ func (c *Client) readLoop() {
 	}
 }
 
-// absorb stamps the watchdog clock, charges the read against a bounded budget,
-// delivers the whole-frame prefix of the accumulated bytes, compacts the
-// sub-frame remainder to the front of rbuf, and returns the new fill.
+// stampRead records a body read that returned data, for Stats and the watchdog.
+func (c *Client) stampRead(now time.Time) {
+	c.lastReadAt.Store(now.UnixNano())
+	c.idle.Waiting()
+}
+
+// absorb stamps the read, charges it against a bounded budget, delivers the
+// whole-frame prefix of the accumulated bytes, compacts the sub-frame remainder
+// to the front of rbuf, and returns the new fill.
 func (c *Client) absorb(fill, n int) int {
 	now := time.Now()
-	c.lastReadAt.Store(now.UnixNano())
+	c.stampRead(now)
 	if c.bounded {
 		c.remaining -= int64(n)
 	}
@@ -677,6 +686,12 @@ func (c *Client) emitFrame(data []byte, pts time.Duration, now time.Time) {
 	if c.cfg.OnFrame == nil {
 		return
 	}
+	// The watchdog runs on its own goroutine, so without this it would take a
+	// callback longer than ReadIdle for a silent peer. The wait resumes in a defer
+	// because a callback can end this goroutine (runtime.Goexit), and then only
+	// the watchdog is left to end the source.
+	c.idle.Handling()
+	defer c.idle.Waiting()
 	c.cfg.OnFrame(audiostream.Frame{
 		TrackID:    0,
 		Data:       data,
@@ -744,28 +759,10 @@ func (c *Client) teardown() {
 }
 
 // watchdog ends the stream with audiostream.ErrReadTimeout when no body byte
-// arrives within Config.ReadIdle. It arms a timer for the window; on each fire
-// it recomputes the remaining time from the last read and re-arms if the stream
-// spoke since the timer was set, else it funnels the timeout. It re-arms only
-// from its own goroutine after draining the timer channel, so there is no
-// Timer.Reset race and a healthy stream is never spuriously killed. It exits on
-// closing.
+// arrives within Config.ReadIdle of waiting for one. It exits on closing.
 func (c *Client) watchdog() {
 	defer c.wg.Done()
-	timer := time.NewTimer(c.cfg.ReadIdle)
-	defer timer.Stop()
-	for {
-		select {
-		case <-c.closing:
-			return
-		case <-timer.C:
-			deadline := time.Unix(0, c.lastReadAt.Load()).Add(c.cfg.ReadIdle)
-			if rem := time.Until(deadline); rem > 0 {
-				timer.Reset(rem)
-				continue
-			}
-			c.initiateShutdown(audiostream.ErrReadTimeout)
-			return
-		}
+	if c.idle.Expired(c.cfg.ReadIdle, c.closing) {
+		c.initiateShutdown(audiostream.ErrReadTimeout)
 	}
 }

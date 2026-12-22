@@ -1,0 +1,92 @@
+package idle
+
+import (
+	"math"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const window = 20 * time.Second
+		var c Clock
+		check := func(when string, want time.Duration) {
+			t.Helper()
+			if got := time.Until(c.Deadline(window)); got != want {
+				t.Errorf("%s: deadline in %v, want %v", when, got, want)
+			}
+		}
+
+		time.Sleep(time.Second)
+		c.Start()
+		check("at the start", window)
+		time.Sleep(5 * time.Second)
+		check("5 s into the wait", 15*time.Second)
+		c.Waiting()
+		check("after input", window)
+
+		c.Handling()
+		time.Sleep(50 * time.Second)
+		check("50 s into handling", window)
+		c.Waiting()
+		time.Sleep(25 * time.Second)
+		check("25 s into the next wait", -5*time.Second)
+	})
+}
+
+// A deadline without a monotonic reading would move with the wall clock.
+func TestDeadlineIsMonotonic(t *testing.T) {
+	var c Clock
+	c.Start()
+	waiting := c.Deadline(time.Second)
+	c.Handling()
+	handling := c.Deadline(time.Second)
+	for _, d := range []time.Time{waiting, handling} {
+		// time.Time exposes its monotonic reading only through String.
+		if s := d.String(); !strings.Contains(s, " m=") {
+			t.Errorf("deadline %q has no monotonic reading", s)
+		}
+	}
+}
+
+// Edges a window can reach: the largest one, which callers use for "never", one
+// that is partly over when the watchdog starts, and one so short that it passes
+// between two instructions.
+func TestEdgeWindows(t *testing.T) {
+	t.Run("largest", func(t *testing.T) {
+		var c Clock
+		c.Start()
+		time.Sleep(time.Millisecond)
+		c.Waiting()
+		if d := c.Deadline(math.MaxInt64); time.Until(d) <= 0 {
+			t.Errorf("deadline %v is in the past", d)
+		}
+	})
+	t.Run("partly over", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const window = 20 * time.Second
+			var c Clock
+			c.Start()
+			start := time.Now()
+			time.Sleep(15 * time.Second)
+			if !c.Expired(window, nil) {
+				t.Error("Expired = false, want true")
+			}
+			if got := time.Since(start); got != window {
+				t.Errorf("the wait expired after %v, want %v", got, window)
+			}
+		})
+	})
+	t.Run("shortest while handling", func(t *testing.T) {
+		var c Clock
+		c.Start()
+		c.Handling()
+		stop := make(chan struct{})
+		time.AfterFunc(10*time.Millisecond, func() { close(stop) })
+		if c.Expired(1, stop) {
+			t.Error("a wait expired while none was running")
+		}
+	})
+}

@@ -38,12 +38,12 @@ func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 	var released []rtp.Released
 	var lastSSRC uint32
 	var haveSSRC bool
+	// idleSince is when the current wait for the peer began: the start, or the
+	// moment the last datagram from the peer had been handled.
+	idleSince := time.Now()
 
 	for {
-		// Anchor the watchdog to this track's last accepted-from-peer datagram,
-		// so foreign or malformed traffic that ReadFromUDP returns but the loop
-		// drops cannot refresh it.
-		if !c.armMediaReadDeadline(m.rtpConn, true, tr.lastFrameUnixNano.Load()) {
+		if !c.armMediaReadDeadline(m.rtpConn, true, idleSince) {
 			return // shutdown has begun.
 		}
 		n, addr, err := m.rtpConn.ReadFromUDP(buf)
@@ -65,10 +65,8 @@ func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 		now := time.Now()
 		// Wire and liveness evidence for every datagram, stamped before the
 		// Reorderer so a datagram that is later dropped, held, or rejected still
-		// counts as bandwidth and as proof the track is producing. c.lastFrameAt
-		// feeds the control connection's read-idle watchdog, which sees no media
-		// of its own in UDP mode.
-		c.lastFrameAt.Store(now.UnixNano())
+		// counts as bandwidth and as proof the track is producing.
+		idleSince = now
 		tr.lastFrameUnixNano.Store(now.UnixNano())
 		tr.wireBytes.Add(uint64(n))
 
@@ -117,6 +115,9 @@ func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 			tr.reorderDrops.Add(lateAfter - lateBefore)
 		}
 		c.drainReleased(tr, released, now)
+		// The drain ran the consumer's callback, which may have taken longer than
+		// ReadIdle. That time is not the peer's silence, so the wait starts over.
+		idleSince = time.Now()
 	}
 }
 
@@ -152,8 +153,8 @@ func (c *Client) runRTCPReceiver(tr *track, m *mediaSockets) {
 
 	buf := make([]byte, maxDatagramSize)
 	for {
-		// RTCP is unwatched (watch false), so the anchor is unused; pass 0.
-		if !c.armMediaReadDeadline(m.rtcpConn, false, 0) {
+		// RTCP is unwatched (watch false), so idleSince is unused.
+		if !c.armMediaReadDeadline(m.rtcpConn, false, time.Time{}) {
 			return // shutdown has begun.
 		}
 		n, addr, err := m.rtcpConn.ReadFromUDP(buf)
@@ -195,10 +196,11 @@ func (c *Client) runDiscardReceiver(tr *track, conn *net.UDPConn, peerIP net.IP,
 	defer c.recoverReceiver()
 
 	buf := make([]byte, maxDatagramSize)
+	// As in runRTPReceiver, without a callback to exclude.
+	idleSince := time.Now()
 	for {
-		// The RTP socket (watch true) anchors to accepted media; the RTCP socket
-		// is unwatched and ignores the anchor.
-		if !c.armMediaReadDeadline(conn, !isRTCP, tr.lastFrameUnixNano.Load()) {
+		// The RTCP socket is unwatched and ignores idleSince.
+		if !c.armMediaReadDeadline(conn, !isRTCP, idleSince) {
 			return // shutdown has begun.
 		}
 		n, addr, err := conn.ReadFromUDP(buf)
@@ -224,9 +226,8 @@ func (c *Client) runDiscardReceiver(tr *track, conn *net.UDPConn, peerIP net.IP,
 			// is not processed, exactly as the TCP discard path leaves it.
 			continue
 		}
-		now := time.Now()
-		c.lastFrameAt.Store(now.UnixNano())
-		tr.lastFrameUnixNano.Store(now.UnixNano())
+		idleSince = time.Now()
+		tr.lastFrameUnixNano.Store(idleSince.UnixNano())
 		tr.wireBytes.Add(uint64(n))
 		// Shape-gated so a peer cannot inflate the packet count with garbage on
 		// a discarded channel; no parse, matching the TCP discard branch.
@@ -256,20 +257,15 @@ func fromPeer(addr *net.UDPAddr, peerIP net.IP) bool {
 // with the read: false once shutdown has begun, when it installs an immediate
 // deadline so a parked read returns at once. When watch is set (any RTP socket,
 // including a discard track's) and the session is playing with ReadIdle > 0, it
-// arms the read-idle watchdog at anchorUnixNano+ReadIdle; the RTCP sockets pass
+// arms the read-idle watchdog at idleSince+ReadIdle; the RTCP sockets pass
 // watch false, since RTCP is sparse and a watchdog there would fire on a healthy
 // stream.
 //
-// anchorUnixNano is the wall-clock time (UnixNano) of the last datagram this
-// socket accepted from the negotiated peer (tr.lastFrameUnixNano), NOT the
-// current time. Anchoring the deadline to accepted media, exactly as the
-// control connection's armReadDeadline anchors to c.lastFrameAt, means a
-// foreign-source or malformed datagram (which ReadFromUDP still returns, then
-// the receiver drops) cannot refresh the watchdog: an off-path attacker who
-// learns the client_port cannot hold a dead session open by sending one
-// datagram per ReadIdle. The caller seeds tr.lastFrameUnixNano before the first
-// read (see startUDPReceivers), so the first armed deadline is not a 1970 time.
-func (c *Client) armMediaReadDeadline(conn *net.UDPConn, watch bool, anchorUnixNano int64) bool {
+// idleSince is when the receiver began to wait for the negotiated peer, NOT the
+// current time, so a foreign datagram that the receiver drops cannot hold a dead
+// session open. It must come from time.Now, whose monotonic reading keeps a
+// wall-clock step from moving the deadline.
+func (c *Client) armMediaReadDeadline(conn *net.UDPConn, watch bool, idleSince time.Time) bool {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
 	if c.shuttingDown {
@@ -278,7 +274,7 @@ func (c *Client) armMediaReadDeadline(conn *net.UDPConn, watch bool, anchorUnixN
 	}
 	var deadline time.Time
 	if watch && c.playing.Load() && c.cfg.ReadIdle > 0 {
-		deadline = time.Unix(0, anchorUnixNano).Add(c.cfg.ReadIdle)
+		deadline = idleSince.Add(c.cfg.ReadIdle)
 	}
 	_ = conn.SetReadDeadline(deadline)
 	return true

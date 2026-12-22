@@ -218,12 +218,27 @@ func (c *Client) gateResyncFrame() resyncVerdict {
 // stepInterleaved parses and dispatches one interleaved frame. The frame
 // payload aliases rbuf, so handleInterleaved must consume it before the next
 // read. It reports handleInterleaved's usable verdict.
+//
+// The watchdog clock restarts after EVERY interleaved frame, whatever
+// handleInterleaved decided to do with it. audiostream.ErrReadTimeout means the
+// peer went quiet, so any frame is evidence it did not: a camera streaming on a
+// channel this client never bound is alive and misbehaving, not dead. A caller
+// that needs "no audio for N seconds" has OnFrame to measure it with. A stream
+// that produces frames but never a usable packet is bounded instead by the
+// resync budget, through the usable verdict.
+//
+// It restarts only once the frame is handled, because handling runs the
+// consumer's callbacks. Counted from the frame's arrival, a callback longer than
+// ReadIdle would leave the next read with an expired deadline, and Go fails such
+// a read even when the peer's data is already waiting.
 func (c *Client) stepInterleaved(buf []byte) (n int, usable bool, err error) {
 	f, n, err := ParseInterleaved(buf)
 	if err != nil {
 		return 0, false, err
 	}
-	return n, c.handleInterleaved(f), nil
+	usable = c.handleInterleaved(f)
+	c.idle.Waiting()
+	return n, usable, nil
 }
 
 // stepResponse parses one response and routes it to its pending caller.
@@ -273,22 +288,12 @@ func (c *Client) resyncOne() bool {
 // per-packet parsing; a malformed RTP packet is counted and skipped without
 // ending the session.
 //
-// The watchdog clock is stamped for EVERY interleaved frame, before routing and
-// whatever this function then decides to do with it. audiostream.ErrReadTimeout
-// means the peer went quiet, so any frame is evidence it did not: a camera
-// streaming on a channel this client never bound is alive and misbehaving, not
-// dead. A caller that needs "no audio for N seconds" has OnFrame to measure it
-// with. A stream that produces frames but never a usable packet is bounded
-// instead by the resync budget, through the usable verdict returned here.
-//
 // isRTCP is tested before tr.discard so the RTP-channel counters mean the same
 // thing for both track types (frames on the track's RTP channel only). An
 // active track's RTCP has always gone to handleRTCP; a discard track's RTCP now
 // does too, rather than being miscounted as media on the discard branch.
 func (c *Client) handleInterleaved(f InterleavedFrame) bool {
 	now := time.Now()
-	c.lastFrameAt.Store(now.UnixNano())
-
 	bind, ok := c.channels.Load().lookup(f.Channel)
 	if !ok {
 		return false // unknown or not-yet-published channel.
@@ -361,11 +366,11 @@ func (c *Client) handleInterleaved(f InterleavedFrame) bool {
 // dropped before Observe, true once the packet was delivered. runRTPReceiver
 // discards the verdict, since UDP has no interleaved-framing resync budget.
 //
-// The wire-level liveness stamps (c.lastFrameAt, tr.lastFrameUnixNano,
-// tr.wireBytes) are NOT done here: they must count every frame or datagram that
-// arrives on the wire, whereas process runs only on packets the caller admits
-// (over UDP, only the ones the Reorderer releases). Each caller stamps them
-// itself before calling process.
+// The wire-level stamps (tr.lastFrameUnixNano, tr.wireBytes) are NOT done here:
+// they must count every frame or datagram that arrives on the wire, whereas
+// process runs only on packets the caller admits (over UDP, only the ones the
+// Reorderer releases). Each caller stamps them itself before calling process,
+// and restarts its read-idle watchdog after it.
 func (c *Client) process(tr *track, pkt rtp.Packet, now time.Time) bool {
 	if !tr.acceptPayloadType(pkt.Header.PayloadType, c.cfg.Logger) {
 		// A second format multiplexed onto this track's RTP channel (a
@@ -574,9 +579,10 @@ func (c *Client) fill() error {
 // armReadDeadline sets the control-connection read deadline for the current
 // phase, under deadlineMu so it can never race past a shutdown. Pre-play and
 // with the watchdog disabled there is no deadline; while playing in TCP mode
-// with ReadIdle > 0 the deadline is lastFrameAt + ReadIdle. When shutdown has
-// begun it sets an immediate deadline instead, so a blocked read cannot outlive
-// Close.
+// with ReadIdle > 0 the deadline is ReadIdle after the reader began to wait for
+// the peer (c.idle), monotonic so that a wall-clock step moves nothing. When
+// shutdown has begun it sets an immediate deadline instead, so a blocked read
+// cannot outlive Close.
 //
 // The read-idle watchdog is disabled in UDP mode (udpPinned): there, media
 // arrives on the per-track UDP sockets, not the control connection, so the
@@ -594,7 +600,7 @@ func (c *Client) armReadDeadline() {
 	}
 	var deadline time.Time
 	if !c.udpPinned.Load() && c.playing.Load() && c.cfg.ReadIdle > 0 {
-		deadline = time.Unix(0, c.lastFrameAt.Load()).Add(c.cfg.ReadIdle)
+		deadline = c.idle.Deadline(c.cfg.ReadIdle)
 	}
 	_ = c.conn.SetReadDeadline(deadline)
 }

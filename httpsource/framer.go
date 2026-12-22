@@ -8,7 +8,7 @@ import (
 // compressedFramer is the codec-neutral surface the reader drives for a
 // compressed source. Each codec's framer (mp3Stream, adtsframe.Stream) buffers the
 // body across reads and yields one deliverable coded payload at a time; the
-// reader below owns the socket read, the watchdog stamp, and delivery, so the
+// reader below owns the socket read, the read stamp, and delivery, so the
 // two framers share one reader loop rather than each carrying a copy.
 //
 // nextFrame returns the deliverable payload (for MP3 the whole coded frame; for
@@ -46,7 +46,7 @@ func (c *Client) readCompressed() {
 		n, err := c.br.Read(c.rbuf[:])
 		if n > 0 {
 			now := time.Now()
-			c.lastReadAt.Store(now.UnixNano())
+			c.stampRead(now)
 			c.framer.Feed(c.rbuf[:n])
 			c.drainCompressed(now)
 		}

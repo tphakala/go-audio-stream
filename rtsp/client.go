@@ -13,6 +13,7 @@ import (
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
+	"github.com/tphakala/go-audio-stream/internal/idle"
 )
 
 // Internal tuning constants.
@@ -253,13 +254,10 @@ type Client struct {
 	// than blocking on the lock the lifecycle calls hold.
 	channels atomic.Pointer[channelTable]
 
-	// lastFrameAt is the watchdog clock (UnixNano), written by the reader on
-	// every frame and read when arming the read deadline, so it is atomic.
-	// Play stamps it before it sets playing, because armReadDeadline derives
-	// the deadline from it: flipping playing while this is still zero would
-	// yield a 1970 deadline that has already expired and would kill a healthy
-	// stream on its first read.
-	lastFrameAt atomic.Int64
+	// idle is the watchdog clock of the control connection: the reader restarts
+	// it after every interleaved frame and armReadDeadline derives the read
+	// deadline from it.
+	idle idle.Clock
 	// playing gates the read-idle watchdog; false until Play.
 	playing atomic.Bool
 
@@ -324,7 +322,14 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := newClient(&cfg, conn, &tgt)
+	return dialOver(ctx, &cfg, conn, &tgt)
+}
+
+// dialOver is the part of Dial that follows the connect: it starts the reader on
+// conn and probes the server. It is separate so that a test can run a Client
+// over a connection of its own.
+func dialOver(ctx context.Context, cfg *Config, conn net.Conn, tgt *target) (*Client, error) {
+	c := newClient(cfg, conn, tgt)
 	go c.reader()
 	if err := c.options(ctx, tgt.requestURL); err != nil {
 		<-c.done // the funnel already fired; wait for the reader to finish.
@@ -335,7 +340,7 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 
 // newClient builds a Client around an established connection.
 func newClient(cfg *Config, conn net.Conn, tgt *target) *Client {
-	return &Client{
+	c := &Client{
 		cfg:          *cfg,
 		conn:         conn,
 		pending:      make(map[int]chan *Response),
@@ -348,6 +353,8 @@ func newClient(cfg *Config, conn net.Conn, tgt *target) *Client {
 		done:         make(chan struct{}),
 		state:        stateIdle,
 	}
+	c.idle.Start()
+	return c
 }
 
 // randomSSRC returns a random 32-bit RTCP reporter SSRC.

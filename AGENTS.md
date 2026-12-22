@@ -63,6 +63,7 @@ depacket/{aac,latm,opus,g711,g726,mp3,flac}   RTP payload to frames, one Depacke
 packet/{l16,opus,flac}                        Send-side inverses of the above (no RTP header or clock)
 
 internal/             adts, adtsframe, mp3, mp4 (framers/parsers); httpauth (Basic/Digest);
+                      idle (monotonic read-idle watchdog clock);
                       mediatime (overflow-safe PTS and media-gap math); opustoc (Opus packet length);
                       urltarget (credential-safe URL handling);
                       testserver (scripted in-process RTSP and UDP servers, tests only)
@@ -80,7 +81,7 @@ A depacketizer carries reassembly state for one RTP stream and is not safe for c
 
 Tests run offline with no real peers.
 
-- **RTSP and UDP**: `internal/testserver` is a scripted in-process server that reproduces interop quirks (keepalive expectations, control URL variants, mid-stream requests, renumbered interleaved channels, abrupt disconnects). Add a quirk to it rather than a one-off fake in a test.
+- **RTSP and UDP**: `internal/testserver` is a scripted in-process server that reproduces interop quirks (keepalive expectations, control URL variants, mid-stream requests, renumbered interleaved channels, abrupt disconnects). Add a quirk to it rather than a one-off fake in a test. A test that needs seconds of silence runs in fake time instead: `testserver.NewConn` over `net.Pipe` inside a `testing/synctest` bubble (`rtsp/stall_test.go`).
 - **HTTP and HLS**: `httptest` servers and in-repo fixtures (`hlssource/fixture_test.go`, `fixture_fmp4_test.go`, `testdata/fixtures/`). Fixtures derived from real captures must be scrubbed of LAN details and credentials.
 - **Fuzzing**: every wire parser has a `Fuzz*` target; the full list is in `task fuzz`. Seed corpora live under `testdata/fuzz`. Add new targets to the Taskfile.
 - **Supervisor**: driven with an injected clock (`supervisor/clock.go`) and a fake `Factory`; never real sleeps.

@@ -59,7 +59,7 @@
 //
 // The read-idle watchdog (Config.ReadIdle) answers "is new audio still
 // arriving": it is stamped on every successful playlist, initialization-segment,
-// or segment body read.
+// or segment body read, and time spent inside a callback does not count.
 // For a live stream it must exceed the playlist target duration, since the
 // client is intentionally idle between reloads. Playlist and segment bodies are
 // bounded by Config.MaxPlaylistBytes and Config.MaxSegmentBytes so an untrusted
