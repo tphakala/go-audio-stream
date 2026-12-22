@@ -295,7 +295,7 @@ func TestWriteWAVAAC(t *testing.T) {
 	// integration test uses the encoder's own supported rate and asserts
 	// against that.
 	const sampleRate = 48000
-	const channels = 1
+	const channels = 2
 	const numFrames = 5
 
 	frames, asc := aacListenFrames(t, sampleRate, channels, numFrames)
@@ -411,7 +411,7 @@ func TestWriteWAVAllCorrupt(t *testing.T) {
 		// frame count byte after the TOC; a code 1 packet needs an even payload
 		// so the two frames split equally).
 		{"opus", audiostream.CodecOpus{}, []CapturedFrame{{Data: []byte{0xff}}, {Data: []byte{0x01, 0x00}}}, "opus: "},
-		// The decoder's own reason is what tells HE-AAC from a damaged stream.
+		// The decoder's own reason is the only hint that a stream may be HE-AAC.
 		{"aac", audiostream.CodecAAC{AudioSpecificConfig: asc}, []CapturedFrame{{Data: bytes.Repeat([]byte{0xde, 0xad}, 200)}},
 			"aac: no access units decoded: " + aacpcm.ErrUnsupportedSBR.Error()},
 	} {
