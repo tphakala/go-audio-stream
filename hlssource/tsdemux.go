@@ -50,6 +50,7 @@ type tsDemux struct {
 
 	framer *adtsframe.Stream
 	asc    []byte
+	readAt time.Time // when the segment being demuxed was read
 	// accumGaps carries the framer discard count across continuity-domain resets,
 	// which clear the framer, so gapCount reports a running total for Stats.
 	accumGaps uint64
@@ -68,17 +69,19 @@ func newTSDemux() *tsDemux {
 	return &tsDemux{framer: adtsframe.NewStream(tsPacketLen * 8)}
 }
 
-// demux processes one whole segment. When discontinuity is true, the continuity
-// domain is reset first: any complete trailing frame from the previous domain is
-// flushed, then the framer and the acquired PSI state start fresh. Each AAC
-// access unit is delivered to onAU in order with its presentation duration. It
-// returns ErrMalformedSegment when the bytes carry no usable TS structure,
-// ErrUnsupportedCodec when the only audio stream is not AAC, and
-// ErrUnsupportedPlaylist when a packet is scrambled (encrypted).
-func (d *tsDemux) demux(seg []byte, discontinuity bool, onAU func(au []byte, dur time.Duration)) error {
+// demux processes one whole segment, read at readAt. When discontinuity is true,
+// the continuity domain is reset first: any complete trailing frame from the
+// previous domain is flushed, then the framer and the acquired PSI state start
+// fresh. Each AAC access unit is delivered to onAU in order with its presentation
+// duration and the time the segment that completed it was read, which for one held
+// back is an earlier segment. It returns ErrMalformedSegment when the bytes carry no
+// usable TS structure, ErrUnsupportedCodec when the only audio stream is not AAC,
+// and ErrUnsupportedPlaylist when a packet is scrambled (encrypted).
+func (d *tsDemux) demux(seg []byte, readAt time.Time, discontinuity bool, onAU onAUFunc) error {
 	if discontinuity {
 		d.resetDomain(onAU)
 	}
+	d.readAt = readAt
 	// The continuity_counter is contiguous only within a single segment's packet
 	// stream: a real encoder may restart it at each segment boundary, and segments
 	// arrive as whole files over TCP with no packet loss between them. So the CC
@@ -107,7 +110,7 @@ func (d *tsDemux) demux(seg []byte, discontinuity bool, onAU func(au []byte, dur
 }
 
 // handlePacket routes one 188-byte TS packet by PID after locating its payload.
-func (d *tsDemux) handlePacket(pkt []byte, onAU func(au []byte, dur time.Duration)) error {
+func (d *tsDemux) handlePacket(pkt []byte, onAU onAUFunc) error {
 	if pkt[1]&0x80 != 0 { // transport_error_indicator
 		return nil
 	}
@@ -178,7 +181,7 @@ func (d *tsDemux) handlePacket(pkt []byte, onAU func(au []byte, dur time.Duratio
 // framer and drains whole access units. On a PES start (PUSI), the PES header is
 // skipped to reach the elementary stream; a header that runs past this packet is
 // skipped across the following continuation packets.
-func (d *tsDemux) handlePES(payload []byte, pusi bool, onAU func(au []byte, dur time.Duration)) {
+func (d *tsDemux) handlePES(payload []byte, pusi bool, onAU onAUFunc) {
 	if pusi {
 		d.pesHdrSkip = 0
 		d.pesDropping = false
@@ -212,40 +215,37 @@ func (d *tsDemux) handlePES(payload []byte, pusi bool, onAU func(au []byte, dur 
 }
 
 // feed appends elementary-stream bytes to the framer and delivers every whole
-// access unit it can yield, capturing the AudioSpecificConfig from the first one.
-func (d *tsDemux) feed(es []byte, onAU func(au []byte, dur time.Duration)) {
+// access unit it can yield.
+func (d *tsDemux) feed(es []byte, onAU onAUFunc) {
 	if len(es) == 0 {
 		return
 	}
-	d.framer.Feed(es)
+	d.framer.FeedAt(es, d.readAt)
+	d.drain(onAU)
+	d.framer.Compact()
+}
+
+// drain delivers every whole access unit the framer can yield, capturing the
+// AudioSpecificConfig from the first one.
+func (d *tsDemux) drain(onAU onAUFunc) {
 	for {
 		au, dur, ok := d.framer.NextFrame()
 		if !ok {
-			break
+			return
 		}
 		if d.asc == nil {
 			d.asc = d.framer.Header().AudioSpecificConfig()
 		}
-		onAU(au, dur)
+		onAU(au, dur, d.framer.ReceivedAt())
 	}
-	d.framer.Compact()
 }
 
 // end flushes the final buffered frame at true stream end (VOD ENDLIST fully
 // consumed, or Close), delivering a last access unit that has no following header
 // to confirm it.
-func (d *tsDemux) end(onAU func(au []byte, dur time.Duration)) {
+func (d *tsDemux) end(onAU onAUFunc) {
 	d.framer.SetEOF()
-	for {
-		au, dur, ok := d.framer.NextFrame()
-		if !ok {
-			break
-		}
-		if d.asc == nil {
-			d.asc = d.framer.Header().AudioSpecificConfig()
-		}
-		onAU(au, dur)
-	}
+	d.drain(onAU)
 	d.framer.Finish()
 }
 
@@ -255,7 +255,7 @@ func (d *tsDemux) end(onAU func(au []byte, dur time.Duration)) {
 // dropped or spliced TS packet) where the mux is unchanged but the audio bytes
 // are no longer contiguous. The framer's discard count is folded into accumGaps
 // first, so Stats keeps a running total across the reset.
-func (d *tsDemux) resetContinuity(onAU func(au []byte, dur time.Duration)) {
+func (d *tsDemux) resetContinuity(onAU onAUFunc) {
 	d.end(onAU)
 	d.accumGaps += d.framer.GapCount()
 	d.framer.Reset()
@@ -267,7 +267,7 @@ func (d *tsDemux) resetContinuity(onAU func(au []byte, dur time.Duration)) {
 // of the framer reset it drops the acquired PSI and PES state, and the audio-PID
 // continuity_counter expectation, so a discontinuity's independent timeline and
 // mux are re-learned.
-func (d *tsDemux) resetDomain(onAU func(au []byte, dur time.Duration)) {
+func (d *tsDemux) resetDomain(onAU onAUFunc) {
 	d.resetContinuity(onAU)
 	d.patSec = nil
 	d.pmtSec = nil

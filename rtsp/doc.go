@@ -65,5 +65,8 @@
 // errors.As: *ResponseError for the status Code and Reason, *UnauthorizedError
 // for the raw challenges, *StateError for the rejected Method and State, and
 // the root package's *audiostream.RedirectError for a 3xx Location, which also
-// matches errors.Is against audiostream.ErrRedirect.
+// matches errors.Is against audiostream.ErrRedirect. The terminal causes that every
+// source shares are the root package's too: audiostream.ErrClosed,
+// audiostream.ErrReadTimeout, and audiostream.ErrCallbackExit when a callback ends
+// its goroutine with runtime.Goexit.
 package rtsp

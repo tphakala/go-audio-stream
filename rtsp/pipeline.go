@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -71,16 +72,13 @@ const (
 
 // track is one set-up track's pipeline state. Setup fully initializes it and
 // publishes it into the channel table by an atomic store; that store
-// establishes the happens-before edge, after which only the reader goroutine
-// mutates the non-atomic fields (stream, aac, baseTS/baselineFixed, pcmBuf).
-// baseSet is an atomic.Bool because, in UDP transport mode, the RTP receive
-// goroutine writes it (via process) while the RTCP receive goroutine reads it
-// (via handleRTCP) to gate the sender-clock publish; in TCP mode the single
-// reader goroutine both writes and reads it, so the promotion is behavior-
-// identical there.
-// The atomic stat and RR-snapshot fields are written by the reader and read by
-// Stats and the keepalive timer. A track is always referenced by pointer and
-// never copied.
+// establishes the happens-before edge, after which only the delivery goroutine
+// (the reader, or in UDP transport mode the track's RTP receive goroutine)
+// touches the fields that are neither atomic nor guarded by rrMu (stream, aac,
+// baseTS/baselineFixed, pcmBuf). baseSet belongs to that goroutine too, although
+// it is an atomic. The atomic stat fields are written by the receive goroutines and
+// read by Stats, and the Receiver Report state in rr is shared under rrMu. A track
+// is always referenced by pointer and never copied.
 type track struct {
 	id          int
 	kind        codecKind
@@ -136,8 +134,9 @@ type track struct {
 	// first frame. Shared by every codec path: a track is exactly one codec, so
 	// they never contend. The single-frame codecs (Opus, G.711, G.726, L16, raw) drain
 	// it in the shared deliverOne; G.711, G.726 and L16 fold only past their
-	// onFrame==nil early return, so a nil-callback stream never accumulates.
-	pendingGap int
+	// onFrame==nil early return, so a nil-callback stream never accumulates. A
+	// hostile sender can push it past an int on a 32-bit build; see takeGap.
+	pendingGap uint64
 	// gap measures Frame.MediaGap for the codecs whose frame length is known.
 	// Reader-owned like pendingGap, and like it restarted only on an SSRC reset:
 	// across a plain gap it must keep its position, since that gap is what it
@@ -189,7 +188,7 @@ type track struct {
 	duplicates   atomic.Uint64
 	// reorderDrops counts datagrams the UDP Reorderer dropped before rtp.Stream
 	// observed them (a duplicate or a too-late reorder). It is kept separate from
-	// duplicates, which publishRRSnapshot overwrites from the stream's own count
+	// duplicates, which publishReception overwrites from the stream's own count
 	// on every released packet; Stats sums the two so TrackStats.Duplicates means
 	// the same over UDP as over TCP. It stays zero on the TCP-interleaved path.
 	reorderDrops atomic.Uint64
@@ -209,18 +208,31 @@ type track struct {
 	// read-idle watchdogs run on monotonic clocks of their own.
 	lastFrameUnixNano atomic.Int64
 
-	// RTCP Receiver Report snapshot: reader writes, keepalive timer reads.
-	rrHighestSeq     atomic.Uint32
-	rrCumulativeLost atomic.Uint32
-	senderSSRC       atomic.Uint32
-	lastSR           atomic.Uint32
-	lastSRUnixNano   atomic.Int64
+	// rrMu guards rr. The delivery goroutine and, over UDP, the RTCP receive
+	// goroutine write it; the keepalive timer and Stats read it. It is a leaf lock:
+	// never held across a callback, the logger or I/O.
+	rrMu sync.Mutex
+	rr   reception
+}
 
-	// srClock is the published RTP-to-NTP correspondence from the most recent
-	// Sender Report, stored whole behind one pointer so its fields can never
-	// tear across an update. handleRTCP writes it, the SSRC-reset path clears
-	// it, Stats loads it; the pointed-to value is immutable.
-	srClock atomic.Pointer[audiostream.SenderClock]
+// reception is what the next Receiver Report says about a track, and the Sender
+// Report it answers. All of it is about one source, ssrc, so it is replaced whole
+// when the source changes: a report must never pair the new SSRC with numbers from
+// the old one.
+type reception struct {
+	ssrc uint32
+	// media is set once an RTP packet has named ssrc, rather than a Sender Report
+	// that came ahead of the first one. The SSRC cannot tell, since 0 is a valid one.
+	media      bool
+	highestSeq uint32
+	lost       uint32 // already saturated to 24 bits.
+	lastSR     uint32 // middle 32 bits of the Sender Report's NTP timestamp.
+	// lastSRAt is when that report arrived, zero before the first one. It carries a
+	// monotonic reading, so a wall-clock step does not change the reported delay.
+	lastSRAt time.Time
+	// clock is the RTP-to-NTP correspondence from that report, nil without a usable
+	// one. The pointed-to value is immutable.
+	clock *audiostream.SenderClock
 }
 
 // newTrack builds a track's depacketization pipeline from its resolved
@@ -555,11 +567,7 @@ func (tr *track) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 		return
 	}
 	for i := range aus {
-		gap := 0
-		if i == 0 {
-			gap = tr.pendingGap
-			tr.pendingGap = 0
-		}
+		gap := tr.takeGap() // all of it on the first one, 0 on the rest
 		if onFrame == nil {
 			continue
 		}
@@ -639,11 +647,7 @@ func (tr *track) deliverLATM(pkt rtp.Packet, up rtp.Update, now time.Time,
 	}
 
 	for i := range aus {
-		gap := 0
-		if i == 0 {
-			gap = tr.pendingGap
-			tr.pendingGap = 0
-		}
+		gap := tr.takeGap() // all of it on the first one, 0 on the rest
 		if onFrame == nil {
 			continue
 		}
@@ -824,11 +828,7 @@ func (tr *track) deliverMP3(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 		return
 	}
 	for i := range frames {
-		gap := 0
-		if i == 0 {
-			gap = tr.pendingGap
-			tr.pendingGap = 0
-		}
+		gap := tr.takeGap() // all of it on the first one, 0 on the rest
 		if onFrame == nil {
 			continue
 		}
@@ -881,8 +881,7 @@ func (tr *track) deliverRaw(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 // mediaGap is the frame's MediaGap, which the caller measures because only it
 // knows how long the frame is; a codec whose frame length is unknown passes 0.
 func (tr *track) deliverOne(data []byte, mediaGap time.Duration, pkt rtp.Packet, up rtp.Update, now time.Time, onFrame func(audiostream.Frame)) {
-	gap := tr.pendingGap
-	tr.pendingGap = 0
+	gap := tr.takeGap()
 	if onFrame == nil {
 		return
 	}
@@ -895,6 +894,15 @@ func (tr *track) deliverOne(data []byte, mediaGap time.Duration, pkt rtp.Packet,
 		SeqGap:     gap,
 		MediaGap:   mediaGap,
 	})
+}
+
+// takeGap returns the lost packets not reported yet, for the Frame.SeqGap of the
+// frame about to be delivered, and clears the count. SeqGap is an int, so a count
+// it cannot hold is reported as the largest one.
+func (tr *track) takeGap() int {
+	gap := int(min(tr.pendingGap, math.MaxInt))
+	tr.pendingGap = 0
+	return gap
 }
 
 // mediaGap returns the media missing before a frame of samples at rate Hz that
@@ -1026,16 +1034,29 @@ func (tr *track) resetDepacketizer(onSSRCChange bool) {
 	}
 }
 
-// publishRRSnapshot copies the reader-owned rtp.Stream counters into the atomic
-// RR-snapshot fields the keepalive timer reads when building Receiver Reports,
-// so the timer never touches the reader-owned Stream.
-func (tr *track) publishRRSnapshot() {
+// publishReception copies the reader-owned rtp.Stream counters into the state the
+// keepalive timer builds Receiver Reports from, so the timer never touches the
+// reader-owned Stream. ssrc is the source of the packet just observed. When it is
+// not the source rr describes, everything known about that one is dropped.
+func (tr *track) publishReception(ssrc uint32) {
 	st := tr.stream.Stats()
-	tr.rrHighestSeq.Store(st.ExtendedHighestSeq)
-	tr.rrCumulativeLost.Store(cumulativeLost(st.SeqGaps))
+	tr.rrMu.Lock()
+	if tr.rr.ssrc != ssrc {
+		tr.rr = reception{ssrc: ssrc}
+	}
+	tr.rr.media = true
+	tr.rr.highestSeq, tr.rr.lost = st.ExtendedHighestSeq, cumulativeLost(st.SeqGaps)
+	tr.rrMu.Unlock()
 	// Mirror the reader-owned stream's duplicate counter into an atomic so Stats
 	// can surface it from any goroutine.
 	tr.duplicates.Store(st.Duplicates)
+}
+
+// reception returns the track's current Receiver Report state.
+func (tr *track) reception() reception {
+	tr.rrMu.Lock()
+	defer tr.rrMu.Unlock()
+	return tr.rr
 }
 
 // cumulativeLost narrows the 64-bit loss count to what an RFC 3550 report block

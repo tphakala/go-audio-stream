@@ -44,9 +44,9 @@ func (c *Client) keepaliveInterval() time.Duration {
 // socket at a fresh, independently randomized rtcpReportIntervalUDP each time
 // (RFC 3550 section 6.3.1), so a fleet of clients does not synchronize its
 // reports. Either way, it reads no socket and never touches rtp.Stream:
-// Receiver Reports are built from the per-track atomic snapshot the reader
-// publishes. It exits when closing is signaled, and the deferred wg.Done lets
-// the reader's teardown join it.
+// Receiver Reports are built from the per-track reception state the delivery
+// goroutine publishes. It exits when closing is signaled, and the deferred
+// wg.Done lets the reader's teardown join it.
 func (c *Client) keepaliveLoop() {
 	defer c.wg.Done()
 
@@ -131,7 +131,7 @@ func (c *Client) sendKeepalive() {
 
 // sendReceiverReports emits one RTCP Receiver Report per non-discard track on
 // that track's RTCP channel, fire-and-forget, built solely from the track's
-// atomic snapshot so the timer never touches the reader-owned rtp.Stream.
+// reception state so the timer never touches the reader-owned rtp.Stream.
 func (c *Client) sendReceiverReports() {
 	c.mu.Lock()
 	tracks := c.tracks
@@ -161,7 +161,7 @@ func (c *Client) sendReceiverReports() {
 // sendReceiverReportsUDP emits one RTCP Receiver Report per non-discard track
 // as a UDP datagram, written to that track's own RTCP socket and addressed to
 // the resolved server RTCP peer. The report is built from the same per-track
-// atomic snapshot sendReceiverReports uses, so the two paths never disagree on
+// reception state sendReceiverReports uses, so the two paths never disagree on
 // content, only on how the bytes reach the server. The write is fire-and-
 // forget under a bounded deadline: a failed write is logged and ignored here,
 // never funneled into shutdown, because Receiver Reports are advisory and a
@@ -198,24 +198,26 @@ func (c *Client) sendReceiverReportsUDP(now time.Time) {
 }
 
 // buildReceiverReport assembles one RTCP Receiver Report for the track from its
-// atomic snapshot fields (never rtp.Stream). FractionLost and Jitter are 0 in
-// phase 1: the presence of a Receiver Report is what quirky cameras require;
-// accurate jitter is deferred. DLSR is the delay since the last Sender Report
-// in units of 1/65536 s, 0 when no SR has been seen.
+// reception state (never rtp.Stream), read once so that every field describes the
+// same source. FractionLost and Jitter are 0 in phase 1: the presence of a
+// Receiver Report is what quirky cameras require; accurate jitter is deferred. DLSR
+// is the delay since the last Sender Report in units of 1/65536 s, 0 when no SR has
+// been seen.
 func (tr *track) buildReceiverReport(reporterSSRC uint32, now time.Time) rtp.ReceiverReport {
+	rr := tr.reception()
 	var dlsr uint32
-	if lastSRNano := tr.lastSRUnixNano.Load(); lastSRNano != 0 {
-		dlsr = dlsrUnits(now.Sub(time.Unix(0, lastSRNano)))
+	if !rr.lastSRAt.IsZero() {
+		dlsr = dlsrUnits(now.Sub(rr.lastSRAt))
 	}
 	return rtp.ReceiverReport{
 		ReporterSSRC: reporterSSRC,
 		Blocks: []rtp.ReportBlock{{
-			SSRC:             tr.senderSSRC.Load(),
+			SSRC:             rr.ssrc,
 			FractionLost:     0,
-			CumulativeLost:   tr.rrCumulativeLost.Load(), // already saturated to 24 bits.
-			HighestSequence:  tr.rrHighestSeq.Load(),
+			CumulativeLost:   rr.lost,
+			HighestSequence:  rr.highestSeq,
 			Jitter:           0,
-			LastSR:           tr.lastSR.Load(),
+			LastSR:           rr.lastSR,
 			DelaySinceLastSR: dlsr,
 		}},
 	}

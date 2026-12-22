@@ -41,9 +41,9 @@ func newFMP4Demux(initSeg []byte) (*fmp4Demux, error) {
 // are self-contained, so a timeline break needs no demuxer reset. A sample whose
 // data overran the fragment is counted as a gap and stops that fragment without
 // failing the stream; a structurally unusable fragment returns an error.
-func (d *fmp4Demux) demux(seg []byte, _ bool, onAU func(au []byte, dur time.Duration)) error {
+func (d *fmp4Demux) demux(seg []byte, readAt time.Time, _ bool, onAU onAUFunc) error {
 	err := mp4.ParseFragment(d.init, seg, func(s mp4.Sample) error {
-		onAU(s.Data, mediatime.PTSFromSamples(uint64(s.Dur), int(d.init.Timescale)))
+		onAU(s.Data, mediatime.PTSFromSamples(uint64(s.Dur), int(d.init.Timescale)), readAt)
 		return nil
 	})
 	if err == nil {
@@ -58,11 +58,11 @@ func (d *fmp4Demux) demux(seg []byte, _ bool, onAU func(au []byte, dur time.Dura
 
 // end is a no-op: an fMP4 fragment carries whole samples, so there is no buffered
 // trailing frame to flush at true stream end.
-func (d *fmp4Demux) end(func(au []byte, dur time.Duration)) {}
+func (d *fmp4Demux) end(onAUFunc) {}
 
 // resetDomain is a no-op for the same reason, and because every fragment is its own
 // continuity domain.
-func (d *fmp4Demux) resetDomain(func(au []byte, dur time.Duration)) {}
+func (d *fmp4Demux) resetDomain(onAUFunc) {}
 
 // audioSpecificConfig returns the AAC AudioSpecificConfig resolved from the
 // initialization segment. It is known before the first fragment is demuxed.

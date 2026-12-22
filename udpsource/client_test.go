@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -769,6 +770,34 @@ func TestOnFramePanicRecover(t *testing.T) {
 	err := waitResult(t, c, 3*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "reader panic") {
 		t.Fatalf("Wait = %v, want a reader-panic terminal cause", err)
+	}
+}
+
+// TestGoexitInCallbackEndsSource covers a callback that ends the reader goroutine,
+// as t.FailNow in a consumer's test does. The RTCP goroutine runs on, and Wait
+// joins it, so the shutdown has to close its socket too.
+func TestGoexitInCallbackEndsSource(t *testing.T) {
+	for _, tc := range []struct{ name, rtcpAddr string }{
+		{"media socket only", ""},
+		{"with an RTCP socket", loopbackAddr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := openOK(t, Config{
+				RTCPListenAddr: tc.rtcpAddr,
+				Mode:           ModeRTP, PayloadType: 111, Codec: audiostream.CodecOpus{}, ClockRate: 48000,
+				OnFrame: func(audiostream.Frame) { runtime.Goexit() },
+			})
+			defer func() { _ = c.Close() }()
+			if _, err := senderFor(t, c).Write(rtpPacket(111, 1, 0, 1, []byte{1})); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			if err := waitResult(t, c, 3*time.Second); !errors.Is(err, audiostream.ErrCallbackExit) {
+				t.Errorf("Wait = %v, want ErrCallbackExit", err)
+			}
+			if err := c.conn.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("SetDeadline on the media socket = %v, want net.ErrClosed", err)
+			}
+		})
 	}
 }
 

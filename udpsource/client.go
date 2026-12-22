@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/tphakala/go-audio-stream/depacket/g711"
 	"github.com/tphakala/go-audio-stream/depacket/g726"
 	"github.com/tphakala/go-audio-stream/depacket/opus"
+	"github.com/tphakala/go-audio-stream/internal/idle"
 	"github.com/tphakala/go-audio-stream/internal/mediatime"
 	"github.com/tphakala/go-audio-stream/internal/opustoc"
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
@@ -139,8 +141,9 @@ type Client struct {
 	// retains the gap for the next valid frame. deliverAAC folds at its own top
 	// and drains on the first completed access unit. Reader-owned; only the
 	// reader goroutine touches it, and processRTP clears it only on an SSRC
-	// reset, never on a plain gap.
-	pendingGap int
+	// reset, never on a plain gap. A hostile sender can push it past an int on a
+	// 32-bit build; see takeGap.
+	pendingGap uint64
 
 	// gap measures Frame.MediaGap for the codecs whose frame length is known. Like
 	// pendingGap it is reader-owned and restarts only on an SSRC reset.
@@ -426,6 +429,9 @@ func (c *Client) Format() audiostream.AudioFormat {
 // than a crash. When the loop ends it closes done.
 func (c *Client) reader() {
 	defer close(c.done)
+	// Unconditional, because recover cannot see runtime.Goexit. Every other end has
+	// recorded its cause by then, and the first cause wins.
+	defer c.initiateShutdown(audiostream.ErrCallbackExit)
 	defer c.recoverReader()
 	c.recvLoop()
 }
@@ -445,10 +451,8 @@ func (c *Client) recoverReader() {
 // ErrReadTimeout without a separate watchdog goroutine.
 func (c *Client) recvLoop() {
 	buf := make([]byte, c.cfg.readBufSize)
-	// idleSince is when the current wait for the sender began: the start, or the
-	// moment the last accepted datagram had been handled. It comes from time.Now,
-	// whose monotonic reading keeps a wall-clock step from moving the deadline.
-	idleSince := time.Now()
+	var wait idle.Clock
+	wait.Start()
 	for {
 		select {
 		case <-c.closing:
@@ -456,7 +460,7 @@ func (c *Client) recvLoop() {
 		default:
 		}
 		if c.cfg.ReadIdle > 0 {
-			_ = c.conn.SetReadDeadline(idleSince.Add(c.cfg.ReadIdle))
+			_ = c.conn.SetReadDeadline(wait.Deadline(c.cfg.ReadIdle))
 		}
 		n, addr, err := c.conn.ReadFromUDP(buf)
 		if err != nil {
@@ -467,15 +471,15 @@ func (c *Client) recvLoop() {
 			// A datagram from an address outside the allowlist. Count it before any
 			// other accounting (it is not media wire traffic and never reaches the
 			// parser) so an operator can tell an idle socket from one flooded by an
-			// unexpected sender. idleSince stays as it is, so foreign traffic cannot
+			// unexpected sender. The wait goes on, so foreign traffic cannot
 			// hold a dead session open.
 			c.sourceFiltered.Add(1)
 			continue
 		}
 		c.handleDatagram(buf[:n], time.Now())
-		// Taken after OnFrame has returned: a callback longer than ReadIdle is not
+		// Only after OnFrame has returned: a callback longer than ReadIdle is not
 		// silence from the sender.
-		idleSince = time.Now()
+		wait.Waiting()
 	}
 }
 
@@ -651,7 +655,7 @@ func (c *Client) processRTP(pkt rtp.Packet, now time.Time) {
 		return
 	}
 	if up.Gap > 0 {
-		c.seqGaps.Add(uint64(up.Gap))
+		c.seqGaps.Add(up.Gap)
 		// A sequence gap means a lost packet, which for AAC may be a lost
 		// fragment; drop the partial reassembly so the missing bytes cannot be
 		// spliced onto the next access unit, mirroring rtsp.resetDepacketizer. The
@@ -752,8 +756,7 @@ func (c *Client) deliverRTP(pkt rtp.Packet, up rtp.Update, now time.Time) {
 	// loss stranded on a preceding malformed packet surfaces here and the counter
 	// cannot grow unbounded across a nil-callback stream. A plain gap never clears
 	// it early; only an SSRC reset (in processRTP) does.
-	gap := c.pendingGap
-	c.pendingGap = 0
+	gap := c.takeGap()
 	if c.cfg.OnFrame == nil {
 		return
 	}
@@ -766,6 +769,15 @@ func (c *Client) deliverRTP(pkt rtp.Packet, up rtp.Update, now time.Time) {
 		SeqGap:     gap,
 		MediaGap:   c.mediaGap(up.Timestamp, out),
 	})
+}
+
+// takeGap returns the lost packets not reported yet, for the Frame.SeqGap of the
+// frame about to be delivered, and clears the count. SeqGap is an int, so a count
+// it cannot hold is reported as the largest one.
+func (c *Client) takeGap() int {
+	gap := int(min(c.pendingGap, math.MaxInt))
+	c.pendingGap = 0
+	return gap
 }
 
 // mediaGap returns the media missing before the delivered frame out, which
@@ -838,11 +850,7 @@ func (c *Client) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 		// Report the pending gap on the first AU only and clear it, so summing
 		// SeqGap across the frames of this packet counts each loss once. The drain
 		// happens even when OnFrame is nil so the counter cannot grow unbounded.
-		seqGap := 0
-		if i == 0 {
-			seqGap = c.pendingGap
-			c.pendingGap = 0
-		}
+		seqGap := c.takeGap()
 		if c.cfg.OnFrame == nil {
 			continue
 		}
@@ -893,8 +901,7 @@ func (c *Client) deliverFLAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 	// loss stranded on a preceding buffering fragment or malformed packet surfaces
 	// here and the counter cannot grow unbounded. A plain gap never clears it
 	// early; only an SSRC reset (in processRTP) does.
-	gap := c.pendingGap
-	c.pendingGap = 0
+	gap := c.takeGap()
 	if c.cfg.OnFrame == nil {
 		return
 	}
@@ -1017,7 +1024,8 @@ func (c *Client) termError() error {
 // Wait blocks until the stream ends and returns the terminal cause:
 // audiostream.ErrClosed after Close, ctx.Err() if ctx cancels first,
 // audiostream.ErrReadTimeout on watchdog expiry, ErrConnectionClosed on a socket
-// failure, or the wrapped cause of a recovered OnFrame panic. Per the Source
+// failure, the wrapped cause of a recovered OnFrame panic, or
+// audiostream.ErrCallbackExit when OnFrame called runtime.Goexit. Per the Source
 // contract this set is not closed; the first cause wins. After Wait returns,
 // OnFrame will not be called again. Do not call Wait from inside OnFrame; it
 // deadlocks.

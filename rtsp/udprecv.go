@@ -5,6 +5,8 @@ import (
 	"net"
 	"time"
 
+	audiostream "github.com/tphakala/go-audio-stream"
+	"github.com/tphakala/go-audio-stream/internal/idle"
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
 )
 
@@ -28,9 +30,12 @@ import (
 // while playing funnels audiostream.ErrReadTimeout (the read-idle watchdog, D5);
 // a read that fails after shutdown began keeps the recorded terminal cause; any
 // other read error funnels ErrConnectionClosed. A panic anywhere in the loop is
-// funneled into shutdown rather than crashing the host process.
+// funneled into shutdown rather than crashing the host process, and so is a
+// callback that calls runtime.Goexit, as in reader. recoverReceiver cannot do the
+// latter: the RTCP receivers share it, and they may end without ending the session.
 func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 	defer c.udpWG.Done()
+	defer c.initiateShutdown(audiostream.ErrCallbackExit)
 	defer c.recoverReceiver()
 
 	buf := make([]byte, maxDatagramSize)
@@ -38,12 +43,11 @@ func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 	var released []rtp.Released
 	var lastSSRC uint32
 	var haveSSRC bool
-	// idleSince is when the current wait for the peer began: the start, or the
-	// moment the last datagram from the peer had been handled.
-	idleSince := time.Now()
+	var wait idle.Clock
+	wait.Start()
 
 	for {
-		if !c.armMediaReadDeadline(m.rtpConn, true, idleSince) {
+		if !c.armMediaReadDeadline(m.rtpConn, &wait) {
 			return // shutdown has begun.
 		}
 		n, addr, err := m.rtpConn.ReadFromUDP(buf)
@@ -65,8 +69,8 @@ func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 		now := time.Now()
 		// Wire and liveness evidence for every datagram, stamped before the
 		// Reorderer so a datagram that is later dropped, held, or rejected still
-		// counts as bandwidth and as proof the track is producing.
-		idleSince = now
+		// counts as bandwidth and as proof the track is producing. The wait starts
+		// over for each of them too, on both ways out of this iteration.
 		tr.lastFrameUnixNano.Store(now.UnixNano())
 		tr.wireBytes.Add(uint64(n))
 
@@ -74,6 +78,7 @@ func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 		pkt, perr := rtp.ParsePacket(datagram)
 		if perr != nil {
 			tr.malformed.Add(1)
+			wait.Waiting()
 			continue
 		}
 
@@ -99,7 +104,7 @@ func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 		// still counts as a duplicate, giving UDP the same TrackStats.Duplicates
 		// meaning as the TCP path, where Observe counts duplicates directly. The
 		// delta accumulates in reorderDrops rather than duplicates because
-		// publishRRSnapshot overwrites duplicates from the stream's own counter
+		// publishReception overwrites duplicates from the stream's own counter
 		// on every released packet; Stats sums the two. Read Late immediately
 		// before each Push: reorder.Reset on an SSRC change (above) zeroes it, so
 		// a cached running baseline would go stale across a reset.
@@ -117,7 +122,7 @@ func (c *Client) runRTPReceiver(tr *track, m *mediaSockets) {
 		c.drainReleased(tr, released, now)
 		// The drain ran the consumer's callback, which may have taken longer than
 		// ReadIdle. That time is not the peer's silence, so the wait starts over.
-		idleSince = time.Now()
+		wait.Waiting()
 	}
 }
 
@@ -138,10 +143,9 @@ func (c *Client) drainReleased(tr *track, released []rtp.Released, now time.Time
 
 // runRTCPReceiver is one track's RTCP receive goroutine in UDP transport mode.
 // It reads RTCP datagrams and hands each to handleRTCP with a freshly stamped
-// receive time, which records the latest Sender Report into the track's atomic
-// RR-snapshot fields and publishes the sender-clock mapping. The baseSet gate
-// handleRTCP reads is race-free because it is an atomic.Bool the RTP receive
-// goroutine writes.
+// receive time, which records the latest Sender Report and the sender-clock
+// mapping into the track's reception state. The RTP receive goroutine writes that
+// state too, so both do it under rrMu.
 //
 // RTCP is advisory, so this goroutine never funnels shutdown: a read error is
 // almost always the socket closing at teardown, and a transient RTCP hiccup
@@ -153,8 +157,7 @@ func (c *Client) runRTCPReceiver(tr *track, m *mediaSockets) {
 
 	buf := make([]byte, maxDatagramSize)
 	for {
-		// RTCP is unwatched (watch false), so idleSince is unused.
-		if !c.armMediaReadDeadline(m.rtcpConn, false, time.Time{}) {
+		if !c.armMediaReadDeadline(m.rtcpConn, nil) {
 			return // shutdown has begun.
 		}
 		n, addr, err := m.rtcpConn.ReadFromUDP(buf)
@@ -164,7 +167,7 @@ func (c *Client) runRTCPReceiver(tr *track, m *mediaSockets) {
 		if !fromPeer(addr, m.rtcpPeer.IP) {
 			// An RTCP datagram from a host other than the negotiated peer is a
 			// forgery targeting the wildcard-bound port; drop it so it cannot
-			// steer the sender-clock mapping or the RR snapshot, counting it as
+			// steer the sender-clock mapping or the Receiver Reports, counting it as
 			// filtered so the drop is observable.
 			tr.sourceFiltered.Add(1)
 			continue
@@ -196,11 +199,13 @@ func (c *Client) runDiscardReceiver(tr *track, conn *net.UDPConn, peerIP net.IP,
 	defer c.recoverReceiver()
 
 	buf := make([]byte, maxDatagramSize)
-	// As in runRTPReceiver, without a callback to exclude.
-	idleSince := time.Now()
+	var wait *idle.Clock // nil on the RTCP socket, which is not watched
+	if !isRTCP {
+		wait = new(idle.Clock)
+		wait.Start()
+	}
 	for {
-		// The RTCP socket is unwatched and ignores idleSince.
-		if !c.armMediaReadDeadline(conn, !isRTCP, idleSince) {
+		if !c.armMediaReadDeadline(conn, wait) {
 			return // shutdown has begun.
 		}
 		n, addr, err := conn.ReadFromUDP(buf)
@@ -226,8 +231,8 @@ func (c *Client) runDiscardReceiver(tr *track, conn *net.UDPConn, peerIP net.IP,
 			// is not processed, exactly as the TCP discard path leaves it.
 			continue
 		}
-		idleSince = time.Now()
-		tr.lastFrameUnixNano.Store(idleSince.UnixNano())
+		wait.Waiting()
+		tr.lastFrameUnixNano.Store(time.Now().UnixNano())
 		tr.wireBytes.Add(uint64(n))
 		// Shape-gated so a peer cannot inflate the packet count with garbage on
 		// a discarded channel; no parse, matching the TCP discard branch.
@@ -255,17 +260,15 @@ func fromPeer(addr *net.UDPAddr, peerIP net.IP) bool {
 // under deadlineMu so it can never race past a shutdown, mirroring the control
 // connection's armReadDeadline. It reports whether the caller should proceed
 // with the read: false once shutdown has begun, when it installs an immediate
-// deadline so a parked read returns at once. When watch is set (any RTP socket,
+// deadline so a parked read returns at once. When wait is not nil (any RTP socket,
 // including a discard track's) and the session is playing with ReadIdle > 0, it
-// arms the read-idle watchdog at idleSince+ReadIdle; the RTCP sockets pass
-// watch false, since RTCP is sparse and a watchdog there would fire on a healthy
+// arms the read-idle watchdog ReadIdle after wait began; the RTCP sockets pass
+// nil, since RTCP is sparse and a watchdog there would fire on a healthy
 // stream.
 //
-// idleSince is when the receiver began to wait for the negotiated peer, NOT the
-// current time, so a foreign datagram that the receiver drops cannot hold a dead
-// session open. It must come from time.Now, whose monotonic reading keeps a
-// wall-clock step from moving the deadline.
-func (c *Client) armMediaReadDeadline(conn *net.UDPConn, watch bool, idleSince time.Time) bool {
+// The receiver restarts wait only for a datagram from the negotiated peer, so a
+// foreign one that it drops cannot hold a dead session open.
+func (c *Client) armMediaReadDeadline(conn *net.UDPConn, wait *idle.Clock) bool {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
 	if c.shuttingDown {
@@ -273,8 +276,8 @@ func (c *Client) armMediaReadDeadline(conn *net.UDPConn, watch bool, idleSince t
 		return false
 	}
 	var deadline time.Time
-	if watch && c.playing.Load() && c.cfg.ReadIdle > 0 {
-		deadline = idleSince.Add(c.cfg.ReadIdle)
+	if wait != nil && c.playing.Load() && c.cfg.ReadIdle > 0 {
+		deadline = wait.Deadline(c.cfg.ReadIdle)
 	}
 	_ = conn.SetReadDeadline(deadline)
 	return true

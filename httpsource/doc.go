@@ -80,10 +80,10 @@
 // Errors are matched with errors.Is against the package sentinels (ErrInvalidURL,
 // ErrConnectionClosed, ErrRequestTimeout, ErrStreamEnded, ErrBadStatus,
 // ErrUnsupportedFormat, ErrFormatUnknown and ErrMalformedWAV) and the root
-// package's audiostream.ErrClosed, audiostream.ErrReadTimeout and
-// audiostream.ErrRedirect. Two typed errors match a sentinel through an Is
-// method and carry recoverable fields: *StatusError (matching ErrBadStatus) for
-// a non-success status code, and the root package's *audiostream.RedirectError
-// (matching audiostream.ErrRedirect) for a 3xx Location. Recover either with
-// errors.As.
+// package's audiostream.ErrClosed, audiostream.ErrReadTimeout,
+// audiostream.ErrCallbackExit and audiostream.ErrRedirect. Two typed errors match a
+// sentinel through an Is method and carry recoverable fields: *StatusError (matching
+// ErrBadStatus) for a non-success status code, and the root package's
+// *audiostream.RedirectError (matching audiostream.ErrRedirect) for a 3xx Location.
+// Recover either with errors.As.
 package httpsource

@@ -10,7 +10,9 @@
 // first fully negotiated, already delivering source; when that source's Wait
 // returns a retryable cause it waits out a capped exponential backoff (with
 // jitter) and calls the Factory again, and so on until the caller Closes it or a
-// non-retryable cause ends it. Because the Factory closes over the consumer's
+// non-retryable cause ends it. By default audiostream.ErrCallbackExit is such a
+// cause: a callback that ended one session with runtime.Goexit would end the next
+// one too. An OnState that does so ends the Supervisor itself. Because the Factory closes over the consumer's
 // OnFrame and OnCodecUpdate callbacks, frame delivery resumes on every reconnect
 // with no rewiring, and the Supervisor itself satisfies audiostream.Source, so
 // an existing consumer swaps a concrete client for a Supervisor and keeps its

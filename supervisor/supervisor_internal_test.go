@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
@@ -34,12 +35,13 @@ const urlOne = "rtsp://one/stream"
 // its programmed error immediately or blocks until block is closed (or ctx
 // cancels); entered is closed the first time Wait runs, so a test can rendezvous
 // on the source becoming live. When panicOnWait is set, Wait panics after
-// signalling entered, simulating a source that blows up mid-session so the
-// recoverRun live-source-close branch can be exercised.
+// signalling entered, with a lock held, simulating a source that blows up
+// mid-session so the recoverRun live-source-close branch can be exercised.
 type fakeSource struct {
 	id          int
 	waitErr     error
 	panicOnWait bool
+	panicLock   sync.Mutex
 	block       chan struct{}
 	entered     chan struct{}
 	enterOnce   sync.Once
@@ -57,6 +59,7 @@ func newFakeSource(id int) *fakeSource {
 func (f *fakeSource) Wait(ctx context.Context) error {
 	f.enterOnce.Do(func() { close(f.entered) })
 	if f.panicOnWait {
+		f.panicLock.Lock() // never released, so a second Wait would block for good
 		panic("fakeSource: Wait boom")
 	}
 	if f.block != nil {
@@ -322,6 +325,7 @@ func TestDefaultRetryable(t *testing.T) {
 		context.DeadlineExceeded,
 		audiostream.ErrClosed,
 		audiostream.ErrRedirect,
+		audiostream.ErrCallbackExit,
 		&audiostream.RedirectError{Location: "rtsp://elsewhere/stream"},
 	}
 	for _, err := range terminal {
@@ -780,6 +784,98 @@ func TestOnStatePanicRecovered(t *testing.T) {
 	if !strings.Contains(buf.String(), "recovered panic in OnState callback") {
 		t.Errorf("logger output = %q, want it to record the recovered OnState panic", buf.String())
 	}
+}
+
+// TestOnStateGoexitBecomesFailed covers an OnState that ends the supervising
+// goroutine, as t.FailNow in a consumer's test does, first while a source is live
+// and then again in the report of that failure. Wait still returns the cause, but
+// only once the source has stopped delivering, and a Close meanwhile comes too late
+// to replace the cause.
+func TestOnStateGoexitBecomesFailed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := lingeringSource{newFakeSource(1), make(chan struct{})}
+		src.stats.Tracks = map[int]audiostream.TrackStats{0: {Packets: 7}}
+		factory := func(context.Context) (audiostream.Source, error) { return src, nil }
+		s := newWithClock(Config{Factory: factory, OnState: func(sc StateChange) {
+			if sc.State != StateConnecting {
+				runtime.Goexit()
+			}
+		}}, newFakeClock())
+
+		synctest.Wait()
+		select {
+		case <-s.done:
+			t.Error("the supervisor ended while its source was still running")
+		default:
+		}
+		_ = s.Close()
+		close(src.stopped)
+		mustWait(t, s, audiostream.ErrCallbackExit)
+		if s.State() != StateFailed {
+			t.Errorf("State = %v, want Failed", s.State())
+		}
+		if got := src.closeCount.Load(); got != 1 {
+			t.Errorf("live source Close count = %d, want 1", got)
+		}
+		if got := s.Stats().Tracks[0].Packets; got != 7 {
+			t.Errorf("Stats after the end: Packets = %d, want the last session's 7", got)
+		}
+	})
+}
+
+// TestSourceWaitGoexitBecomesFailed covers a source whose own Wait ends the
+// goroutine that calls it, each time: the supervisor still reports the failure.
+func TestSourceWaitGoexitBecomesFailed(t *testing.T) {
+	t.Parallel()
+	factory := func(context.Context) (audiostream.Source, error) { return exitingSource{newFakeSource(1)}, nil }
+	rec := &stateRecorder{}
+	s := newWithClock(Config{Factory: factory, OnState: rec.onState}, newFakeClock())
+	mustWait(t, s, audiostream.ErrCallbackExit)
+	if got, want := rec.states(), []State{StateConnecting, StateConnected, StateFailed}; !slices.Equal(got, want) {
+		t.Errorf("states = %v, want %v", got, want)
+	}
+}
+
+// exitingSource is a source whose Wait calls runtime.Goexit.
+type exitingSource struct{ *fakeSource }
+
+func (exitingSource) Wait(context.Context) error {
+	runtime.Goexit()
+	return nil
+}
+
+// TestCloseBeforeOnStateGoexitWins covers an OnState that closes the supervisor and
+// then ends its goroutine: the first cause wins, and the state agrees with it.
+func TestCloseBeforeOnStateGoexitWins(t *testing.T) {
+	t.Parallel()
+	ff := &fakeFactory{steps: []*factoryStep{{src: newFakeSource(1)}}}
+	var s *Supervisor
+	assigned := make(chan struct{})
+	s = newWithClock(Config{Factory: ff.make, OnState: func(sc StateChange) {
+		if sc.State == StateConnected {
+			<-assigned
+			_ = s.Close()
+			runtime.Goexit()
+		}
+	}}, newFakeClock())
+	close(assigned)
+
+	mustWait(t, s, audiostream.ErrClosed)
+	if s.State() != StateClosed {
+		t.Errorf("State = %v, want Closed", s.State())
+	}
+}
+
+// lingeringSource is a source whose OnFrame is still running when it is told to
+// end: its Wait returns once stopped is closed, whatever its context does.
+type lingeringSource struct {
+	*fakeSource
+	stopped chan struct{}
+}
+
+func (l lingeringSource) Wait(ctx context.Context) error {
+	<-l.stopped
+	return ctx.Err()
 }
 
 // TestCloseDuringFactoryErrorBackoff pins the FIRST backoffSleep call site

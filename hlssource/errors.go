@@ -103,11 +103,12 @@ var (
 //
 // supervisor.DefaultRetryable does not recognize these package-typed causes (its
 // terminal set is the root sentinels context.Canceled, context.DeadlineExceeded,
-// audiostream.ErrClosed and audiostream.ErrRedirect), so a Client wrapped in a
-// supervisor under the default policy reconnects forever on a permanently broken
-// origin, one capped-backoff attempt after another, rather than settling into
-// StateFailed. A consumer that supervises this source and wants a permanent
-// failure to be terminal should supply its own supervisor Config.Retryable
+// audiostream.ErrClosed, audiostream.ErrCallbackExit and
+// audiostream.ErrRedirect), so a Client wrapped in a supervisor under the default
+// policy reconnects forever on a permanently broken origin, one capped-backoff
+// attempt after another, rather than settling into StateFailed. A consumer that
+// supervises this source and wants a permanent failure to be terminal should
+// supply its own supervisor Config.Retryable
 // returning false for the three permanent causes above, composed with the
 // default's root sentinels. The policy is left to the consumer rather than pushed
 // into supervisor on purpose: supervisor depends only on the root audiostream

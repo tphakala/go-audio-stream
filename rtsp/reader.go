@@ -35,6 +35,9 @@ var errBufferFull = errors.New("rtsp: read buffer limit exceeded")
 func (c *Client) reader() {
 	defer close(c.done)
 	defer c.teardownAndJoin()
+	// Unconditional, because recover cannot see runtime.Goexit. Every other end has
+	// recorded its cause by then, and the first cause wins.
+	defer c.initiateShutdown(audiostream.ErrCallbackExit)
 	defer c.recoverReader()
 	c.readLoop()
 }
@@ -251,13 +254,18 @@ func (c *Client) stepResponse(buf []byte) (n int, usable bool, err error) {
 	return n, true, nil
 }
 
-// stepRequest parses one server-initiated request and answers it.
+// stepRequest parses one server-initiated request and answers it. A request is no
+// sign of media, so it does not restart the watchdog clock. But the answer blocks
+// while the send buffer is full or something else is being written, and that time
+// is not the peer's silence.
 func (c *Client) stepRequest(buf []byte) (n int, usable bool, err error) {
 	req, n, err := ParseRequest(buf)
 	if err != nil {
 		return 0, false, err
 	}
+	start := time.Now()
 	c.handleServerRequest(req)
+	c.idle.Exclude(time.Since(start))
 	return n, true, nil
 }
 
@@ -356,7 +364,7 @@ func (c *Client) handleInterleaved(f InterleavedFrame) bool {
 // the TCP interleaved reader (handleInterleaved) and the UDP RTP receive loop
 // (runRTPReceiver), so the two transports run byte-for-byte identical payload-
 // type acceptance, SSRC-reset handling, baseline seeding, gap-driven
-// depacketizer reset, delivery, counters, and RR-snapshot publication. The
+// depacketizer reset, delivery, counters, and Receiver Report state. The
 // caller guarantees single-goroutine ownership of tr for the call's duration:
 // the one reader goroutine in TCP mode, the per-track RTP receive goroutine in
 // UDP mode.
@@ -392,24 +400,21 @@ func (c *Client) process(tr *track, pkt rtp.Packet, now time.Time) bool {
 		tr.ssrcResets.Add(1)
 		tr.baseSet.Store(false)
 		tr.resetDepacketizer(true)
-		// The RTP-to-NTP correspondence is per SSRC: the previous source's
-		// pair must not convert the new source's timestamps.
-		tr.srClock.Store(nil)
 	}
 	if !tr.baseSet.Load() {
 		// Also the first packet of the session, where Observe reports no reset
-		// because there was no previous stream to reset from. The sender SSRC
-		// is recorded here rather than under SSRCReset for exactly that reason:
-		// gating it on the reset left it zero for every session in which the
-		// camera never changed SSRC and sent no Sender Report, so every
-		// Receiver Report named a source the server was not sending.
-		tr.senderSSRC.Store(pkt.Header.SSRC)
+		// because there was no previous stream to reset from.
 		tr.baseTS = c.seededOrigin(tr, up.Timestamp)
 		tr.baseSet.Store(true)
 		tr.baselineFixed = true // the seed applies only to this first baseline.
 	}
+	// On every packet, so also on the first one, where Observe reports no reset: a
+	// Receiver Report must name the source even when the camera never changes its
+	// SSRC and sends no Sender Report. Before delivery, because a report can fall
+	// due during the new source's first callback.
+	tr.publishReception(pkt.Header.SSRC)
 	if up.Gap > 0 {
-		tr.seqGaps.Add(uint64(up.Gap))
+		tr.seqGaps.Add(up.Gap)
 		tr.resetDepacketizer(false)
 	}
 
@@ -426,16 +431,16 @@ func (c *Client) process(tr *track, pkt rtp.Packet, now time.Time) bool {
 	}
 	tr.packets.Add(1)
 	tr.payloadBytes.Add(uint64(len(pkt.Payload)))
-	tr.publishRRSnapshot()
 	return true
 }
 
 // handleRTCP parses an RTCP compound packet and stores one Sender Report's
-// fields into the track's atomic snapshot for the keepalive timer's Receiver
+// fields into the track's reception state for the keepalive timer's Receiver
 // Report builder: the sender SSRC, the middle 32 bits of the SR NTP timestamp
-// (LSR), and the local receive time. It reports whether the compound parsed,
-// which is the framing evidence consume wants; a compound carrying no Sender
-// Report at all is still a perfectly real unit, and cameras send RR+SDES
+// (LSR), and the local receive time, now, which must come from time.Now so that
+// the delay is measured on the monotonic clock. It reports whether the compound
+// parsed, which is the framing evidence consume wants; a compound carrying no
+// Sender Report at all is still a perfectly real unit, and cameras send RR+SDES
 // compounds routinely.
 //
 // A compound packet may carry a Sender Report per contributing source when the
@@ -461,16 +466,21 @@ func (c *Client) handleRTCP(tr *track, payload []byte, now time.Time) bool {
 		return false
 	}
 
+	// Held from the match to the last store. Over UDP the RTP receive goroutine can
+	// switch to a new source at any time, and a report matched against the old one
+	// must not be stored after that.
+	tr.rrMu.Lock()
+	defer tr.rrMu.Unlock()
 	sr, ok := reports[0], true
-	// Prefer the report describing the media this track is receiving. When none
+	// Once media has named the source, take only the report describing it. When none
 	// does, record nothing: a mixer or translator emits a Sender Report per
 	// contributing source, and storing one of those would replace the media
 	// SSRC with a source the server is not sending us, so every later Receiver
 	// Report would name the wrong thing for the rest of the session.
-	if want := tr.senderSSRC.Load(); want != 0 {
+	if tr.rr.media {
 		sr, ok = rtp.SenderReport{}, false
 		for i := range reports {
-			if reports[i].SSRC == want {
+			if reports[i].SSRC == tr.rr.ssrc {
 				sr, ok = reports[i], true
 				break
 			}
@@ -479,28 +489,18 @@ func (c *Client) handleRTCP(tr *track, payload []byte, now time.Time) bool {
 	if !ok {
 		return true
 	}
-	tr.senderSSRC.Store(sr.SSRC)
-	tr.lastSR.Store(uint32(sr.NTPTimestamp >> 16))
-	tr.lastSRUnixNano.Store(now.UnixNano())
-	// Publish the RTP-to-NTP correspondence for Stats, but only once the RTP
-	// stream has identified the media source (tr.baseSet, set on the first
-	// accepted RTP packet). In TCP mode that write and this read are the one
-	// reader goroutine; in UDP mode the RTP receive goroutine sets baseSet while
-	// this runs on the RTCP receive goroutine, which is why baseSet is an
-	// atomic.Bool and this gate is a Load. Before that first packet senderSSRC is
-	// zero, so the block above adopted reports[0]; in a mixer or
-	// translator compound that can be a contributing source the server is not
-	// sending us, and publishing its wall clock would expose a foreign mapping
-	// until a matching report arrived. Once baseSet is true the RTP path has set
-	// senderSSRC to the media source, so the senderSSRC match above already
-	// reduced the compound to that source's report (or returned on no match), so
-	// a mapping is only ever published for the confirmed media source.
-	if tr.baseSet.Load() {
+	tr.rr.ssrc, tr.rr.lastSR, tr.rr.lastSRAt = sr.SSRC, uint32(sr.NTPTimestamp>>16), now
+	// Publish the RTP-to-NTP correspondence for Stats, but only once an accepted RTP
+	// packet has identified the media source. Before that the block above adopted
+	// reports[0], and in a mixer or translator compound that can be a contributing
+	// source the server is not sending us: publishing its wall clock would expose a
+	// foreign mapping until a matching report arrived.
+	if tr.rr.media {
 		// A nil result (all-zero NTP timestamp, RFC 3550 section 6.4.1) clears any
 		// prior correspondence rather than leave a stale pair that WallClock would
 		// keep extrapolating. The RR fields above still update: LSR and DLSR
 		// describe the report itself, not the sender clock.
-		tr.srClock.Store(rtp.SenderClockFrom(sr, now, int(tr.clockRate)))
+		tr.rr.clock = rtp.SenderClockFrom(sr, now, int(tr.clockRate))
 	}
 	return true
 }
@@ -588,7 +588,7 @@ func (c *Client) fill() error {
 // arrives on the per-track UDP sockets, not the control connection, so the
 // control read would time out ReadIdle after the last control activity and kill
 // a perfectly healthy session. UDP media liveness is watchdogged instead on the
-// RTP sockets by runRTPReceiver (armMediaReadDeadline, watch=true). udpPinned is
+// RTP sockets by their receivers (armMediaReadDeadline). udpPinned is
 // atomic because this runs on the reader goroutine holding only deadlineMu,
 // while setupUDP sets the flag on the caller goroutine.
 func (c *Client) armReadDeadline() {

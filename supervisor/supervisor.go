@@ -51,8 +51,9 @@ const (
 	// cancellation) ended the supervisor. It is reported exactly once.
 	StateClosed
 	// StateFailed is the terminal phase after a non-retryable error ended the
-	// supervisor without a local Close, or after a recovered panic in the run
-	// loop. It is reported exactly once and the accompanying Err is the cause.
+	// supervisor without a local Close, or after a panic in the run loop or a
+	// callback that ended its goroutine with runtime.Goexit. It is reported exactly
+	// once and the accompanying Err is the cause.
 	StateFailed
 )
 
@@ -105,7 +106,10 @@ type Config struct {
 	// for every state transition, in order. It must not block for long and must
 	// not call back into the supervisor's Wait (which would deadlock the loop
 	// it runs on); Close, Stats, Info, and State are safe to call from it. A
-	// panic in OnState is recovered and does not disturb the state machine.
+	// panic in OnState is recovered and does not disturb the state machine. An
+	// OnState that calls runtime.Goexit, as t.FailNow does, ends the supervisor
+	// with audiostream.ErrCallbackExit, unless something else has ended it before:
+	// the first cause wins.
 	OnState func(StateChange)
 	// Retryable decides whether a session-ending error should trigger a
 	// reconnect (true) or end the supervisor with StateFailed (false). When
@@ -192,11 +196,11 @@ func newWithClock(cfg Config, clk clock) *Supervisor {
 	return s
 }
 
-// run is the single supervising goroutine. A deferred recover converts a panic
-// from the user-supplied Factory or from a source's Wait into a terminal
-// StateFailed rather than a process crash (see recoverRun), and the final
-// deferred close(done) releases every Wait only after the terminal state has
-// been emitted.
+// run is the single supervising goroutine. The deferred recoverRun converts a panic
+// from the user-supplied Factory or from a source's Wait, or a runtime.Goexit there
+// or in OnState, into a terminal StateFailed rather than a process crash or a Wait
+// that returns no cause. The final deferred close(done) releases every Wait only
+// after the terminal state has been emitted.
 func (s *Supervisor) run(ctx context.Context) {
 	defer close(s.done)
 	// Cancel the run context on every exit path, including a return through
@@ -205,39 +209,70 @@ func (s *Supervisor) run(ctx context.Context) {
 	// handed would otherwise keep it alive until the caller also calls Close.
 	// runCancel is idempotent, so this is safe alongside initiateShutdown.
 	defer s.runCancel()
-	defer s.recoverRun()
+	defer s.recoverRun(ctx)
 	s.loop(ctx)
 }
 
-// recoverRun turns a panic that escaped the run loop into a clean terminal
-// failure. It closes any live source (outside mu, per the lock discipline) so a
-// panic mid-session does not leak it, cancels the run context, and records the
-// panic as the StateFailed cause. It runs before close(done), so a Wait unblocks
-// only after the failure has been recorded.
-func (s *Supervisor) recoverRun() {
+// recoverRun turns an end of the run loop without a terminal state, by a panic or
+// by runtime.Goexit, into a clean terminal failure. recover reports nil for a
+// Goexit just as for a normal return, so the state tells the two apart. It records
+// the panic or audiostream.ErrCallbackExit as the cause, unless a Close came first,
+// cancels the run context, and closes any live source (outside mu, per the lock
+// discipline) so an end mid-session does not leak it. It runs before close(done),
+// so a Wait unblocks only after all of that.
+func (s *Supervisor) recoverRun(ctx context.Context) {
 	r := recover()
-	if r == nil {
-		return
-	}
-	err := fmt.Errorf("supervisor: recovered panic in run loop: %v", r)
-	if s.logger != nil {
-		s.logger.Warn("supervisor: recovered panic in run loop", "panic", r)
+	err := audiostream.ErrCallbackExit
+	if r != nil {
+		err = fmt.Errorf("supervisor: recovered panic in run loop: %v", r)
 	}
 	s.mu.Lock()
+	if s.state == StateClosed || s.state == StateFailed {
+		s.mu.Unlock()
+		return
+	}
+	// Settled before the wait below, so that a Close during it does not replace the
+	// cause.
+	end := StateClosed
+	if s.termErr == nil {
+		s.termErr, end = err, StateFailed
+	}
 	cur := s.current
-	s.current = nil
 	s.mu.Unlock()
-	if cur != nil {
-		_ = cur.Close()
+	if r != nil && s.logger != nil {
+		s.logger.Warn("supervisor: recovered panic in run loop", "panic", r)
 	}
 	s.runCancel()
-	s.finish(StateFailed, err)
+	if cur != nil {
+		_ = cur.Close()
+		if r == nil {
+			s.awaitStopped(ctx, cur)
+		}
+		s.clearCurrent()
+	}
+	s.setState(StateChange{State: end, Err: s.termError()})
+}
+
+// awaitStopped waits until src, which has been closed, delivers no more frames, as
+// the run loop does before it ends, and keeps its final stats. It is not for a
+// source that panicked: that one may hold a lock and never return. The goroutine is
+// there for a source whose Wait calls runtime.Goexit, which would otherwise cut
+// recoverRun short.
+func (s *Supervisor) awaitStopped(ctx context.Context, src audiostream.Source) {
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		defer func() { _ = recover() }()
+		_ = src.Wait(ctx)
+		s.captureFinal(src)
+	}()
+	<-stopped
 }
 
 // loop drives connect, deliver, and reconnect until a terminal condition. It
 // returns after emitting exactly one terminal state (StateClosed on a cancel,
-// StateFailed on a non-retryable error), unless a panic escapes it, in which
-// case recoverRun emits the terminal StateFailed instead.
+// StateFailed on a non-retryable error), unless a panic or a runtime.Goexit cuts
+// it short, in which case recoverRun emits the terminal StateFailed instead.
 func (s *Supervisor) loop(ctx context.Context) {
 	attempt := 0
 	for {
@@ -323,7 +358,7 @@ func (s *Supervisor) setState(sc StateChange) {
 
 // finish records the terminal cause (first cause wins) and phase under mu and
 // emits the terminal transition. It is the non-Close terminal path: StateFailed
-// for a non-retryable error or a recovered panic.
+// for a non-retryable error.
 //
 // A concurrent Close (or a Wait-context cancel) can win the race for termErr in
 // the narrow window between the loop's ctx.Err() check and this lock: only
@@ -407,9 +442,10 @@ func (s *Supervisor) captureFinal(src audiostream.Source) {
 
 // Wait blocks until the supervisor ends and returns the terminal cause:
 // audiostream.ErrClosed after Close, ctx.Err() if the passed ctx cancels first,
-// or the non-retryable error that ended the last session (StateFailed). The
-// first cause wins. Do not call Wait from inside OnFrame or OnState. It may be
-// called from more than one goroutine; all callers observe the same cause.
+// or the cause of StateFailed: the non-retryable error of the last session or
+// connect, a recovered panic, or audiostream.ErrCallbackExit. The first cause
+// wins. Do not call Wait from inside OnFrame or OnState. It may be called from
+// more than one goroutine; all callers observe the same cause.
 func (s *Supervisor) Wait(ctx context.Context) error {
 	select {
 	case <-s.done:
@@ -498,18 +534,20 @@ func (s *Supervisor) State() State {
 }
 
 // DefaultRetryable is the reconnect policy used when Config.Retryable is nil. It
-// treats context.Canceled, context.DeadlineExceeded, audiostream.ErrClosed, and
-// audiostream.ErrRedirect as terminal (returns false), and every other error,
-// including a nil error (a clean session end), audiostream.ErrReadTimeout, a
-// dropped connection, and a server teardown, as retryable (returns true). The
-// terminal set is the errors that will not resolve by reconnecting: a local
-// cancel or close, a deadline the caller imposed, or a redirect the caller must
-// act on rather than retry blindly against the same target.
+// treats context.Canceled, context.DeadlineExceeded, audiostream.ErrClosed,
+// audiostream.ErrCallbackExit, and audiostream.ErrRedirect as terminal (returns
+// false), and every other error, including a nil error (a clean session end),
+// audiostream.ErrReadTimeout, a dropped connection, and a server teardown, as
+// retryable (returns true). The terminal set is the errors that will not resolve by
+// reconnecting: a local cancel or close, a deadline the caller imposed, a callback
+// that would end the next session the same way, or a redirect the caller must act on
+// rather than retry blindly against the same target.
 func DefaultRetryable(err error) bool {
 	switch {
 	case errors.Is(err, context.Canceled),
 		errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, audiostream.ErrClosed),
+		errors.Is(err, audiostream.ErrCallbackExit),
 		errors.Is(err, audiostream.ErrRedirect):
 		return false
 	default:

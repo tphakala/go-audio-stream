@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
@@ -21,8 +22,10 @@ const (
 	segURL  = "/s.ts"
 	segURL0 = "/s0.ts"
 	segURL1 = "/s1.ts"
+	segURL2 = "/s2.ts"
 	segRel0 = "s0.ts"
 	segRel1 = "s1.ts"
+	segRel2 = "s2.ts"
 
 	// tsSegURL0 and tsSegRel0 name a second MPEG-TS segment path, distinct from
 	// segURL0 so a fixture map can hold both without collision.
@@ -159,7 +162,7 @@ func TestOpenResolvesASC(t *testing.T) {
 func TestVODDeliversAllSegmentsThenEnds(t *testing.T) {
 	var wantAUs [][]byte
 	segs := map[string][]byte{}
-	order := []string{segURL0, segURL1, "/s2.ts"}
+	order := []string{segURL0, segURL1, segURL2}
 	for i, p := range order {
 		stream, aus := adtsStream(2, 40+i) // distinct payload lengths per segment
 		segs[p] = buildTSSegment(stream, 0x1000, 0x0100)
@@ -167,6 +170,7 @@ func TestVODDeliversAllSegmentsThenEnds(t *testing.T) {
 	}
 	srv := vodServer(t, order, segs)
 	col := &collector{}
+	start := time.Now()
 	c, err := Open(t.Context(), Config{URL: srv.URL + "/vod.m3u8", OnFrame: col.onFrame})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -176,6 +180,12 @@ func TestVODDeliversAllSegmentsThenEnds(t *testing.T) {
 	}
 	if col.count() != len(wantAUs) {
 		t.Fatalf("delivered %d AUs, want %d", col.count(), len(wantAUs))
+	}
+	// Every segment, also the first one, which Open demuxes, was read in between.
+	for i, f := range col.frames {
+		if f.ReceivedAt.Before(start) || f.ReceivedAt.After(time.Now()) {
+			t.Errorf("frame %d ReceivedAt = %v, want a time since %v", i, f.ReceivedAt, start)
+		}
 	}
 	// Byte identity end to end: the delivered AUs equal the fixture's, in order,
 	// across the pending-first-segment and streamed-remainder boundary.
@@ -273,16 +283,16 @@ func TestExtXGapAdvancesAndSignalsLoss(t *testing.T) {
 	s1, au1 := adtsStream(1, 42)
 	s2, au2 := adtsStream(2, 50)
 	segs := map[string][]byte{
-		segURL0:  buildTSSegment(s0, 0x1000, 0x0100),
-		segURL1:  buildTSSegment(s1, 0x1000, 0x0100),
-		"/s2.ts": buildTSSegment(s2, 0x1000, 0x0100),
+		segURL0: buildTSSegment(s0, 0x1000, 0x0100),
+		segURL1: buildTSSegment(s1, 0x1000, 0x0100),
+		segURL2: buildTSSegment(s2, 0x1000, 0x0100),
 	}
 	body := buildMediaPlaylist(1, 0, true, []segSpec{
 		{uri: segRel0, duration: 1.0},
 		{uri: segRel1, duration: 1.0, discontinuity: true},
 		{uri: "gap.ts", duration: 1.0, gap: true},
 		{uri: "gap2.ts", duration: 0.5, gap: true},
-		{uri: "s2.ts", duration: 1.0},
+		{uri: segRel2, duration: 1.0},
 	})
 	h := &hlsServer{segments: segs, playlist: func(int) (string, int) { return body, http.StatusOK }}
 	srv := h.start(t)
@@ -450,7 +460,7 @@ func TestCutFrameIsCountedOnce(t *testing.T) {
 
 	t.Run("at a loss", func(t *testing.T) {
 		c := &Client{demux: newTSDemux()}
-		if err := c.demux.demux(seg, false, func([]byte, time.Duration) {}); err != nil {
+		if err := c.demux.demux(seg, time.Time{}, false, func([]byte, time.Duration, time.Time) {}); err != nil {
 			t.Fatalf("demux: %v", err)
 		}
 		for i := range 2 {
@@ -535,6 +545,60 @@ func TestLiveWindowDropSignalsSeqGap(t *testing.T) {
 		if want := time.Duration(i) * col.frames[1].PTS; f.PTS != want || f.MediaGap != 0 {
 			t.Errorf("frame %d PTS = %v, MediaGap = %v, want %v and 0", i, f.PTS, f.MediaGap, want)
 		}
+	}
+}
+
+// A frame the demuxer holds back at the end of a segment keeps the time that
+// segment was read, whatever releases it.
+func TestHeldFrameKeepsReceiveTime(t *testing.T) {
+	const reload, fetch = 10 * time.Second, 3 * time.Second
+	next := segSpec{uri: segRel2, duration: 1}
+	disc := next
+	disc.discontinuity = true
+	for _, tc := range []struct {
+		name string
+		seq  uint64 // of the first segment in the reloaded playlist
+		segs []segSpec
+		want []time.Duration
+	}{
+		{"next segment", 2, []segSpec{next}, []time.Duration{0, reload + fetch, reload + fetch}},
+		{"discontinuity", 2, []segSpec{disc}, []time.Duration{0, reload + fetch, reload + fetch}},
+		{"window drop", 5, []segSpec{next}, []time.Duration{0, reload + fetch, reload + fetch}},
+		{"end of stream", 1, []segSpec{{uri: segRel1, duration: 1}}, []time.Duration{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				one, _ := adtsStream(1, 40)
+				two, _ := adtsStream(2, 40)
+				origin := &hlsServer{
+					segments: map[string][]byte{
+						segURL1: buildTSSegment(one, 0x1000, 0x0100),
+						segURL2: buildTSSegment(two, 0x1000, 0x0100),
+					},
+					playlist: func(int) (string, int) { return buildMediaPlaylist(10, tc.seq, true, tc.segs), http.StatusOK },
+				}
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == segURL2 {
+						time.Sleep(fetch)
+					}
+					origin.ServeHTTP(w, r)
+				})
+				start := time.Now()
+				var got []time.Duration
+				cfg := &Config{OnFrame: func(f audiostream.Frame) { got = append(got, f.ReceivedAt.Sub(start)) }}
+				c := newMemClient(t, handler, cfg, newTSDemux(),
+					&mediaPlaylist{targetDuration: reload, segments: []mediaSegment{{seq: 1, uri: memHost + segURL1}}})
+				// Open leaves the frames of its segment behind, read before the reader starts.
+				c.pending = []pendingAU{{data: []byte{1}, readAt: start.Add(-time.Second)}}
+				go c.reader()
+				if err := c.Wait(t.Context()); !errors.Is(err, ErrStreamEnded) {
+					t.Errorf("Wait = %v, want ErrStreamEnded", err)
+				}
+				if want := slices.Concat([]time.Duration{-time.Second}, tc.want); !slices.Equal(got, want) {
+					t.Errorf("frames received at %v, want %v", got, want)
+				}
+			})
+		})
 	}
 }
 

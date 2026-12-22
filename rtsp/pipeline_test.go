@@ -890,6 +890,20 @@ func TestDeliverOpusAccumulatesStrandedGaps(t *testing.T) {
 	}
 }
 
+// A stranded gap past what an int holds, which a hostile sender reaches on a
+// 32-bit build, is reported as the largest SeqGap and does not wrap.
+func TestPendingGapSaturates(t *testing.T) {
+	t.Parallel()
+	tr := &track{kind: deliverOpus, pendingGap: math.MaxInt}
+	got := 0
+	onFrame := func(f audiostream.Frame) { got = f.SeqGap }
+	tr.deliver(rtp.Packet{}, rtp.Update{Gap: 10}, time.Unix(1, 0), onFrame) // malformed, delivers no frame
+	tr.deliver(rtp.Packet{Payload: []byte{0x78}}, rtp.Update{}, time.Unix(1, 0), onFrame)
+	if got != math.MaxInt {
+		t.Errorf("SeqGap = %d, want %d", got, math.MaxInt)
+	}
+}
+
 // TestDeliverOpusSSRCResetClearsPendingGap locks in that an SSRC reset drops a
 // pending gap from the old sequence space on the single-frame path too.
 func TestDeliverOpusSSRCResetClearsPendingGap(t *testing.T) {

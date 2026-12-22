@@ -148,17 +148,18 @@ func TestSlowCallbackIsNotIdle(t *testing.T) {
 	})
 }
 
-// TestWatchdogSurvivesGoexitInCallback covers a callback that ends the reader
-// goroutine, as t.FailNow in a consumer's test does. Nothing reports a terminal
-// cause then, so only the watchdog can release Wait.
-func TestWatchdogSurvivesGoexitInCallback(t *testing.T) {
+// TestGoexitInCallbackEndsStream covers a callback that ends the reader goroutine,
+// as t.FailNow in a consumer's test does: Wait returns the cause at once and does
+// not need the watchdog for it.
+func TestGoexitInCallbackEndsStream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const readIdle = 20 * time.Second
-		c, peer := startPiped(readIdle, nil, func(audiostream.Frame) { runtime.Goexit() })
+		c, peer := startPiped(20*time.Second, nil, func(audiostream.Frame) { runtime.Goexit() })
 		if _, err := peer.Write(pcmMono(80)); err != nil {
 			t.Errorf("write: %v", err)
 		}
-		wantIdleTimeout(t, c, readIdle, time.Now())
+		if err := waitResult(t, c, time.Minute); !errors.Is(err, audiostream.ErrCallbackExit) {
+			t.Errorf("Wait = %v, want ErrCallbackExit", err)
+		}
 	})
 }
 

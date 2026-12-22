@@ -12,6 +12,7 @@
 package adtsframe
 
 import (
+	"slices"
 	"time"
 
 	"github.com/tphakala/go-audio-stream/internal/adts"
@@ -40,6 +41,17 @@ type Stream struct {
 	// can synthesize the AudioSpecificConfig without reparsing. It is the zero
 	// header until the first frame is delivered.
 	hdr adts.Header
+	// marks say when the buffered bytes were received, for FeedAt; without it there
+	// are none. Each covers at least one byte that the one before it does not, so
+	// they never outgrow the buffer.
+	marks []mark
+}
+
+// mark records that the bytes of the buffer up to end, from where the previous
+// mark ends, were received at at.
+type mark struct {
+	end int
+	at  time.Time
 }
 
 // NewStream returns a Stream whose buffer is pre-allocated to sizeHint bytes, so
@@ -54,10 +66,37 @@ func NewStream(sizeHint int) *Stream {
 
 // Reset returns the Stream to its initial state. It keeps the buffer, which ends
 // the validity of every slice NextFrame returned.
-func (s *Stream) Reset() { *s = Stream{buf: s.buf[:0]} }
+func (s *Stream) Reset() { *s = Stream{buf: s.buf[:0], marks: s.marks[:0]} }
 
 // Feed appends freshly read bytes to the buffer.
 func (s *Stream) Feed(p []byte) { s.buf = append(s.buf, p...) }
+
+// FeedAt is Feed for a caller that needs ReceivedAt: at is when p was received.
+func (s *Stream) FeedAt(p []byte, at time.Time) {
+	if len(p) == 0 {
+		return
+	}
+	s.Feed(p)
+	if n := len(s.marks); n > 0 && s.marks[n-1].at.Equal(at) {
+		s.marks[n-1].end = len(s.buf)
+		return
+	}
+	s.marks = append(s.marks, mark{end: len(s.buf), at: at})
+}
+
+// ReceivedAt returns when the last byte of the frame that NextFrame has just
+// returned was received. For a frame that NextFrame held back, that is before the
+// feed that released it. Ask before the next call of NextFrame, Compact or Reset,
+// and only on a Stream that is fed with FeedAt alone.
+func (s *Stream) ReceivedAt() time.Time {
+	// The frame ends at off, so this is the first mark that reaches that far.
+	for _, m := range s.marks {
+		if m.end >= s.off {
+			return m.at
+		}
+	}
+	return time.Time{}
+}
 
 // NextFrame returns the next deliverable raw access unit (its ADTS header
 // stripped) and its presentation duration, or ok=false when the buffer holds no
@@ -125,6 +164,10 @@ func (s *Stream) Compact() {
 	}
 	n := copy(s.buf, s.buf[s.off:])
 	s.buf = s.buf[:n]
+	s.marks = slices.DeleteFunc(s.marks, func(m mark) bool { return m.end <= s.off })
+	for i := range s.marks {
+		s.marks[i].end -= s.off
+	}
 	s.off = 0
 }
 

@@ -29,6 +29,12 @@ func TestClock(t *testing.T) {
 		c.Waiting()
 		check("after input", window)
 
+		time.Sleep(5 * time.Second)
+		c.Exclude(3 * time.Second)
+		check("5 s into the wait, 3 s of them excluded", 18*time.Second)
+		c.Exclude(time.Minute)
+		check("after excluding more than the wait has lasted", window)
+
 		c.Handling()
 		time.Sleep(50 * time.Second)
 		check("50 s into handling", window)
