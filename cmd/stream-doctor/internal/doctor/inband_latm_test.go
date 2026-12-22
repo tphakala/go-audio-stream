@@ -35,7 +35,7 @@ func TestRunInBandLATMLearnedASC(t *testing.T) {
 	// The Describe-time in-band track carries no ASC yet; MuxConfigPresent true
 	// is how the doctor distinguishes an in-band track still awaiting its config
 	// from an out-of-band track whose StreamMuxConfig was missing (see
-	// writeWAVLATM).
+	// latmNoConfigReason).
 	describeTrack := rtsp.Track{
 		ID: 0, Media: audiostream.MediaAudio,
 		Codec:     audiostream.CodecMP4ALATM{MuxConfigPresent: true},

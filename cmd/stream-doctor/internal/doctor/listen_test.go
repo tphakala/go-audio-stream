@@ -518,19 +518,17 @@ func TestWriteWAVLATM(t *testing.T) {
 
 func TestWriteWAVLATMNoASC(t *testing.T) {
 	t.Parallel()
-	// An in-band LATM track (cpresent=1) learns its ASC from a packet after
-	// describe, which the doctor does not capture, so the describe-time track
-	// has no ASC. The listen check must Skip cleanly, not error or panic, and
-	// label the reason "latm:" rather than "aac:".
+	// An in-band LATM track (cpresent=1) learns its ASC from the stream. Until it
+	// does, the client rejects every packet, so the capture holds no frames, and the
+	// reason has to name the missing config rather than the empty capture.
 	track := rtsp.Track{
 		ID: 0, Media: audiostream.MediaAudio,
 		Codec:     audiostream.CodecMP4ALATM{MuxConfigPresent: true},
 		ClockRate: 48000, Channels: 1,
 	}
-	frames := []CapturedFrame{{Data: []byte{0xde, 0xad, 0xbe, 0xef}}}
 
 	var buf bytes.Buffer
-	res, err := writeWAV(&buf, track, frames, time.Time{})
+	res, err := writeWAV(&buf, track, nil, time.Time{})
 	if err != nil {
 		t.Fatalf("writeWAV returned an error instead of a Skipped result: %v", err)
 	}

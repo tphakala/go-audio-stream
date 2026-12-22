@@ -42,32 +42,40 @@ const opusMaxFrameSamples = 5760
 
 // writeWAV decodes or passes through the captured frames for track and
 // writes a WAV to w. It dispatches on the track codec: AAC (and MP4A-LATM,
-// which delivers AAC access units) via go-aac, Opus via go-opus, G.711 and L16
-// pass-through, all written with go-wav.
+// which delivers AAC access units) via go-aac, Opus via go-opus, G.711, G.726
+// and L16 pass-through, all written with go-wav.
 // It returns a ListenResult describing what was written, or Skipped with a
 // reason when there is nothing to write (no captured audio) or when the
 // track's codec or stream cannot be turned into PCM at all (an unsupported
 // codec, input a decoder refuses to construct against, such as a quirky
-// AudioSpecificConfig, or a capture in which nothing decodes); a quirk of the
-// captured stream must never crash the tool. A non-nil error means the
-// WAV output itself could not be produced, for example a write failure on
-// w.
+// AudioSpecificConfig, or a capture in which nothing decodes). A reason that lies
+// in the codec is given before the empty capture, because it can be the cause of
+// it. A quirk of the captured stream must never crash the tool. A non-nil error
+// means the WAV output itself could not be produced, for example a write failure
+// on w.
 func writeWAV(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderStart time.Time) (ListenResult, error) {
-	if len(frames) == 0 {
-		return ListenResult{Skipped: true, SkipReason: noAudioCaptured}, nil
-	}
-	switch track.Codec.(type) {
+	var write func(io.Writer, rtsp.Track, []CapturedFrame, time.Time) (ListenResult, error)
+	switch codec := track.Codec.(type) {
 	case audiostream.CodecG711, audiostream.CodecG726, audiostream.CodecL16:
-		return writeWAVPCM(w, track, frames, senderStart)
+		write = writeWAVPCM
 	case audiostream.CodecOpus:
-		return writeWAVOpus(w, track, frames, senderStart)
+		write = writeWAVOpus
 	case audiostream.CodecAAC:
-		return writeWAVAAC(w, track, frames, senderStart)
+		write = writeWAVAAC
 	case audiostream.CodecMP4ALATM:
-		return writeWAVLATM(w, track, frames, senderStart)
+		if len(codec.AudioSpecificConfig) == 0 {
+			// Tested before the frames: until its config arrives the client rejects
+			// every packet of the track, so this is why such a capture is empty.
+			return ListenResult{Skipped: true, SkipReason: latmNoConfigReason(codec)}, nil
+		}
+		write = writeWAVLATM
 	default:
 		return ListenResult{Skipped: true, SkipReason: unsupportedListenReason}, nil
 	}
+	if len(frames) == 0 {
+		return ListenResult{Skipped: true, SkipReason: noAudioCaptured}, nil
+	}
+	return write(w, track, frames, senderStart)
 }
 
 // writeWAVPCM concatenates the already-linear s16le PCM the library
@@ -170,33 +178,29 @@ func writeWAVAAC(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderSt
 	return decodeAACAccessUnits(w, frames, senderStart, codec.AudioSpecificConfig, "aac")
 }
 
+// latmNoConfigReason names why a CodecMP4ALATM track reached the listen check with
+// no AudioSpecificConfig. In-band (cpresent=1, or absent, which defaults to
+// in-band) learns its config from a later packet via OnCodecUpdate; the doctor
+// captures that (see rtspProber.onCodecUpdate) and overlays it, so the ASC is
+// empty only when no packet resolved the config within the capture window.
+// Out-of-band (cpresent=0) resolves its ASC from the SDP StreamMuxConfig at
+// Describe (rtsp.resolveLATMASC); a config that is missing or fails to parse
+// leaves the ASC nil.
+func latmNoConfigReason(codec audiostream.CodecMP4ALATM) string {
+	if codec.MuxConfigPresent {
+		return latmInBandUnlearnedReason
+	}
+	return latmOutOfBandMissingReason
+}
+
 // writeWAVLATM decodes a CodecMP4ALATM track's captured access units to WAV.
 // MP4A-LATM (RFC 3016) delivers AAC access units, so the doctor decodes them
 // exactly like AAC using the ASC the depacketizer extracted from the
-// StreamMuxConfig. A track that carries no ASC at describe time is Skipped with
-// the reason naming the cause that applies, the same graceful degradation as a
-// quirky AAC ASC.
+// StreamMuxConfig. writeWAV has already Skipped a track without one.
 func writeWAVLATM(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderStart time.Time) (ListenResult, error) {
 	codec, ok := track.Codec.(audiostream.CodecMP4ALATM)
 	if !ok {
 		return ListenResult{Skipped: true, SkipReason: unsupportedListenReason}, nil
-	}
-	if len(codec.AudioSpecificConfig) == 0 {
-		// A CodecMP4ALATM track reaches the listen check with no ASC in two
-		// families, and the diagnostic names the one that applies rather than
-		// handing the AAC decoder an empty config. In-band (cpresent=1, or
-		// absent, which defaults to in-band) learns its config from a later
-		// packet via OnCodecUpdate; the doctor captures that (see
-		// rtspProber.onCodecUpdate) and overlays it, so the ASC is empty here
-		// only when no packet resolved the config within the capture window.
-		// Out-of-band (cpresent=0) resolves its ASC from the SDP StreamMuxConfig
-		// at Describe (rtsp.resolveLATMASC); a config that is missing or fails
-		// to parse leaves the ASC nil.
-		reason := latmInBandUnlearnedReason
-		if !codec.MuxConfigPresent {
-			reason = latmOutOfBandMissingReason
-		}
-		return ListenResult{Skipped: true, SkipReason: reason}, nil
 	}
 	return decodeAACAccessUnits(w, frames, senderStart, codec.AudioSpecificConfig, "latm")
 }
