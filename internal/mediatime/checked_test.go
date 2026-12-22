@@ -116,6 +116,10 @@ func TestCheckedGap(t *testing.T) {
 			slices.Repeat([]packets{{n: 5, step: 5761, gap: 1}, {n: 1, step: 5762, gap: 2}}, 500)...,
 		)},
 
+		{"every gap is 1/32 of a frame", 48000, aac48, 0, []packets{
+			{n: 100, step: 1024},
+			{n: 100, step: 1056, gap: 32},
+		}},
 		{"other samples", 48000, aac48, 0, []packets{
 			{n: 100, step: 1024},
 			{n: 1, step: 1024, length: short},
