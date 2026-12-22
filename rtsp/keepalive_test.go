@@ -69,6 +69,7 @@ func TestKeepaliveOptionsFallback(t *testing.T) {
 }
 
 func TestKeepaliveFireAndForget(t *testing.T) {
+	t.Parallel()
 	s := testserver.New(t, testserver.Options{Handle: func(sc *testserver.ServerConn) {
 		if _, err := sc.Handshake(testserver.HandshakeConfig{
 			SDP:            opusSDP,
@@ -157,6 +158,7 @@ func readReceiverReport(sc *testserver.ServerConn, rtcpChannel int) (rtp.Receive
 }
 
 func TestRTCPReceiverReportsEmitted(t *testing.T) {
+	t.Parallel()
 	type result struct {
 		rr  rtp.ReceiverReport
 		err error
@@ -260,6 +262,7 @@ func TestReadIdleWatchdog(t *testing.T) {
 }
 
 func TestWatchdogNotTrippedByKeepaliveReply(t *testing.T) {
+	t.Parallel()
 	s := testserver.New(t, testserver.Options{Handle: func(sc *testserver.ServerConn) {
 		if _, err := sc.Handshake(testserver.HandshakeConfig{
 			SDP:            opusSDP,
@@ -315,6 +318,7 @@ func buildSenderReport(ssrc uint32, ntp uint64, rtpTime uint32) []byte {
 // and a non-zero delay since it was received. Without this the whole RTCP
 // ingress half of the feature was unexecuted by any test.
 func TestSenderReportFeedsTheNextReceiverReport(t *testing.T) {
+	t.Parallel()
 	const srSSRC = 0xFEEDFACE
 	// Middle 32 bits of this NTP timestamp: seconds 0x11223344, fraction
 	// 0x55667788, so LSR is the low 16 of the seconds and the high 16 of the
@@ -377,6 +381,7 @@ func TestSenderReportFeedsTheNextReceiverReport(t *testing.T) {
 // Storing any other would replace the media SSRC with a source the server is
 // not sending, so every later Receiver Report would name the wrong thing.
 func TestSenderReportForAnotherSourceIsIgnored(t *testing.T) {
+	t.Parallel()
 	const mediaSSRC = 0x0BADF00D
 	const otherSSRC = 0xDEADBEEF
 	const mediaNTP = uint64(0x11223344)<<32 | 0x55667788
@@ -434,6 +439,7 @@ func TestSenderReportForAnotherSourceIsIgnored(t *testing.T) {
 // Storing a foreign source's SR would make every later Receiver Report name a
 // source the server is not sending, the exact bug the SSRC preference prevents.
 func TestSenderReportForNoMatchingSourceRecordsNothing(t *testing.T) {
+	t.Parallel()
 	const mediaSSRC = 0x0BADF00D
 	const otherSSRC = 0xDEADBEEF
 

@@ -275,6 +275,7 @@ func TestRoundTripTimeoutIsMatchable(t *testing.T) {
 // already-expired deadline and the poller refused the write outright: the
 // TEARDOWN was silently never sent, and the discarded write error hid it.
 func TestTeardownIsActuallyWritten(t *testing.T) {
+	t.Parallel()
 	cfg := Config{URL: scriptedURL, Timeout: time.Second}
 	cfg.applyDefaults()
 
