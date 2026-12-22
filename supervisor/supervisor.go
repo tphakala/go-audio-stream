@@ -443,8 +443,9 @@ func (s *Supervisor) captureFinal(src audiostream.Source) {
 // Wait blocks until the supervisor ends and returns the terminal cause:
 // audiostream.ErrClosed after Close, ctx.Err() if the passed ctx cancels first,
 // or the cause of StateFailed: the non-retryable error of the last session or
-// connect, a recovered panic, or audiostream.ErrCallbackExit. The first cause wins. Do not call Wait from inside OnFrame or OnState. It may be
-// called from more than one goroutine; all callers observe the same cause.
+// connect, a recovered panic, or audiostream.ErrCallbackExit. The first cause
+// wins. Do not call Wait from inside OnFrame or OnState. It may be called from
+// more than one goroutine; all callers observe the same cause.
 func (s *Supervisor) Wait(ctx context.Context) error {
 	select {
 	case <-s.done:

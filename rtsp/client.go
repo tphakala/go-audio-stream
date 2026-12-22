@@ -505,9 +505,9 @@ func (c *Client) Close() error {
 // audiostream.ErrReadTimeout on watchdog expiry, ErrRequestTimeout when a
 // request went unanswered, ErrConnectionClosed (wrapping the cause) on
 // connection loss, and audiostream.ErrCallbackExit when a callback ended its
-// goroutine with runtime.Goexit. The list is not exhaustive: a framing or marshalling
-// failure surfaces the wire layer's own error. After Wait returns, OnFrame
-// will not be called again.
+// goroutine with runtime.Goexit. The list is not exhaustive: a framing or
+// marshalling failure surfaces the wire layer's own error. After Wait returns,
+// OnFrame will not be called again.
 func (c *Client) Wait(ctx context.Context) error {
 	select {
 	case <-c.done:

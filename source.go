@@ -28,9 +28,10 @@ type SourceInfo struct {
 // when the source's configured read-idle watchdog expired, so a
 // supervisor gets the same "peer went quiet" signal from every source.
 // A callback that ends its goroutine with runtime.Goexit ends the source
-// with ErrCallbackExit. Protocol-specific causes (for example rtsp.ErrServerTeardown) surface
-// as themselves; the contract is that they are typed and matchable with
-// errors.Is and errors.As, not that the list is closed.
+// with ErrCallbackExit. Protocol-specific causes (for example
+// rtsp.ErrServerTeardown) surface as themselves; the contract is that they
+// are typed and matchable with errors.Is and errors.As, not that the list is
+// closed.
 //
 // Close, Stats and Info are safe from any goroutine, including from
 // inside the OnFrame callback. Wait must NOT be called from inside

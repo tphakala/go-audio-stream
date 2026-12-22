@@ -438,9 +438,9 @@ func (c *Client) process(tr *track, pkt rtp.Packet, now time.Time) bool {
 // fields into the track's reception state for the keepalive timer's Receiver
 // Report builder: the sender SSRC, the middle 32 bits of the SR NTP timestamp
 // (LSR), and the local receive time, now, which must come from time.Now so that
-// the delay is measured on the monotonic clock. It reports whether the compound parsed,
-// which is the framing evidence consume wants; a compound carrying no Sender
-// Report at all is still a perfectly real unit, and cameras send RR+SDES
+// the delay is measured on the monotonic clock. It reports whether the compound
+// parsed, which is the framing evidence consume wants; a compound carrying no
+// Sender Report at all is still a perfectly real unit, and cameras send RR+SDES
 // compounds routinely.
 //
 // A compound packet may carry a Sender Report per contributing source when the
