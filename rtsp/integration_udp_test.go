@@ -565,7 +565,8 @@ func TestIntegrationUDPControlWatchdogSurvivesIdleControl(t *testing.T) {
 	// both are correct here, so assert only that Wait returns.
 	_ = c.Close()
 	select {
-	case <-waitErr:
+	case err := <-waitErr:
+		t.Logf("Wait = %v", err)
 	case <-time.After(testTimeout):
 		t.Fatal("Wait did not return after Close")
 	}
