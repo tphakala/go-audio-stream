@@ -36,10 +36,11 @@ type Frame struct {
 	//
 	// It is measured against all the media delivered so far, repeated packets
 	// aside, and not against the previous frame alone. A consumer that inserts
-	// MediaGap of silence before each frame therefore stays aligned with the
-	// sender even when its timestamps jitter. In return, a gap that follows
-	// overlapping timestamps is reported short by the overlap, normally at most
-	// about half a second.
+	// MediaGap of silence before each frame therefore stays aligned with the sender
+	// even when its timestamps jitter. In return, a gap that follows overlapping
+	// timestamps is reported short by the overlap, normally at most about half a
+	// second. For some codecs measuring begins only after a while and can start
+	// over; what is missing while it is off is never reported.
 	//
 	// It is never negative. 0 means that nothing is missing or that the gap was
 	// not measured: not every source and codec can tell, and the package

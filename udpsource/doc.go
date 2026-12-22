@@ -22,19 +22,25 @@
 // channel count, delivering the whole-sample-frame prefix and byte-swapping a
 // big-endian source to s16le.
 //
-// The frame's PTS comes from the RTP timestamp (ModeRTP) or a running sample count
-// (ModePCM), through the same overflow-safe math the other sources use. ModeRTP
-// also reports the packet's RTPTime, SeqGap from sequence-number tracking, and
-// MediaGap from comparing the RTP timestamps with the length of the frames.
-// MediaGap is measured for L16, G.711, G.726 and Opus on its 48000 Hz clock. It is
-// also measured for FLAC, and for AAC with an AudioSpecificConfig, once the
-// timestamps have agreed with the frame length for about a second; until then, and
-// when they never do, it is 0. It is always 0 for an opaque payload. A sender that
-// stalls and then sends the backlog under one late timestamp is reported as a gap,
-// although no media is missing: when the backlog arrives, it looks exactly like
-// one. A ModePCM datagram carries no timestamp or sequence number, so all three
-// are 0. The presentation-time-per-frame and payload kind (from AudioFormat, via
-// PayloadKindFor) let a consumer treat frames uniformly across sources.
+// The frame's PTS comes from the RTP timestamp (ModeRTP) or a running sample
+// count (ModePCM), through the same overflow-safe math the other sources use.
+// ModeRTP also reports the packet's RTPTime, SeqGap from sequence-number
+// tracking, and MediaGap from comparing the RTP timestamps with the length of
+// the frames. MediaGap is measured for L16, G.711, G.726 and Opus on its 48000
+// Hz clock. It is also measured for AAC, when this library can read the frame
+// length from the AudioSpecificConfig and the sampling rate in it fits the RTP
+// clock, and for FLAC with a fixed block size, when the frame header or
+// STREAMINFO names the rate. Some senders declare a frame length for these that
+// is wrong, so MediaGap stays 0 until the timestamps have agreed with it for
+// about a second. That starts over when the length changes, or when at least
+// every second packet begins with a gap for a while, and media missing in the
+// meantime is not reported later. It is always 0 for an opaque payload. A
+// sender that stalls and then sends the backlog under one late timestamp is
+// reported as a gap, although no media is missing: when the backlog arrives, it
+// looks exactly like one. A ModePCM datagram carries no timestamp or sequence
+// number, so all three are 0. The presentation-time-per-frame and payload kind
+// (from AudioFormat, via PayloadKindFor) let a consumer treat frames uniformly
+// across sources.
 //
 // A read-idle watchdog (Config.ReadIdle) ends the stream with
 // audiostream.ErrReadTimeout when no accepted datagram arrives on

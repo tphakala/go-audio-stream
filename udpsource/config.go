@@ -70,10 +70,13 @@ type AACParams struct {
 	// AudioSpecificConfig is the raw ASC, reported through Format().Codec
 	// (CodecAAC.AudioSpecificConfig) for a downstream decoder. It is not needed to
 	// split a payload into access units, but it says how long one lasts, so set it
-	// whenever it is known. Without it Frame.MediaGap is 0, and the access units of a
-	// packet are placed 1024 ticks of ClockRate apart, which is right only for
-	// 1024-sample frames on a clock at their sampling rate. An AudioSpecificConfig
-	// set on the CodecAAC value itself takes precedence; this is the fallback.
+	// whenever it is known. Without one, with one that is not for object type 1 to 4,
+	// 6, 7, 17, 23 or 39 (SBR in front of these is fine), or when ClockRate, which
+	// stays the sender's RTP clock, is neither the sampling rate the config names nor
+	// twice that nor 90000, Frame.MediaGap is 0 and the access units of a packet are
+	// placed as if the sender stamped in samples: 1024 ticks apart, or the frame
+	// length the config names. An AudioSpecificConfig set on the CodecAAC value
+	// itself takes precedence; this is the fallback.
 	AudioSpecificConfig []byte
 }
 
