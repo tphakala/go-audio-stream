@@ -214,6 +214,17 @@ func TestReceivedAt(t *testing.T) {
 		{"confirmed two feeds later", [][]byte{a, b[:3], b[3:]}, true, []int64{0, 2}},
 		{"completed by the next feed", [][]byte{a[:20], slices.Concat(a[20:], b)}, true, []int64{1, 1}},
 		{"held back until the end", [][]byte{a, b[:3]}, true, []int64{0}},
+		{"part of a feed left over each time", [][]byte{
+			slices.Concat(a, b, a[:6]),
+			slices.Concat(a[6:], b, a[:6]),
+			slices.Concat(a[6:], b),
+		}, true, []int64{0, 0, 1, 1, 2, 2}},
+		// The header claims more than the feed holds, so the whole frames behind it
+		// come out only once the next feed has shown that it was a false sync.
+		{"whole frames behind a false sync", [][]byte{
+			slices.Concat(adtsHeaderFull(aacProfile, aacSRIdx, aacChanCfg, 200, 0, false), a, b),
+			slices.Concat(a, b, a, b),
+		}, true, []int64{0, 0, 1, 1, 1, 1}},
 		// Garbage follows the held frame, so it was a false sync.
 		{"a false sync held back", [][]byte{a, slices.Concat(make([]byte, adts.MinHeaderLen), b)}, true, []int64{1}},
 	} {
