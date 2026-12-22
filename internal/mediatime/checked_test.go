@@ -81,23 +81,34 @@ func TestCheckedGap(t *testing.T) {
 			{n: 200, step: 1024},
 		}},
 
-		{"every third packet is lost", 48000, aac48, 0, append(
+		{"every fourth packet is lost", 48000, aac48, 0, append(
 			[]packets{{n: 60, step: 1024}},
-			slices.Repeat([]packets{{n: 1, step: 2048, gap: 1024}, {n: 1, step: 1024}}, 2*maxGapRun)...,
+			slices.Repeat([]packets{{n: 1, step: 2048, gap: 1024}, {n: 2, step: 1024}}, 30)...,
 		)},
 		{"frames become twice as long", 48000, aac48, 0, []packets{
 			{n: 100, step: 1024},
-			{n: maxGapRun - 1, step: 2048, gap: 1024},
+			{n: 11, step: 2048, gap: 1024},
 			{n: 200, step: 2048},
 		}},
 		{"frames become twice as long, three to a packet", 48000, aac48, 3, []packets{
 			{n: 100, step: 3 * 1024},
-			{n: maxGapRun - 1, step: 3 * 2048, gap: 3 * 1024},
+			{n: 11, step: 3 * 2048, gap: 3 * 1024},
 			{n: 200, step: 3 * 2048},
 		}},
+		// The second packet of a pair overlaps the first, and so seems to be in step.
+		{"frames become twice as long, packets in pairs under one stamp", 48000, aac48, 0, slices.Concat(
+			[]packets{{n: 101, step: 1024}, {n: 1}},
+			slices.Repeat([]packets{{n: 1, step: 4096, gap: 2048}, {n: 1}}, 11),
+			slices.Repeat([]packets{{n: 1, step: 4096}, {n: 1}}, 100),
+		)},
+		{"frames become twice as long, stamps 12.5 ms early and late", 48000, aac48, 0, slices.Concat(
+			[]packets{{n: 100, step: 1024}, {n: 1, step: 1024 + 600, gap: 600}, {n: 1, step: 2048 - 1200}},
+			slices.Repeat([]packets{{n: 1, step: 2048 + 1200, gap: 2048}, {n: 1, step: 2048 - 1200}}, 10),
+			slices.Repeat([]packets{{n: 1, step: 2048 + 1200}, {n: 1, step: 2048 - 1200}}, 100),
+		)},
 		{"960 becomes 1024", 48000, short, 0, []packets{
 			{n: 100, step: 960},
-			{n: maxGapRun - 1, step: 1024, gap: 64},
+			{n: 11, step: 1024, gap: 64},
 			{n: 200, step: 1024},
 		}},
 		{"a sample clock 200 ppm slow", 90000, frameLength{1024, 16000}, 0, append(

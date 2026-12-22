@@ -6,12 +6,16 @@ const (
 	// precision is how closely the timestamps have to follow the frame length: to
 	// 1/32 of a second over a stretch of one second. Twice that is still less than
 	// the 67 ms a second by which the closest wrong AAC length is off, 960 samples
-	// for 1024. The check cannot see a smaller error, so a gap below 1/32 of a
-	// frame says nothing against the length either.
+	// for 1024. The check cannot see a smaller error, so a gap of up to 1/32 of a
+	// frame says nothing against the length either and does not count as one.
 	precision = 32
-	// maxGapRun is how many packets in a row may begin with a gap before the length
-	// is no longer trusted. A sender that drops one packet in five rarely gets there.
-	maxGapRun = 8
+	// maxGapRun is at how many gaps in a run of packets the length is no longer
+	// trusted. A sender that drops one packet in five rarely gets there.
+	maxGapRun = 12
+	// endOfRun is how many packets in a row without a gap end the run. One is not
+	// enough: with a length that is too short, every other packet seems to be in step
+	// when they come in pairs under one stamp, or when their stamps jitter.
+	endOfRun = 2
 )
 
 // Offset is where the next frame of a packet starts, in RTP ticks after the
@@ -47,20 +51,27 @@ func (o *Offset) Add(samples, clock, rate uint64) {
 // Do not use it for Opus: with DTX a stream may never have one second without a
 // gap.
 //
-// The zero value is ready to use. It is not safe for concurrent use.
+// A confirmed length that becomes wrong is noticed by the gaps it causes. That can
+// fail, and then they go on, when three or more packets share each stamp, or when
+// the stamps jitter by more than the frames became longer. A change from 960 to 1024
+// samples is only 1.3 ms at 48 kHz.
+//
+// clock must be the same in every call. The zero value is ready to use. It is not
+// safe for concurrent use.
 type CheckedGap struct {
 	gap              Gap
 	samples, rate    uint64 // the length being checked
 	begun, confirmed bool
 	start            uint64 // timestamp the current stretch began at
 	media            Offset // media since then
-	gapRun           int    // packets in a row that began with a gap
+	gapRun           int    // packets of the current run that began with a gap
+	inStep           int    // packets in a row since the last of them that did not
 }
 
 // Next is like Gap.Next for a frame that starts offset ticks into a packet stamped
 // ts, but returns 0 while the length is not confirmed. A new length has to be
-// confirmed again. So does one with which 8 packets in a row begin with a gap,
-// since a relay can change to another source under the same SSRC.
+// confirmed again. So does one with which 12 packets begin with a gap before two in
+// a row do not, since a relay can change to another source under the same SSRC.
 //
 // samples is 0 for a frame too damaged to tell its length. It says nothing about
 // the length of the others, and its span counts as missing before the next one.
@@ -86,11 +97,14 @@ func (c *CheckedGap) Next(ts, offset, clock, samples, rate uint64) time.Duration
 		return 0
 	case offset > 0:
 		// Not the start of a packet, so it says nothing about the run.
-	case missing < PTSFromSamples(samples, int(rate))/precision:
+	case missing <= PTSFromSamples(samples, int(rate))/precision:
 		// Also a sample clock that runs slow, where every packet is a tick late.
-		c.gapRun = 0
+		c.inStep++
+		if c.inStep == endOfRun {
+			c.gapRun, c.inStep = 0, 0
+		}
 	default:
-		c.gapRun++
+		c.gapRun, c.inStep = c.gapRun+1, 0
 		if c.gapRun == maxGapRun {
 			*c = CheckedGap{samples: samples, rate: rate}
 			return 0
