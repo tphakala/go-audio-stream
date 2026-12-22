@@ -15,50 +15,33 @@ import (
 	"github.com/tphakala/go-audio-stream/rtsp"
 )
 
-// aacListenFrames encodes numFrames access units of a sine tone with
-// go-aac/pcm's low-level encoder and returns them as CapturedFrame (the
-// fixed 7-byte ADTS header stripped, matching what RTP AAC depacketization
-// delivers) plus the encoder's AudioSpecificConfig, so the end-to-end test
-// exercises writeWAVAAC's real decode path rather than a synthetic payload.
+// aacListenFrames encodes numFrames frames of a sine tone with go-aac and returns
+// the access units as CapturedFrame, the way RTP AAC depacketization delivers them,
+// plus the encoder's AudioSpecificConfig. The encoder delays its output by one
+// frame, so there is one unit more than numFrames.
 func aacListenFrames(t *testing.T, sampleRate, channels, numFrames int) (frames []CapturedFrame, asc []byte) {
 	t.Helper()
 
-	fw := &frameWriter{}
-	enc, err := aacpcm.NewEncoder(fw, aacpcm.Config{SampleRate: sampleRate, BitDepth: 16, Channels: channels})
+	enc, err := aacpcm.NewFrameEncoder(aacpcm.Config{SampleRate: sampleRate, BitDepth: 16, Channels: channels})
 	if err != nil {
-		t.Fatalf("aacpcm.NewEncoder: %v", err)
+		t.Fatalf("aacpcm.NewFrameEncoder: %v", err)
+	}
+	frameDur := time.Duration(aac.FrameSize) * time.Second / time.Duration(sampleRate)
+	base := time.Unix(300, 0)
+	emit := func(au []byte, _ int) error {
+		d := time.Duration(len(frames)) * frameDur
+		frames = append(frames, CapturedFrame{Data: bytes.Clone(au), PTS: d, ReceivedAt: base.Add(d)})
+		return nil
 	}
 	pcm := make([]int16, aac.FrameSize*channels*numFrames)
 	fillSine(pcm, sampleRate, channels, 0)
-	if _, wErr := enc.Write(int16sToLE(pcm)); wErr != nil {
-		t.Fatalf("Write: %v", wErr)
+	if err := enc.EncodeInterleaved(int16sToLE(pcm), emit); err != nil {
+		t.Fatalf("EncodeInterleaved: %v", err)
 	}
-	if cErr := enc.Close(); cErr != nil {
-		t.Fatalf("Close: %v", cErr)
+	if err := enc.Flush(emit); err != nil {
+		t.Fatalf("Flush: %v", err)
 	}
-	asc = enc.AudioSpecificConfig()
-	if len(asc) == 0 {
-		t.Fatal("AudioSpecificConfig is empty")
-	}
-
-	frameDur := time.Duration(aac.FrameSize) * time.Second / time.Duration(sampleRate)
-	base := time.Unix(300, 0)
-	frames = make([]CapturedFrame, 0, len(fw.frames))
-	for i, adtsFrame := range fw.frames {
-		if len(adtsFrame) < 7 {
-			t.Fatalf("ADTS frame too short: %d bytes", len(adtsFrame))
-		}
-		d := time.Duration(i) * frameDur
-		frames = append(frames, CapturedFrame{
-			Data:       bytes.Clone(adtsFrame[7:]),
-			PTS:        d,
-			ReceivedAt: base.Add(d),
-		})
-	}
-	if len(frames) == 0 {
-		t.Fatal("no access units captured from the encoder")
-	}
-	return frames, asc
+	return frames, enc.AudioSpecificConfig()
 }
 
 // TestRunReportAndWAV drives Run end to end over a scripted Prober with
@@ -193,31 +176,25 @@ func TestRunListenCreateFailureRedactsPath(t *testing.T) {
 	}
 }
 
-// TestRunListenWriteFailureRedactsPath drives the listen check into
-// writeWAV's own failure return: the AAC decoder constructs against the
-// valid AudioSpecificConfig, then rejects the garbage access units
-// mid-stream, and listen() reports that error through sanitizeWriteErr.
-// The skip reason must carry the sanitized "wav write failed:" prefix and
-// no filesystem path, and the failed check must leave no file at the
+// TestRunListenWriteFailureRedactsPath drives the listen check into writeWAV's own
+// failure return, on every platform and as root: half a sample is no whole WAV
+// frame, so the encoder refuses it. listen() reports that error through
+// sanitizeWriteErr. The skip reason must carry the sanitized "wav write failed:"
+// prefix and no filesystem path, and the failed check must leave no file at the
 // --wav path.
 func TestRunListenWriteFailureRedactsPath(t *testing.T) {
 	t.Parallel()
-	_, asc := aacListenFrames(t, 48000, 1, 2)
 	track := rtsp.Track{
 		ID: 0, Media: audiostream.MediaAudio,
-		Codec:     audiostream.CodecAAC{AudioSpecificConfig: asc},
-		ClockRate: 48000, Channels: 1,
-	}
-	garbage := []CapturedFrame{
-		{Data: bytes.Repeat([]byte{0xde, 0xad}, 200)},
-		{Data: bytes.Repeat([]byte{0x55}, 300)},
+		Codec:     audiostream.CodecG711{Law: audiostream.MuLaw},
+		ClockRate: 8000, Channels: 1,
 	}
 	f := &fakeProber{
 		tracks:  []rtsp.Track{track},
 		session: happySession(),
 		result: CaptureResult{
-			Frames:  garbage,
-			Stats:   audiostream.TrackStats{Packets: 2, PayloadBytes: 700},
+			Frames:  []CapturedFrame{{Data: []byte{0}}},
+			Stats:   audiostream.TrackStats{Packets: 1, PayloadBytes: 1},
 			Window:  10 * time.Second,
 			Elapsed: 10 * time.Second,
 			Reason:  EndCompleted,

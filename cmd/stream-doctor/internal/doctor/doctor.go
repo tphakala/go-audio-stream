@@ -402,7 +402,7 @@ func (r *runner) finish() {
 	case !r.res.CodecSupported:
 		r.report.Result = "unsupported codec"
 	case r.res.FramesCaptured == 0:
-		r.report.Result = "no audio captured"
+		r.report.Result = noAudioCaptured
 	default:
 		r.report.Result = "capture OK"
 	}
@@ -422,9 +422,9 @@ func (r *runner) listen() {
 
 	// Write to a temp file in the destination directory and rename it into
 	// place only on success, so a decode or write failure, or an interrupted
-	// run, never truncates the destination or leaves a partial WAV, and an
-	// unsupported codec (Skipped, nothing written) never clobbers an existing
-	// file at the --wav path.
+	// run, never truncates the destination or leaves a partial WAV, and a
+	// Skipped result (an unsupported codec, an empty capture) never clobbers an
+	// existing file at the --wav path.
 	dir := filepath.Dir(r.opts.WAVPath)
 	tmp, err := os.CreateTemp(dir, ".stream-doctor-*.wav")
 	if err != nil {
@@ -460,8 +460,8 @@ func (r *runner) listen() {
 		_ = os.Remove(tmpName)
 		r.report.Listen = ListenResult{Skipped: true, SkipReason: sanitizeWriteErr(werr)}
 	case !res.Written:
-		// A Skipped result (unsupported codec, a quirky stream) wrote nothing;
-		// discard the empty temp and leave the destination untouched.
+		// A Skipped result (no frames, unsupported codec, a quirky stream) has no
+		// audio; discard the temp and leave the destination untouched.
 		_ = os.Remove(tmpName)
 		r.report.Listen = res
 	default:

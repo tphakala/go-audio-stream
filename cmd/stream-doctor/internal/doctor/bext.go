@@ -74,7 +74,7 @@ func timeReferenceSamples(u time.Time, sampleRate int) uint64 {
 // Reports.
 //
 // senderStart is the sender clock's wall-clock time of the WAV's first sample
-// (RTCP Sender-Report derived, runner.listen's SenderClock.WallClock result);
+// (RTCP Sender-Report derived, from runner.listen's SenderClock.WallClock);
 // sampleRate is the written WAV's sample rate, used to compute the
 // TimeReference sample count. senderStart is converted to UTC internally, so
 // callers may pass any location.

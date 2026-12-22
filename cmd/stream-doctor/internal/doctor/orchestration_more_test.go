@@ -95,6 +95,52 @@ func TestRunListenSkipLeavesNoFile(t *testing.T) {
 	}
 }
 
+// TestRunListenNoAudioKeepsExistingFile asserts that a capture without audio is
+// reported as a skipped listen check, not as a written WAV of 0.0s, and that a
+// recording already at the --wav path survives it.
+func TestRunListenNoAudioKeepsExistingFile(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		codec  audiostream.Codec
+		frames []CapturedFrame
+	}{
+		// Not a PCM codec: the check for empty frames would cover for a missing one here.
+		{"no frames", audiostream.CodecOpus{}, nil},
+		// An RTP packet with an empty G.711 payload arrives as a frame without data.
+		{"empty frames", audiostream.CodecG711{Law: audiostream.MuLaw}, make([]CapturedFrame, 2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := &fakeProber{
+				tracks:  []rtsp.Track{{ID: 0, Media: audiostream.MediaAudio, Codec: tc.codec, ClockRate: 8000, Channels: 1}},
+				session: happySession(),
+				result:  CaptureResult{Frames: tc.frames, Reason: EndWatchdog},
+			}
+			wavPath := filepath.Join(t.TempDir(), testWAVName)
+			const earlier = "an earlier recording"
+			if err := os.WriteFile(wavPath, []byte(earlier), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			opts := Options{URL: testTargetURL, Duration: time.Second, WAVPath: wavPath, Report: true}
+
+			var out strings.Builder
+			_, _ = Run(t.Context(), opts, f, &out, io.Discard, testEnv(), fixedClock(time.Millisecond))
+
+			if !strings.Contains(out.String(), "listen: skipped: no audio captured") {
+				t.Errorf("report is missing the skip line for a capture without audio:\n%s", out.String())
+			}
+			got, err := os.ReadFile(wavPath)
+			if err != nil {
+				t.Fatalf("reading the --wav path: %v", err)
+			}
+			if string(got) != earlier {
+				t.Errorf("--wav file was replaced by %d bytes, want it left alone", len(got))
+			}
+		})
+	}
+}
+
 // TestRunListenWritesWAV drives the listen check end to end for a decodable
 // (G.711) track under --report: the WAV is written atomically to the --wav
 // path and the report surfaces the listen result.

@@ -1,11 +1,9 @@
 package doctor
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
-	"math"
 	"time"
 
 	aacpcm "github.com/tphakala/go-aac/pcm"
@@ -22,6 +20,10 @@ import (
 // track, since only CodecAAC, CodecMP4ALATM, CodecOpus, CodecG711, CodecG726,
 // and CodecL16 have a decode or pass-through path to PCM.
 const unsupportedListenReason = "codec not supported for the listen check"
+
+// noAudioCaptured is the report's result phrase for a capture without a single
+// frame, and the ListenResult.SkipReason when there is no audio to write.
+const noAudioCaptured = "no audio captured"
 
 // latmInBandUnlearnedReason and latmOutOfBandMissingReason are the two
 // ListenResult.SkipReason strings for an MP4A-LATM track that reached the listen
@@ -40,28 +42,40 @@ const opusMaxFrameSamples = 5760
 
 // writeWAV decodes or passes through the captured frames for track and
 // writes a WAV to w. It dispatches on the track codec: AAC (and MP4A-LATM,
-// which delivers AAC access units) via go-aac, Opus via go-opus, G.711 and L16
-// pass-through, all written with go-wav.
+// which delivers AAC access units) via go-aac, Opus via go-opus, G.711, G.726
+// and L16 pass-through, all written with go-wav.
 // It returns a ListenResult describing what was written, or Skipped with a
-// reason when the track's codec or stream configuration cannot be turned
-// into PCM at all (an unsupported codec, or input a decoder refuses to
-// construct against, such as a quirky AudioSpecificConfig); a quirk of the
-// captured stream must never crash the tool. A non-nil error means the
-// WAV output itself could not be produced, for example a write failure on
-// w.
+// reason when there is nothing to write (no captured audio) or when the
+// track's codec or stream cannot be turned into PCM at all (an unsupported
+// codec, input a decoder refuses to construct against, such as a quirky
+// AudioSpecificConfig, or a capture in which nothing decodes). A reason that lies
+// in the codec is given before the empty capture, because it can be the cause of
+// it. A quirk of the captured stream must never crash the tool. A non-nil error
+// means the WAV output itself could not be produced, for example a write failure
+// on w.
 func writeWAV(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderStart time.Time) (ListenResult, error) {
-	switch track.Codec.(type) {
+	var write func(io.Writer, rtsp.Track, []CapturedFrame, time.Time) (ListenResult, error)
+	switch codec := track.Codec.(type) {
 	case audiostream.CodecG711, audiostream.CodecG726, audiostream.CodecL16:
-		return writeWAVPCM(w, track, frames, senderStart)
+		write = writeWAVPCM
 	case audiostream.CodecOpus:
-		return writeWAVOpus(w, track, frames, senderStart)
+		write = writeWAVOpus
 	case audiostream.CodecAAC:
-		return writeWAVAAC(w, track, frames, senderStart)
+		write = writeWAVAAC
 	case audiostream.CodecMP4ALATM:
-		return writeWAVLATM(w, track, frames, senderStart)
+		if len(codec.AudioSpecificConfig) == 0 {
+			// Tested before the frames: until its config arrives the client rejects
+			// every packet of the track, so this is why such a capture is empty.
+			return ListenResult{Skipped: true, SkipReason: latmNoConfigReason(codec)}, nil
+		}
+		write = writeWAVLATM
 	default:
 		return ListenResult{Skipped: true, SkipReason: unsupportedListenReason}, nil
 	}
+	if len(frames) == 0 {
+		return ListenResult{Skipped: true, SkipReason: noAudioCaptured}, nil
+	}
+	return write(w, track, frames, senderStart)
 }
 
 // writeWAVPCM concatenates the already-linear s16le PCM the library
@@ -75,6 +89,10 @@ func writeWAVPCM(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderSt
 	total := 0
 	for i := range frames {
 		total += len(frames[i].Data)
+	}
+	if total == 0 {
+		// An empty G.711 or G.726 payload is delivered as a frame without data.
+		return ListenResult{Skipped: true, SkipReason: noAudioCaptured}, nil
 	}
 	pcm := make([]byte, 0, total)
 	for i := range frames {
@@ -97,7 +115,7 @@ func writeWAVPCM(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderSt
 
 // writeWAVOpus decodes each RTP Opus packet (RFC 7587: always 48 kHz) and
 // streams the PCM to go-wav. A packet the decoder rejects is a stream
-// quirk: it is counted and skipped rather than aborting the whole capture.
+// quirk: it is skipped rather than aborting the whole capture.
 // A track advertising a channel count the codec cannot decode (outside 1
 // or 2) is Skipped at construction, the same treatment as a quirky AAC
 // AudioSpecificConfig; a capture in which every packet fails to decode is
@@ -136,7 +154,7 @@ func writeWAVOpus(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderS
 	if err := enc.Close(); err != nil {
 		return ListenResult{}, err
 	}
-	if totalSamples == 0 && len(frames) > 0 {
+	if totalSamples == 0 {
 		// Every captured packet failed to decode: the stream is not usable
 		// Opus, a quirk worth surfacing rather than a clean, silent WAV.
 		return ListenResult{Skipped: true, SkipReason: "opus: no packets decoded"}, nil
@@ -151,10 +169,6 @@ func writeWAVOpus(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderS
 	}, nil
 }
 
-// aacLengthPrefixMax is the largest access unit go-aac's raw-stream framing
-// can length-prefix (a 2-byte big-endian field).
-const aacLengthPrefixMax = math.MaxUint16
-
 // writeWAVAAC decodes a CodecAAC track's captured access units to WAV.
 func writeWAVAAC(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderStart time.Time) (ListenResult, error) {
 	codec, ok := track.Codec.(audiostream.CodecAAC)
@@ -164,97 +178,91 @@ func writeWAVAAC(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderSt
 	return decodeAACAccessUnits(w, frames, senderStart, codec.AudioSpecificConfig, "aac")
 }
 
+// latmNoConfigReason names why a CodecMP4ALATM track reached the listen check with
+// no AudioSpecificConfig. In-band (cpresent=1, or absent, which defaults to
+// in-band) learns its config from a later packet via OnCodecUpdate; the doctor
+// captures that (see rtspProber.onCodecUpdate) and overlays it, so the ASC is
+// empty only when no packet resolved the config within the capture window.
+// Out-of-band (cpresent=0) resolves its ASC from the SDP StreamMuxConfig at
+// Describe (rtsp.resolveLATMASC); a config that is missing or fails to parse
+// leaves the ASC nil.
+func latmNoConfigReason(codec audiostream.CodecMP4ALATM) string {
+	if codec.MuxConfigPresent {
+		return latmInBandUnlearnedReason
+	}
+	return latmOutOfBandMissingReason
+}
+
 // writeWAVLATM decodes a CodecMP4ALATM track's captured access units to WAV.
 // MP4A-LATM (RFC 3016) delivers AAC access units, so the doctor decodes them
 // exactly like AAC using the ASC the depacketizer extracted from the
-// StreamMuxConfig. A track that carries no ASC at describe time is Skipped with
-// the reason naming the cause that applies, the same graceful degradation as a
-// quirky AAC ASC.
+// StreamMuxConfig. writeWAV has already Skipped a track without one.
 func writeWAVLATM(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderStart time.Time) (ListenResult, error) {
 	codec, ok := track.Codec.(audiostream.CodecMP4ALATM)
 	if !ok {
 		return ListenResult{Skipped: true, SkipReason: unsupportedListenReason}, nil
 	}
-	if len(codec.AudioSpecificConfig) == 0 {
-		// A CodecMP4ALATM track reaches the listen check with no ASC in two
-		// families, and the diagnostic names the one that applies rather than
-		// handing the AAC decoder an empty config. In-band (cpresent=1, or
-		// absent, which defaults to in-band) learns its config from a later
-		// packet via OnCodecUpdate; the doctor captures that (see
-		// rtspProber.onCodecUpdate) and overlays it, so the ASC is empty here
-		// only when no packet resolved the config within the capture window.
-		// Out-of-band (cpresent=0) resolves its ASC from the SDP StreamMuxConfig
-		// at Describe (rtsp.resolveLATMASC); a config that is missing or fails
-		// to parse leaves the ASC nil.
-		reason := latmInBandUnlearnedReason
-		if !codec.MuxConfigPresent {
-			reason = latmOutOfBandMissingReason
-		}
-		return ListenResult{Skipped: true, SkipReason: reason}, nil
-	}
 	return decodeAACAccessUnits(w, frames, senderStart, codec.AudioSpecificConfig, "latm")
 }
 
-// decodeAACAccessUnits rebuilds a length-prefixed raw AAC stream from the
-// captured access units (go-aac/pcm's raw-stream framing contract: a 2-byte
-// big-endian length followed by the access unit, repeated) and decodes it
-// against asc, the AudioSpecificConfig. reasonPrefix ("aac" or "latm") labels
-// the codec in a Skipped result's reason. A decoder that refuses to construct
-// against the ASC (ErrUnsupported or ErrCorruptStream, which includes an absent
-// ASC) is a quirk of the source stream, not a tool failure, and is reported as
-// Skipped; any other failure to construct the decoder is a genuine error.
-// Shared by the CodecAAC and CodecMP4ALATM paths, which differ only in where
-// the ASC comes from.
+// decodeAACAccessUnits decodes the captured access units against asc, the
+// AudioSpecificConfig, and streams the PCM to go-wav. reasonPrefix ("aac" or
+// "latm") labels the codec in a Skipped result's reason. As in writeWAVOpus, a
+// unit the decoder rejects is skipped, and a capture in which no unit decodes is
+// Skipped. That reason carries the decoder's own, the only hint that a stream is
+// HE-AAC its ASC does not signal rather than a damaged one. An ASC the decoder
+// refuses (ErrUnsupported or ErrCorruptStream, which includes an absent ASC) is a
+// quirk of the source stream too, not a tool failure. Shared by the CodecAAC and
+// CodecMP4ALATM paths, which differ only in where the ASC comes from.
 func decodeAACAccessUnits(w io.Writer, frames []CapturedFrame, senderStart time.Time, asc []byte, reasonPrefix string) (ListenResult, error) {
-	var raw bytes.Buffer
-	for i := range frames {
-		data := frames[i].Data
-		if len(data) > aacLengthPrefixMax {
-			// An access unit this large cannot be framed by the 2-byte
-			// length prefix; drop it rather than corrupt the byte stream
-			// for every frame after it.
-			continue
-		}
-		var lp [2]byte
-		binary.BigEndian.PutUint16(lp[:], uint16(len(data))) //nolint:gosec // len(data) is bounded by the guard above.
-		raw.Write(lp[:])
-		raw.Write(data)
-	}
-
-	dec, err := aacpcm.NewDecoder(bytes.NewReader(raw.Bytes()), aacpcm.WithRawStream(asc))
+	dec, err := aacpcm.NewRawDecoder(asc)
 	if err != nil {
 		if errors.Is(err, aacpcm.ErrUnsupported) || errors.Is(err, aacpcm.ErrCorruptStream) {
 			return ListenResult{Skipped: true, SkipReason: reasonPrefix + ": " + err.Error()}, nil
 		}
 		return ListenResult{}, err
 	}
-	info := dec.Info()
+	rate, channels := dec.SampleRate(), dec.Channels()
 
-	enc, err := wavpcm.NewEncoder(w, wavpcm.Config{SampleRate: info.SampleRate, BitDepth: 16, Channels: info.Channels, Format: wav.SampleFormatPCM, Bext: buildBext(senderStart, info.SampleRate)})
-	if err != nil {
-		return ListenResult{}, err
+	var enc *wavpcm.Encoder // opened at the first unit that decodes
+	var pcm []byte
+	var totalSamples int
+	var rejected string // the decoder's reason for the last unit it refused
+	for i := range frames {
+		out, n, decErr := dec.DecodeFrame(pcm[:0], frames[i].Data)
+		if decErr != nil {
+			rejected = decErr.Error()
+			continue
+		}
+		if enc == nil {
+			// The bext chunk dates the WAV's first sample, which belongs to this
+			// unit and not to the rejected ones before it.
+			if !senderStart.IsZero() {
+				senderStart = senderStart.Add(frames[i].PTS - frames[0].PTS)
+			}
+			enc, err = wavpcm.NewEncoder(w, wavpcm.Config{SampleRate: rate, BitDepth: 16, Channels: channels, Format: wav.SampleFormatPCM, Bext: buildBext(senderStart, rate)})
+			if err != nil {
+				return ListenResult{}, err
+			}
+		}
+		if _, werr := enc.Write(out); werr != nil {
+			return ListenResult{}, werr
+		}
+		pcm = out
+		totalSamples += n
 	}
-	written, err := dec.WriteTo(enc)
-	if err != nil {
-		return ListenResult{}, err
+	if enc == nil {
+		return ListenResult{Skipped: true, SkipReason: reasonPrefix + ": no access units decoded: " + rejected}, nil
 	}
 	if err := enc.Close(); err != nil {
 		return ListenResult{}, err
 	}
 
-	bytesPerFrame := int64(2 * info.Channels)
-	var frameCount int
-	if bytesPerFrame > 0 {
-		// written is int64; divide before narrowing so a >2 GiB decode does
-		// not wrap on 32-bit builds. The quotient (a frame count) fits int.
-		frameCount = int(written / bytesPerFrame)
-	}
-
 	return ListenResult{
 		Written:     true,
-		SampleRate:  info.SampleRate,
-		Channels:    info.Channels,
-		Frames:      frameCount,
+		SampleRate:  rate,
+		Channels:    channels,
+		Frames:      totalSamples,
 		SenderStart: senderStart,
 	}, nil
 }
