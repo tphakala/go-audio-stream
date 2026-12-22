@@ -35,12 +35,13 @@ const urlOne = "rtsp://one/stream"
 // its programmed error immediately or blocks until block is closed (or ctx
 // cancels); entered is closed the first time Wait runs, so a test can rendezvous
 // on the source becoming live. When panicOnWait is set, Wait panics after
-// signalling entered, simulating a source that blows up mid-session so the
-// recoverRun live-source-close branch can be exercised.
+// signalling entered, with a lock held, simulating a source that blows up
+// mid-session so the recoverRun live-source-close branch can be exercised.
 type fakeSource struct {
 	id          int
 	waitErr     error
 	panicOnWait bool
+	panicLock   sync.Mutex
 	block       chan struct{}
 	entered     chan struct{}
 	enterOnce   sync.Once
@@ -58,6 +59,7 @@ func newFakeSource(id int) *fakeSource {
 func (f *fakeSource) Wait(ctx context.Context) error {
 	f.enterOnce.Do(func() { close(f.entered) })
 	if f.panicOnWait {
+		f.panicLock.Lock() // never released, so a second Wait would block for good
 		panic("fakeSource: Wait boom")
 	}
 	if f.block != nil {
