@@ -167,11 +167,10 @@ func (s *Server) acceptLoop() {
 func (s *Server) handle(conn net.Conn) {
 	defer s.wg.Done()
 	defer func() { _ = conn.Close() }()
-	rt := s.opts.ReadTimeout
-	if rt <= 0 {
-		rt = defaultReadTimeout
+	sc := NewConn(s.t, conn)
+	if s.opts.ReadTimeout > 0 {
+		sc.readTimeout = s.opts.ReadTimeout
 	}
-	sc := &ServerConn{t: s.t, conn: conn, readTimeout: rt}
 	s.opts.Handle(sc)
 }
 
@@ -224,7 +223,9 @@ func generateSelfSigned() (tls.Certificate, []byte, error) {
 }
 
 // ServerConn is one accepted connection with request/response and
-// injection primitives. All methods are called from the handler goroutine.
+// injection primitives. All methods are called from the handler goroutine,
+// except that InjectFrame and WriteRaw may run beside it: they touch only the
+// connection, whose writes are safe against concurrent reads and writes.
 type ServerConn struct {
 	t    *testing.T
 	conn net.Conn
@@ -245,6 +246,16 @@ type ServerConn struct {
 	// SETUP order, for a UDP HandshakeConfig. Nil for an interleaved
 	// handshake. Exposed via UDPTracks (udp.go).
 	udpTracks []UDPTrack
+}
+
+// NewConn returns a ServerConn over a connection the test supplies, for a test
+// that brings its own transport instead of dialing a Server: net.Pipe inside a
+// testing/synctest bubble, say, where a loopback socket would stop fake time
+// from advancing. A read on it fails after 10 s without data from the client. The
+// caller closes conn.
+func NewConn(t *testing.T, conn net.Conn) *ServerConn {
+	t.Helper()
+	return &ServerConn{t: t, conn: conn, readTimeout: defaultReadTimeout}
 }
 
 // fill compacts the consumed prefix of buf and appends one read from the
