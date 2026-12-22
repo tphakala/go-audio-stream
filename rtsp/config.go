@@ -73,9 +73,10 @@ type Config struct {
 	// session, whatever the other tracks and the RTCP sockets receive. Zero or
 	// negative disables it. Such a frame or datagram counts even if this client
 	// then drops it: the watchdog answers "is the peer still sending", not "is the
-	// audio still usable". Time spent inside a callback or on answering a request
-	// from the server does not count as silence, and a step of the system clock does
-	// not matter. A request itself is no sign of life.
+	// audio still usable". Time spent inside a callback does not count as silence,
+	// and a step of the system clock does not matter. In TCP mode, where the media
+	// shares the control connection, the time spent answering a request from the
+	// server does not count either, but the request itself is no sign of life.
 	ReadIdle time.Duration
 	// TLSConfig is used for rtsps. Nil means verified TLS with the URL host as
 	// the server name, unless InsecureTLS is set. A non-nil config is cloned;
