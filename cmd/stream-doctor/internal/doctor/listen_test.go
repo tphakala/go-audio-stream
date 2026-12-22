@@ -394,6 +394,15 @@ func TestWriteWAVAACCorruptStartKeepsClock(t *testing.T) {
 	if gotRes != wantRes || !bytes.Equal(got.Bytes(), want.Bytes()) {
 		t.Errorf("result = %+v, want %+v and the same bytes, bext chunk included", gotRes, wantRes)
 	}
+
+	// Without a sender clock there is no start to move.
+	undated, err := writeWAV(&bytes.Buffer{}, track, frames, time.Time{})
+	if err != nil {
+		t.Fatalf("writeWAV without a sender clock: %v", err)
+	}
+	if !undated.SenderStart.IsZero() {
+		t.Errorf("SenderStart = %v without a sender clock, want the zero time", undated.SenderStart)
+	}
 }
 
 // A capture in which nothing decodes must be reported as Skipped, never as a
