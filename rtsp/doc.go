@@ -48,10 +48,13 @@
 // far apart. A step back of more than half the 32-bit timestamp range looks like a
 // jump forward, and a new SSRC starts PTS over at 0. A silence, a loss or a bad
 // timestamp around a step, or an unusual decode order of video, can be misread,
-// and PTS can then go back or stay off for good. Over TCP, a late packet from
-// before the step can get a PTS that is ahead by the whole step. The PTS of the
-// frames after it is not affected, but MediaGap can miss a loss for about half a
-// second.
+// and PTS can then go back or stay off for good. Over TCP, the stamp immediately
+// before the latest clock step back is remembered for late packet placement. It is
+// used only when the packet would otherwise land more than half a second ahead of
+// the current stamp and is closer to the remembered stamp. If another step back
+// replaces it, or either condition is false, a packet from before a step can still
+// get a PTS ahead by the whole step. It does not move the timeline, but MediaGap can
+// miss a loss for about half a second.
 //
 // When the sequence numbers start over together with the clock, the packets look
 // late until the numbers have passed the old highest one. Over UDP they are dropped
