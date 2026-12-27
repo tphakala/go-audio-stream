@@ -184,6 +184,43 @@ func TestReordererWindowOverflowForceRelease(t *testing.T) {
 	}
 }
 
+// A jump behind a missing packet releases what the window has no room for and the run
+// that follows it. The new packet follows at once only when that empties the buffer and
+// more numbers are missing than reordering explains.
+func TestReordererJumpBehindBuffered(t *testing.T) {
+	t.Parallel()
+	upTo227 := make([]uint16, 0, 126)
+	for seq := uint16(102); seq <= 227; seq++ {
+		upTo227 = append(upTo227, seq)
+	}
+	for _, tc := range []struct {
+		name     string
+		buffered []uint16 // behind the missing 101
+		jump     uint16
+		want     []uint16
+		held     int
+	}{
+		{"one run", []uint16{102, 103, 104}, 229, []uint16{102, 103, 104, 229}, 0},
+		{"a second gap", []uint16{102, 105}, 229, []uint16{102}, 2},
+		{"an overtaken neighbour", upTo227, 229, upTo227, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var r rtp.Reorderer
+			out := r.Push(100, nil, nil)
+			for _, seq := range tc.buffered {
+				out = r.Push(seq, nil, out)
+			}
+			if out = r.Push(tc.jump, nil, out); !seqsEqual(out, tc.want) {
+				t.Errorf("push %d: got %v, want %v", tc.jump, seqs(out), tc.want)
+			}
+			if st := r.Stats(); st.Buffered != tc.held {
+				t.Errorf("Buffered = %d, want %d", st.Buffered, tc.held)
+			}
+		})
+	}
+}
+
 // A force-release whose walk passes over an already-BUFFERED slot must evict
 // that slot into the released output WITHOUT counting it as forced loss: only
 // the genuinely-missing sequence numbers the walk skips are forced. This

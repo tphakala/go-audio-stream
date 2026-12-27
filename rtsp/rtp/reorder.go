@@ -61,11 +61,12 @@ func ahead(a, b uint16) int {
 // more than MaxReorderWindow ahead of the release point first force-releases
 // the oldest buffered slots (advancing the release point past the gap and
 // counting the skipped sequence numbers as forced loss) until it fits, then
-// buffers. If nothing is buffered by then, the packet is released at once and the
-// release point moves past it, so any packet it overtook counts as late. A stray
-// number far ahead can therefore cost about 100 packets, when 28 or more are lost
-// right after it. A packet before the release point (already released or too late)
-// is dropped and counted as late; it is not emitted.
+// buffers. If nothing is buffered by then and the packet is still more than 100 ahead,
+// it is released at once and the release point moves past it, so a packet it overtook is
+// late or begins a restart (see below). A stray number a little further ahead can
+// therefore cost about 100 packets when others near it are lost or overtaken. A packet
+// before the release point (already released or too late) is dropped and counted as
+// late; it is not emitted.
 //
 // A packet more than 100 behind the last one before the release point is kept until
 // the next Push, because the sender may have started its sequence numbers over. When
@@ -102,7 +103,9 @@ func (r *Reorderer) Push(seq uint16, payload []byte, out []Released) []Released 
 	}
 
 	if d >= MaxReorderWindow {
-		for r.buffered > 0 && ahead(seq, r.nextSeq) >= MaxReorderWindow {
+		// Go on over a run that the forced release has reached, so that a buffer which
+		// holds nothing else is empty behind the loop.
+		for r.buffered > 0 && (ahead(seq, r.nextSeq) >= MaxReorderWindow || r.slots[r.nextSeq%MaxReorderWindow].present) {
 			idx := r.nextSeq % MaxReorderWindow
 			if r.slots[idx].present {
 				out = append(out, Released{Seq: r.slots[idx].seq, Payload: r.slots[idx].payload})
@@ -113,9 +116,9 @@ func (r *Reorderer) Push(seq uint16, payload []byte, out []Released) []Released 
 			}
 			r.nextSeq++
 		}
-		if r.buffered == 0 {
-			// None of the numbers before this one has arrived, so this is a jump or a
-			// long loss. Waiting for them would hold up the next 127 packets.
+		if r.buffered == 0 && ahead(seq, r.nextSeq) > maxMisorder {
+			// More numbers are missing before this one than reordering explains, so this
+			// is a jump or a long loss. Waiting for them would hold up the next 127 packets.
 			r.forced += uint64(ahead(seq, r.nextSeq))
 			r.nextSeq = seq
 		}
@@ -187,7 +190,7 @@ type ReorderStats struct {
 	// next packet shows that it did not begin a restart.
 	Late uint64
 	// Forced is the number of sequence numbers skipped by window-overflow
-	// force-releases (a lower bound on genuinely lost packets).
+	// force-releases. Not all of their packets are lost: some can come later.
 	Forced uint64
 	// Buffered is the number of packets currently held awaiting release.
 	Buffered int
