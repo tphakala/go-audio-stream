@@ -22,7 +22,9 @@ type Stream struct {
 	// position that the last jump led to. left is an earlier stamp that the next one is
 	// measured from as well. See place.
 	last, left stamp
+	before     stamp
 	jumped     bool
+	stepped    bool
 	since      int64
 	// spacing is the last distance forward between two packets that was not a jump,
 	// in ticks.
@@ -125,6 +127,7 @@ func (s *Stream) Observe(h Header) Update {
 func (s *Stream) start(ts uint32) uint64 {
 	s.last = stamp{ts, int64(ts)}
 	s.left, s.jumped, s.spacing = s.last, false, 0
+	s.before, s.stepped = stamp{}, false
 	return uint64(ts)
 }
 
@@ -165,9 +168,10 @@ func (s *Stream) start(ts uint32) uint64 {
 //     more so the further apart the packets are. The timeline goes back.
 //   - Soon after a step back, a silence, a loss or a bad stamp can look like the end of
 //     a bad stamp. The timeline can then go back, or stay off for good.
-//   - A late packet from before a step back is placed ahead by the whole step when the
-//     clock before the step is forgotten, or when its stamp is more than half a second
-//     before the last one of that clock. The timeline does not move.
+//   - A late packet from before a step is placed ahead by the whole step when a later
+//     step back replaces the remembered pre-step stamp, or when the packet would not
+//     land more than half a second ahead of the current stamp or is not closer to the
+//     remembered stamp than to the current one. The timeline does not move.
 //   - A packet more than maxMisorder behind that is late after all moves the
 //     timeline. The next packet in order normally returns it.
 //   - When the sequence numbers start over at most maxMisorder back, the packets look
@@ -188,10 +192,14 @@ func (s *Stream) place(ts uint32, late bool) uint64 {
 	}
 	pos := prev.pos + d
 	if late {
+		if e := s.before.to(ts); s.stepped && d > limit && max(e, -e) < d {
+			pos = s.before.pos + e
+		}
 		return uint64(max(pos, 0))
 	}
 	if d < -limit {
 		pos = prev.pos + s.spacing
+		s.before, s.stepped = prev, true
 	} else if jumped && pos-s.since > limit {
 		jumped = false // the sender keeps to its new clock
 	}

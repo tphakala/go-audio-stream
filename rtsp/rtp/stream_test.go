@@ -171,6 +171,43 @@ func TestObserveClockStep(t *testing.T) {
 			want:   []uint64{9000, 9020, 9040, 9340, 9640, 18040},
 		},
 		{
+			name:   "late packet from before the latest step",
+			seq:    []uint16{10, 11, 13, 14, 15, 12, 16},
+			stamps: []int64{9000, 9020, 5000, 5300, 5600, 9040, 5620},
+			want:   []uint64{9000, 9020, 9040, 9340, 9640, 9040, 9660},
+		},
+		{
+			name:   "repeated late packet from before the step",
+			seq:    []uint16{20000, 20002, 1, 20001, 2, 26, 27, 20001, 28},
+			stamps: []int64{9000, 9040, 0, 9020, 20, 500, 520, 9020, 540},
+			want:   []uint64{9000, 9040, 9080, 9020, 9100, 9580, 9600, 9020, 9620},
+		},
+		{
+			name:   "late packet nearer to the last pre-step stamp",
+			seq:    []uint16{299, 300, 150, 240, 301},
+			stamps: []int64{10000, 10020, 7020, 8820, 10040},
+			want:   []uint64{10000, 10020, 10040, 8820, 10040},
+		},
+		{
+			name:   "late packets after a sequence restart stay on the new clock",
+			seq:    []uint16{121, 122, 1, 11, 60, 122, 123},
+			stamps: []int64{9000, 9020, 0, 200, 1180, 2420, 2440},
+			want:   []uint64{9000, 9020, 9040, 9240, 10220, 11460, 11480},
+		},
+		{
+			name:   "decode order is unchanged",
+			seq:    []uint16{1, 3, 2, 4, 5},
+			stamps: []int64{0, 1000, 4000, 2000, 3000},
+			want:   []uint64{0, 1000, 4000, 2000, 3000},
+		},
+		{
+			name:   "new SSRC clears remembered pre-step stamp",
+			seq:    []uint16{1, 2, 3, 4, 5, 1, 2, 1, 3},
+			ssrc:   []uint32{7, 7, 7, 7, 7, 8, 8, 8, 8},
+			stamps: []int64{9000, 9020, 5000, 5020, 1000, 1000, 1020, 5020, 1040},
+			want:   []uint64{9000, 9020, 9040, 9060, 9080, 1000, 1020, 5020, 1040},
+		},
+		{
 			name:   "a late packet after the step",
 			seq:    []uint16{10, 11, 13, 12, 14, 15},
 			stamps: []int64{9000, 9020, 5000, 9040, 5020, 5040},
@@ -273,6 +310,47 @@ func TestObserveClockStep(t *testing.T) {
 				t.Errorf("Timestamp = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func TestObserveLatePacketDoesNotMoveTimeline(t *testing.T) {
+	t.Parallel()
+	s := rtp.Stream{ClockRate: 1000}
+	for _, h := range []rtp.Header{
+		hdr(200, 9000, 7),
+		hdr(201, 9020, 7),
+		hdr(203, 9040, 7), // one sequence number was skipped
+	} {
+		u := s.Observe(h)
+		if u.Duplicate || u.Timestamp != uint64(h.Timestamp) {
+			t.Fatalf("in-order packet %+v = %+v", h, u)
+		}
+	}
+
+	late := s.Observe(hdr(103, 7000, 7)) // exactly 100 behind the highest sequence
+	if !late.Duplicate || late.Gap != 0 || late.Timestamp != 7000 {
+		t.Fatalf("late packet = %+v, want duplicate, no gap, and its old position", late)
+	}
+
+	next := s.Observe(hdr(204, 9060, 7))
+	if next.Duplicate || next.Gap != 0 || next.Timestamp != 9060 {
+		t.Fatalf("packet after late packet = %+v, want in-order position 9060", next)
+	}
+	if got := s.Stats(); got.SeqGaps != 1 || got.Duplicates != 1 {
+		t.Fatalf("stats = %+v, want one gap and one duplicate", got)
+	}
+}
+
+func TestObservePacketBeyondMaxMisorderIsNotLate(t *testing.T) {
+	t.Parallel()
+	s := rtp.Stream{ClockRate: 1000}
+	for _, h := range []rtp.Header{hdr(200, 9000, 7), hdr(201, 9020, 7), hdr(203, 9040, 7)} {
+		s.Observe(h)
+	}
+
+	u := s.Observe(hdr(102, 7000, 7)) // 101 behind: duplicate, but no longer late
+	if !u.Duplicate || u.Gap != 0 || u.Timestamp != 9060 {
+		t.Fatalf("packet beyond max misorder = %+v, want duplicate, no gap, and step placement", u)
 	}
 }
 
