@@ -78,9 +78,10 @@ type Update struct {
 	// count goes on from the new numbers, and Gap is 0. A unit that began before the
 	// restart does not continue in them.
 	Restart bool
-	// ClockStep is true when Timestamp treats this packet's stamp as a step back of
-	// the sender's clock. One bad stamp looks the same. An earlier pair of RTP and
-	// wall-clock time does not hold for the new clock.
+	// ClockStep is true when this packet's stamp is so far behind that the sender's
+	// clock has probably stepped back. One bad stamp looks the same, and so does a
+	// packet that is late by as much. An earlier pair of RTP and wall-clock time does
+	// not hold for the new clock.
 	ClockStep bool
 }
 
@@ -155,8 +156,8 @@ func (s *Stream) start(ts uint32) uint64 {
 	return uint64(ts)
 }
 
-// place returns the position of the timestamp ts on the timeline and whether it took
-// ts for a step back, and moves the timeline there unless the packet is late.
+// place returns the position of the timestamp ts on the timeline and whether ts is far
+// enough behind for a step back, and moves the timeline there unless the packet is late.
 //
 // A stamp far behind the last one has two possible reasons: the sender's clock
 // stepped back for good, or this one stamp is bad. Only later packets show which,
@@ -176,7 +177,8 @@ func (s *Stream) start(ts uint32) uint64 {
 //
 // Far means more than half a second. Anything less can be jitter, and following it
 // back is right. A late packet belongs to a time already passed, so it is placed by
-// its distance but says nothing about the clock.
+// its distance and does not move the timeline. One that is far behind still counts as a
+// step back, because the sequence numbers can have started over at most maxMisorder back.
 //
 // Some input can be read in two ways, and these limits follow from the choice:
 //
@@ -212,10 +214,10 @@ func (s *Stream) place(ts uint32, late bool) (at uint64, step bool) {
 		prev, d, jumped = s.left, e, false
 	}
 	pos := prev.pos + d
-	if late {
-		return uint64(max(pos, 0)), false
-	}
 	step = d < -limit
+	if late {
+		return uint64(max(pos, 0)), step
+	}
 	if step {
 		pos = prev.pos + s.spacing
 	} else if jumped && pos-s.since > limit {

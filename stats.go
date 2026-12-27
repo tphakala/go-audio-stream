@@ -83,10 +83,11 @@ type TrackStats struct {
 	// which is acceptable for a diagnostic.
 	LastFrameAt time.Time
 	// SenderClock is the RTP-to-wall-clock correspondence from the track's
-	// most recent RTCP Sender Report, invalid until one arrives, and again from
-	// an SSRC reset or a step back of the sender's clock until the next one. Only
-	// the sources that receive RTCP populate it: rtsp, and udpsource when
-	// RTCPListenAddr or RTCPMux is set. The others leave it invalid.
+	// most recent RTCP Sender Report, invalid until one arrives. An SSRC reset
+	// clears it until the next one, and so does a step back of the sender's clock
+	// normally, see SenderClock. Only the sources that receive RTCP populate it:
+	// rtsp, and udpsource when RTCPListenAddr or RTCPMux is set. The others leave
+	// it invalid.
 	SenderClock SenderClock
 }
 
@@ -126,8 +127,8 @@ type SenderClock struct {
 	// the pair; 0 when the SDP declared no usable rate.
 	ClockRate int
 	// Valid is true once a Sender Report supplied the pair since the track's
-	// last SSRC change or step back of the sender's clock; the zero value is
-	// invalid.
+	// last SSRC change or noticed step back of the sender's clock; the zero
+	// value is invalid.
 	Valid bool
 }
 

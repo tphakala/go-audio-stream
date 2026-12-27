@@ -406,6 +406,7 @@ func TestClockStepClearsSenderClock(t *testing.T) {
 	}{
 		{"step", []event{packet(501)}, false},
 		{"with restarted sequence numbers", []event{packet(1)}, false},
+		{"with sequence numbers restarted a little back", []event{packet(450)}, false},
 		{"report of the new clock first", []event{report, packet(501)}, true},
 		{"report of the new clock after", []event{packet(501), report}, true},
 	} {
