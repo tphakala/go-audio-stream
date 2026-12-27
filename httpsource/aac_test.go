@@ -315,7 +315,7 @@ func TestAACProbeStopsWhenSettled(t *testing.T) {
 			defer close(release)
 			srv := httptest.NewServer(serveThenPark(ctAudioAAC, tc.prefix, release))
 			defer srv.Close()
-			c, err := Open(t.Context(), Config{URL: srv.URL, Timeout: 2 * time.Second})
+			c, err := Open(t.Context(), Config{URL: srv.URL})
 			if err == nil {
 				_ = c.Close()
 			}
