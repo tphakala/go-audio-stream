@@ -53,12 +53,17 @@
 // frames after it is not affected, but MediaGap can miss a loss for about half a
 // second.
 //
-// When the sequence numbers start over together with the clock, the packets look
-// late until the numbers have passed the old highest one. Over UDP they are dropped
-// until then. Over TCP they are delivered, and PTS goes back with the clock if the
-// numbers start over at most 100 back, or a little further after a small step.
-// Numbers that start over from more than 32768 back look like a jump forward
-// instead: PTS goes on, and SeqGap reports packets that were never lost.
+// When the sender starts its sequence numbers over without a new SSRC, two packets
+// in a row with the new numbers show it. Both are delivered, the first one counts in
+// TrackStats.Duplicates, the restart adds nothing to SeqGap, and from the second one
+// on the Receiver Reports go on with the new numbers. That needs numbers that start
+// over more than 100 and less than about 32768 back. When they start over at most
+// 100 back, the packets look late until the numbers have passed the old highest one:
+// over UDP they are dropped until then, and over TCP they are delivered with a PTS
+// that follows their own timestamps, also back. Over UDP, while a packet is missing,
+// numbers that start over up to 228 back can look late as well. From about 32768
+// back on it looks like a jump forward instead: PTS goes on, and SeqGap reports
+// packets that were never lost.
 //
 // Frame.MediaGap compares the RTP timestamps with the length of the frames, so
 // it is measured for L16, G.711, G.726, Opus on its 48000 Hz clock and MP3. It
@@ -70,11 +75,11 @@
 // about a second. That starts over when the length changes, or when at least
 // every second packet begins with a gap for a while, and media missing in the
 // meantime is not reported later. It is always 0 for tracks delivered raw. Over
-// TCP a repeated or late packet is delivered too, with a MediaGap of 0 and
-// without counting its length, so a consumer that plays it is ahead of the
-// sender by that much. A sender that stalls and then sends the backlog under
-// one late timestamp is reported as a gap, although no media is missing: when
-// the backlog arrives, it looks exactly like one.
+// TCP a repeated packet, or one at most 100 late, is delivered too, with a
+// MediaGap of 0 and without counting its length, so a consumer that plays it is
+// ahead of the sender by that much. A sender that stalls and then sends the
+// backlog under one late timestamp is reported as a gap, although no media is
+// missing: when the backlog arrives, it looks exactly like one.
 //
 // Several details are deliberately coarse for now, and each says so where it is
 // implemented: Receiver Reports carry no jitter or fraction-lost estimate, and

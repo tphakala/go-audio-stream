@@ -85,10 +85,10 @@ func (g *Gap) Next(ts, clock, samples, rate uint64) time.Duration {
 }
 
 // Repeat takes note of a frame whose sequence number did not advance. A true
-// duplicate lies before the position and leaves it alone. A sender that restarts
-// its sequence numbers without a new SSRC makes every packet look like one until
-// the count catches up; those frames are delivered, so they must not add up to a
-// gap when it does.
+// duplicate lies before the position and leaves it alone. A sender that starts
+// its sequence numbers over at most 100 back, without a new SSRC, makes every
+// packet look like one until the count catches up; those frames are delivered, so
+// they must not add up to a gap when it does.
 func (g *Gap) Repeat(ts, clock, samples, rate uint64) {
 	if clock == 0 || rate == 0 || ts+samples*clock/rate <= g.end {
 		return

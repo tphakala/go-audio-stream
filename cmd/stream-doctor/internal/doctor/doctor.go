@@ -442,9 +442,10 @@ func (r *runner) listen() {
 	// bext chunk inline from senderStart via Config.Bext (see buildBext in
 	// bext.go); HTTP sources and cameras that send no Sender Reports leave
 	// senderStart at its zero value and the WAV stays plain RIFF/WAVE, with no
-	// bext chunk.
+	// bext chunk. So does an SSRC change, after which the clock and the first
+	// frame can belong to different sources.
 	var senderStart time.Time
-	if sc := r.report.Capture.SenderClock; sc.Valid && len(r.frames) > 0 {
+	if sc := r.report.Capture.SenderClock; sc.Valid && r.report.Capture.SSRCResets == 0 && len(r.frames) > 0 {
 		senderStart = sc.WallClock(r.frames[0].RTPTime)
 	}
 

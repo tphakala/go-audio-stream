@@ -731,6 +731,32 @@ func TestDeliverAACSeqGapCarriesToReassembledAU(t *testing.T) {
 	}
 }
 
+// The first packet after a restart can begin a unit, so the partial unit from before
+// it goes at that packet and not at the next one.
+func TestAACFragmentAcrossSequenceRestart(t *testing.T) {
+	t.Parallel()
+	tr := trackFromMedia(t, aacMedia("48000/2", "1190"))
+	var got [][]byte
+	c := &Client{cfg: Config{OnFrame: func(f audiostream.Frame) { got = append(got, bytes.Clone(f.Data)) }}}
+	for _, p := range []struct {
+		seq    uint16
+		marker bool
+		half   []byte
+	}{
+		{20000, false, []byte{1, 2}},
+		{1, false, []byte{3, 4}},
+		{2, true, []byte{5, 6}},
+	} {
+		c.process(tr, rtp.Packet{
+			Header:  rtp.Header{Version: 2, Marker: p.marker, PayloadType: 97, SequenceNumber: p.seq, SSRC: 1},
+			Payload: buildAUFragment(4, p.half),
+		}, time.Unix(1, 0))
+	}
+	if len(got) != 1 || !bytes.Equal(got[0], []byte{3, 4, 5, 6}) {
+		t.Errorf("delivered % x, want only the unit sent after the restart", got)
+	}
+}
+
 // TestDeliverAACMalformedRetainsGap covers the other no-frame path: a malformed
 // packet carrying a gap must retain that gap and drain it onto the next good
 // frame, and a plain gap in between (resetDepacketizer(false)) must not wipe it.

@@ -325,3 +325,42 @@ func TestObserveRecoversFromOneBadStamp(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamSequenceRestart(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		seqs    []uint16
+		want    string // per packet: . in order or after a loss, d duplicate or late, 1 and 2 the packets of a restart
+		highest uint32
+		lost    uint64
+	}{
+		{"after a wrap and a loss", []uint16{65535, 300, 1, 2, 3}, "..12.", 3, 0},
+		{"101 back", []uint16{300, 199, 200, 201}, ".12.", 201, 0}, // the second packet is only 100 back
+		{"100 back", []uint16{300, 200, 201, 202}, ".ddd", 300, 0},
+		{"second packet lost", []uint16{300, 1, 3, 4, 6}, ".112.", 6, 1},
+		{"old packets that do not follow each other", []uint16{300, 1, 301, 2, 302}, ".1.1.", 302, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var s rtp.Stream
+			var got []byte
+			for _, seq := range tc.seqs {
+				kind := byte('.')
+				switch u := s.Observe(hdr(seq, 0, 7)); {
+				case u.Restart && u.Duplicate:
+					kind = '1'
+				case u.Restart && u.Gap == 0:
+					kind = '2'
+				case u.Duplicate:
+					kind = 'd'
+				}
+				got = append(got, kind)
+			}
+			st := s.Stats()
+			if string(got) != tc.want || st.ExtendedHighestSeq != tc.highest || st.SeqGaps != tc.lost {
+				t.Errorf("updates %s, highest %d, lost %d; want %s, %d, %d", got, st.ExtendedHighestSeq, st.SeqGaps, tc.want, tc.highest, tc.lost)
+			}
+		})
+	}
+}

@@ -16,22 +16,24 @@ type slot struct {
 }
 
 // Reorderer resequences UDP RTP packets by 16-bit sequence number. It emits
-// packets in strictly ascending sequence order, tolerating reordering within
-// MaxReorderWindow and declaring loss when the window forces a release. It is
-// pure and does no I/O. It is not safe for concurrent use; the UDP receive
-// goroutine drives one Reorderer per track. The zero value is ready to use.
+// packets in strictly ascending sequence order, except where the sender starts its
+// numbers over, tolerating reordering within MaxReorderWindow and declaring loss
+// when the window forces a release. It is pure and does no I/O. It is not safe for
+// concurrent use; the UDP receive goroutine drives one Reorderer per track. The
+// zero value is ready to use.
 type Reorderer struct {
 	initialized bool
 	nextSeq     uint16 // next sequence number to release
 	slots       [MaxReorderWindow]slot
 	buffered    int
+	first       slot // may be the first packet after a restart; the next one shows it
 	late        uint64
 	forced      uint64
 }
 
-// Released is one packet the Reorderer emits, in sequence order. Payload is a
-// copy the Reorderer owns; the receive goroutine must have copied the
-// datagram into the Reorderer, because the socket receive buffer is reused.
+// Released is one packet the Reorderer emits. Payload is a copy the Reorderer
+// owns; the receive goroutine must have copied the datagram into the Reorderer,
+// because the socket receive buffer is reused.
 type Released struct {
 	// Seq is the packet's 16-bit RTP sequence number.
 	Seq uint16
@@ -49,7 +51,7 @@ func ahead(a, b uint16) int {
 }
 
 // Push inserts one arrived packet, identified by its 16-bit sequence number,
-// and returns every packet now releasable in ascending sequence order (into
+// and returns every packet now releasable in the order to deliver them (into
 // the caller-provided out slice, which is truncated and reused). payload must
 // be a copy the Reorderer may retain. Push never blocks and never panics.
 //
@@ -61,6 +63,11 @@ func ahead(a, b uint16) int {
 // counting the skipped sequence numbers as forced loss) until it fits, then
 // buffers. A packet before the release point (already released or too late)
 // is dropped and counted as late; it is not emitted.
+//
+// A packet more than 100 behind the last one before the release point is kept until
+// the next Push, because the sender may have started its sequence numbers over. When
+// the next number follows it directly, every buffered packet is released, then these
+// two, and the release point is behind them. Otherwise the packet was only late.
 func (r *Reorderer) Push(seq uint16, payload []byte, out []Released) []Released {
 	out = out[:0]
 
@@ -69,9 +76,25 @@ func (r *Reorderer) Push(seq uint16, payload []byte, out []Released) []Released 
 		r.nextSeq = seq
 	}
 
+	if first := r.first; first.present {
+		r.first = slot{}
+		if seq == first.seq+1 {
+			out = r.Flush(out)
+			r.nextSeq = seq + 1
+			return append(out, Released{Seq: first.seq, Payload: first.payload}, Released{Seq: seq, Payload: payload})
+		}
+		r.late++
+	}
+
 	d := ahead(seq, r.nextSeq)
 	if d < 0 {
-		r.late++
+		// Measured from the last number released. Behind a missing packet, higher
+		// ones can be waiting, so a restart up to 228 back can look late then.
+		if r.nextSeq-1-seq > maxMisorder { // uint16, wraps
+			r.first = slot{present: true, seq: seq, payload: payload}
+		} else {
+			r.late++
+		}
 		return out
 	}
 
@@ -151,7 +174,8 @@ func (r *Reorderer) Reset() {
 // ReorderStats is a snapshot of a Reorderer's cumulative counters.
 type ReorderStats struct {
 	// Late is the number of packets dropped for arriving before the release
-	// point (duplicates or too-late reorders).
+	// point (duplicates or too-late reorders). One far behind counts only when the
+	// next packet shows that it did not begin a restart.
 	Late uint64
 	// Forced is the number of sequence numbers skipped by window-overflow
 	// force-releases (a lower bound on genuinely lost packets).

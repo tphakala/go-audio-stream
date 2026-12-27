@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"runtime"
 	"slices"
@@ -723,6 +724,41 @@ func TestRTPClockStepKeepsPTSGoing(t *testing.T) {
 	const ms = time.Millisecond
 	if want := []time.Duration{0, 20 * ms, 40 * ms, 60 * ms}; !slices.Equal(got, want) {
 		t.Errorf("PTS = %v, want %v", got, want)
+	}
+}
+
+func TestRTPSequenceRestart(t *testing.T) {
+	t.Parallel()
+	for _, reorder := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reorder=%t", reorder), func(t *testing.T) {
+			t.Parallel()
+			type frame struct {
+				data          byte
+				pts, mediaGap time.Duration
+				seqGap        int
+			}
+			var got []frame
+			c := &Client{cfg: Config{
+				Mode: ModeRTP, PayloadType: 111, Codec: audiostream.CodecOpus{}, ClockRate: 48000, Reorder: reorder,
+				OnFrame: func(f audiostream.Frame) { got = append(got, frame{f.Data[1], f.PTS, f.MediaGap, f.SeqGap}) },
+			}}
+			if err := c.resolveFormat(); err != nil {
+				t.Fatalf("resolveFormat: %v", err)
+			}
+			for i, p := range []struct {
+				seq uint16
+				ts  uint32
+			}{{19999, 960000}, {20000, 960960}, {0, 0}, {1, 960}, {2, 1920}} {
+				c.handleDatagram(rtpPacket(111, p.seq, p.ts, 7, []byte{0x78, byte(i + 1)}), time.Unix(1, 0))
+			}
+			const ms = time.Millisecond
+			if want := []frame{{1, 0, 0, 0}, {2, 20 * ms, 0, 0}, {4, 60 * ms, 20 * ms, 0}, {5, 80 * ms, 0, 0}}; !slices.Equal(got, want) {
+				t.Errorf("delivered %v, want %v", got, want)
+			}
+			if st := c.Stats().Tracks[0]; st.Duplicates != 1 || st.SeqGaps != 0 {
+				t.Errorf("Duplicates = %d, SeqGaps = %d, want 1 and 0", st.Duplicates, st.SeqGaps)
+			}
+		})
 	}
 }
 
@@ -1540,4 +1576,19 @@ func TestRTPAACFormatReportsASC(t *testing.T) {
 	if f.SampleRate != 0 || f.Channels != 0 {
 		t.Errorf("SampleRate=%d Channels=%d, want 0/0 for a compressed codec", f.SampleRate, f.Channels)
 	}
+}
+
+// The packet dropped at a restart began the unit that the next one ends, so there is
+// nothing to deliver. What was reassembled before it must not stand in.
+func TestRTPAACFragmentResetOnRestart(t *testing.T) {
+	t.Parallel()
+	c := &Client{cfg: aacRTPCfg(func(f audiostream.Frame) { t.Errorf("delivered % x, want nothing", f.Data) })}
+	if err := c.resolveFormat(); err != nil {
+		t.Fatalf("resolveFormat: %v", err)
+	}
+	half := func(b ...byte) []byte { return buildAACHBR([][]byte{aacAUHeader16(4, 0)}, [][]byte{b}) }
+	now := time.Unix(1, 0)
+	c.handleDatagram(rtpPacket(97, 20000, 1000, 5, half(1, 2)), now)
+	c.handleDatagram(rtpPacket(97, 1, 2000, 5, half(3, 4)), now)
+	c.handleDatagram(withMarker(rtpPacket(97, 2, 2000, 5, half(5, 6))), now)
 }

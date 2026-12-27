@@ -373,3 +373,38 @@ func TestStreamCompactPreservesPartialFrame(t *testing.T) {
 		t.Fatalf("got %d AUs after completion, want the second", len(got))
 	}
 }
+
+func TestStreamTagBehindFrame(t *testing.T) {
+	stream, aus := adtsFrames(3, 40)
+	frame := len(stream) / 3
+	tag := func(magic string) []byte { return append([]byte(magic), make([]byte, 125)...) }
+	otherRate := bytes.Clone(stream)
+	for i := range 3 {
+		copy(otherRate[i*frame:], adtsHeaderFull(aacProfile, aacSRIdx+1, aacChanCfg, frame, 0, false))
+	}
+	for _, tc := range []struct {
+		name string
+		body []byte
+		want [][]byte
+		gaps uint64
+	}{
+		// A tag at the end leaves a short tail, which counts as a second gap.
+		{"ID3v1 at the end", slices.Concat(stream, tag("TAG")), aus, 2},
+		{"APE at the end", slices.Concat(stream, tag("APETAGEX")), aus, 2},
+		{"ID3v2 between frames", slices.Concat(stream, tag("ID3"), stream), slices.Concat(aus, aus), 1},
+		{"behind a false header, not synced", slices.Concat(stream[:7], make([]byte, frame-7), tag("TAG"), stream), aus, 2},
+		{"no tag, another rate", slices.Concat(stream, otherRate), slices.Concat(aus[:2], aus), 2},
+		{"no tag, a frame cut short", slices.Concat(stream[:2*frame+20], stream), slices.Concat(aus[:2], aus), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStream(0)
+			s.Feed(tc.body)
+			s.SetEOF()
+			got := drainAll(s)
+			s.Finish()
+			if !slices.EqualFunc(got, tc.want, bytes.Equal) || s.GapCount() != tc.gaps {
+				t.Errorf("delivered %d access units with %d gaps, want %d with %d", len(got), s.GapCount(), len(tc.want), tc.gaps)
+			}
+		})
+	}
+}

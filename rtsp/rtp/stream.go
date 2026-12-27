@@ -16,6 +16,10 @@ type Stream struct {
 	ssrc    uint32
 	lastSeq uint16
 	cycles  uint16
+	// mayRestart is true when the last packet may have been the first one after a
+	// restart, and restartSeq is the number that confirms it. See Observe.
+	mayRestart bool
+	restartSeq uint16
 
 	// last is the stamp of the last packet that was not late. jumped is true after a
 	// jump, until later stamps show whether the sender meant it, and since is then the
@@ -45,8 +49,8 @@ type stamp struct {
 func (a stamp) to(ts uint32) int64 { return int64(int32(ts - a.ts)) }
 
 // maxMisorder is how many packets behind the highest sequence number a packet can be
-// and still count as late, as in RFC 3550 appendix A.1. One further behind means that
-// the sender restarted its count.
+// and still count as late, as in RFC 3550 appendix A.1. Two in a row further behind
+// mean that the sender restarted its count.
 const maxMisorder = 100
 
 // Update reports what one observed packet implies for a Stream.
@@ -64,13 +68,20 @@ type Update struct {
 	// reset its sequence and timestamp state.
 	SSRCReset bool
 	// Duplicate is true when the sequence number did not advance (a
-	// duplicate or an old reordered packet). The caller may still use the
-	// packet; over in-order TCP transport this is rare.
+	// duplicate, an old reordered packet, or the first packet of a restart).
+	// The caller may still use the packet; over in-order TCP transport this is
+	// rare.
 	Duplicate bool
+	// Restart is true for the two packets by which a sender shows that it started
+	// its sequence numbers over without a new SSRC. The first one also has
+	// Duplicate, because a single old packet looks the same. With the second one the
+	// count goes on from the new numbers, and Gap is 0. A unit that began before the
+	// restart does not continue in them.
+	Restart bool
 }
 
 // Observe folds one parsed header into the Stream and reports the loss,
-// timing, and SSRC implications. It updates the Stream's cumulative
+// timing, restart, and SSRC implications. It updates the Stream's cumulative
 // counters.
 func (s *Stream) Observe(h Header) Update {
 	s.received++
@@ -81,6 +92,9 @@ func (s *Stream) Observe(h Header) Update {
 		s.lastSeq = h.SequenceNumber
 		return Update{Timestamp: s.start(h.Timestamp)}
 	}
+
+	restart := s.mayRestart && h.SequenceNumber == s.restartSeq
+	s.mayRestart = false
 
 	if h.SSRC != s.ssrc {
 		s.ssrc = h.SSRC
@@ -95,6 +109,12 @@ func (s *Stream) Observe(h Header) Update {
 	var gap uint64
 	dup := false
 	switch {
+	case restart:
+		// The second of two packets in a row with new numbers, as in RFC 3550
+		// appendix A.1, except that any other packet in between ends the wait and
+		// that a jump forward of any size counts as loss. Tested first, because this
+		// packet can be close enough behind to look late.
+		s.lastSeq, s.cycles, s.seqGaps = h.SequenceNumber, 0, 0
 	case d == 0:
 		// Same sequence number: a duplicate.
 		dup = true
@@ -106,10 +126,9 @@ func (s *Stream) Observe(h Header) Update {
 		}
 		s.lastSeq = h.SequenceNumber
 	default:
-		// d >= 0x8000: a backward step, an old or reordered packet. Over
-		// in-order TCP transport this is a genuine duplicate or a rare
-		// reorder, so it does not advance the sequence view and is never
-		// counted as tens of thousands of lost packets.
+		// d >= 0x8000: a backward step, an old or reordered packet or the
+		// first one of a restart. It does not advance the sequence view and is
+		// never counted as tens of thousands of lost packets.
 		dup = true
 	}
 
@@ -118,7 +137,10 @@ func (s *Stream) Observe(h Header) Update {
 		s.duplicates++
 	}
 	late := dup && s.lastSeq-h.SequenceNumber <= maxMisorder // uint16, wraps
-	return Update{Gap: gap, Timestamp: s.place(h.Timestamp, late), Duplicate: dup}
+	if dup && !late {
+		restart, s.mayRestart, s.restartSeq = true, true, h.SequenceNumber+1
+	}
+	return Update{Gap: gap, Timestamp: s.place(h.Timestamp, late), Duplicate: dup, Restart: restart}
 }
 
 // start begins a new timeline at the raw timestamp ts and returns its position.
@@ -172,9 +194,7 @@ func (s *Stream) start(ts uint32) uint64 {
 //     timeline. The next packet in order normally returns it.
 //   - When the sequence numbers start over at most maxMisorder back, the packets look
 //     late until the numbers have passed the old highest one. Until then their
-//     positions follow the raw timestamps. When they start over further back, only the
-//     last ones before that look late, and after a small step back their positions can
-//     go back too.
+//     positions follow the raw timestamps.
 func (s *Stream) place(ts uint32, late bool) uint64 {
 	limit := int64(s.ClockRate) / 2
 	if s.ClockRate <= 0 {
@@ -247,9 +267,11 @@ type StreamStats struct {
 	Received uint64
 	// SeqGaps is the cumulative number of packets lost from the current SSRC. Like
 	// ExtendedHighestSeq it is what an RTCP Receiver Report says about one source,
-	// so an SSRC change starts it over; the other counters cover every source.
+	// so an SSRC change or a restart of the sequence numbers starts both over; the
+	// other counters cover everything received.
 	SeqGaps uint64
-	// Duplicates is the number of duplicate or reordered packets seen.
+	// Duplicates is the number of duplicate or reordered packets seen, and of
+	// packets that began a restart of the sequence numbers.
 	Duplicates uint64
 	// SSRCResets is the number of SSRC changes tolerated.
 	SSRCResets uint64

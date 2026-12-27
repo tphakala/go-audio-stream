@@ -30,11 +30,17 @@
 // they are far apart. A step back of more than half the 32-bit timestamp range
 // looks like a jump forward, and a new SSRC starts PTS over at 0. A silence, a
 // loss or a bad timestamp around a step, or an unusual decode order of video, can
-// be misread, and PTS can then go back or stay off for good. When the sequence
-// numbers start over together with the clock, the packets are dropped as
-// duplicates or late until the numbers have passed the old highest one. Numbers
-// that start over from more than 32768 back look like a jump forward instead: PTS
-// goes on, and SeqGap reports packets that were never lost.
+// be misread, and PTS can then go back or stay off for good.
+//
+// When the sender starts its sequence numbers over without a new SSRC, two packets
+// in a row with the new numbers show it. The first one is dropped and counts in
+// TrackStats.Duplicates, delivery goes on with the second, and the restart adds
+// nothing to SeqGap. That needs numbers that start over more than 100 and less than
+// about 32768 back. When they start over at most 100 back, the packets are dropped
+// as duplicates or late until the numbers have passed the old highest one. With
+// Config.Reorder, while a packet is missing, numbers that start over up to 228 back
+// can look late as well. From about 32768 back on it looks like a jump forward
+// instead: PTS goes on, and SeqGap reports packets that were never lost.
 //
 // ModeRTP also reports the packet's RTPTime, SeqGap from sequence-number
 // tracking, and MediaGap from comparing the RTP timestamps with the length of
