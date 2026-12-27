@@ -22,8 +22,8 @@ const bodyBufSize = 3 * readBufSize
 // adtsProbeLen is how many leading body bytes probeADTS peeks at first to resolve the
 // first frame's AudioSpecificConfig during Open, and how many more in each further step.
 // It comfortably spans a typical frame plus a following header for the consistency
-// check. A further step comes only when no frame is confirmed yet and one runs past the
-// bytes peeked so far.
+// check. A further step comes only when no frame is confirmed yet and one has run past
+// the bytes peeked.
 const adtsProbeLen = 2048
 
 // maxID3v2SkipBytes bounds how much of a leading ID3v2 tag Open consumes to reach
@@ -117,6 +117,7 @@ func (c *Client) probeADTS() (adts.Header, error) {
 	if err := c.skipLeadingID3(); err != nil {
 		return adts.Header{}, err
 	}
+	more := false // whether a frame has run past head, so that a longer peek can help
 	for n := adtsProbeLen; ; n += adtsProbeLen {
 		// A peek that a stall, a cancel or a transport error ended is a transient
 		// open-phase failure, whatever it holds: the request is dead, so even a
@@ -128,7 +129,6 @@ func (c *Client) probeADTS() (adts.Header, error) {
 			return adts.Header{}, oe
 		}
 		var first adts.Header // at offset 0, when its frame runs past head
-		more := false         // whether any frame does, so that a longer peek can confirm it
 		for i := 0; i+adts.MinHeaderLen <= len(head); i++ {
 			if head[i] != 0xFF || head[i+1]&0xF6 != 0xF0 {
 				continue
