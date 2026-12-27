@@ -111,13 +111,18 @@ type Config struct {
 	Transport TransportPreference
 	// OnCodecUpdate, when non-nil, is called on the delivery goroutine (the
 	// reader goroutine in TCP mode, or the per-track UDP receive goroutine
-	// when the M6 UDP transport is in use) the first time a track's codec
-	// configuration is resolved from the media stream, and again if it
-	// changes mid-stream. Its purpose is to hand the consumer a codec value
-	// whose AudioSpecificConfig is now known when it was not known at
-	// Describe time, as happens for in-band MP4A-LATM (cpresent=1). It does
-	// NOT fire for a config already known at Describe (out-of-band LATM or
-	// MPEG4-GENERIC AAC), where the ASC is already on the Track.
+	// when the M6 UDP transport is in use) when the media stream resolves a
+	// codec configuration that differs from the one the consumer has, which is
+	// the one Describe put on the Track or the last one reported here. Its
+	// purpose is to hand the consumer an AudioSpecificConfig it does not know
+	// yet, as happens for in-band MP4A-LATM (cpresent=1) when the SDP has no
+	// usable config= or the packets carry a different one. It does NOT fire
+	// while a stream keeps to the config Describe reported (out-of-band LATM,
+	// MPEG4-GENERIC AAC, in-band LATM with a config= in the SDP). After an SSRC
+	// change, an in-band MP4A-LATM track whose SDP had no usable config=
+	// reports its config again even if it is unchanged. The config is compared
+	// once per RTP packet, so of several configs in one packet only the last can be
+	// reported, before all of the packet's frames.
 	//
 	// Ordering guarantee: for a given track, OnCodecUpdate fires BEFORE the
 	// OnFrame call for the first access unit decoded under the newly

@@ -215,12 +215,13 @@ func resolveTracks(describeURL string, resp *Response, logger *slog.Logger) (des
 	return describeResult{tracks: tracks, base: base, described: described, name: session.Name, tool: session.Tool}, nil
 }
 
-// resolveLATMASC extracts the out-of-band AudioSpecificConfig for a
-// CodecMP4ALATM track whose config is carried in the SDP config= rather than
-// in-band, so the Track Describe returns already carries the ASC a consumer
-// needs to initialize its decoder, without waiting for OnCodecUpdate. Every
-// other codec, and an in-band LATM track (MuxConfigPresent true), is returned
-// unchanged: an in-band ASC is not known until the stream carries it.
+// resolveLATMASC fills in the AudioSpecificConfig of a CodecMP4ALATM track from
+// the SDP config=, so the Track Describe returns already carries the ASC a
+// consumer needs to initialize its decoder, without waiting for OnCodecUpdate.
+// That includes an in-band track (MuxConfigPresent true) whose SDP has a config=
+// too: configureLATM records that ASC as known to the consumer. An in-band track
+// without a config=, or with one that does not parse, keeps a nil ASC until the
+// stream carries one. Every other codec is returned unchanged.
 //
 // This is the only place rtsp/describe.go touches depacket/latm: rtsp/sdp
 // does not parse the StreamMuxConfig itself, to keep the SDP parser free of
@@ -233,20 +234,23 @@ func resolveTracks(describeURL string, resp *Response, logger *slog.Logger) (des
 // A StreamMuxConfig latm.New cannot parse (an unsupported, malformed, or empty
 // out-of-band config) logs a warning ONCE here and returns a nil depacketizer
 // with resolved true, so Setup falls back to raw delivery without re-parsing or
-// re-logging; AudioSpecificConfig is left nil. A non-LATM or in-band track
-// (MuxConfigPresent true) is returned unchanged with resolved false, so Setup
-// builds the depacketizer itself: an in-band ASC is not known until the stream
-// carries it.
+// re-logging; AudioSpecificConfig is left nil. For an in-band or non-LATM track
+// it returns a nil depacketizer with resolved false, so Setup builds its own.
 func resolveLATMASC(codec audiostream.Codec, logger *slog.Logger) (audiostream.Codec, *latm.Depacketizer, bool) {
 	lc, ok := codec.(audiostream.CodecMP4ALATM)
-	if !ok || lc.MuxConfigPresent {
+	if !ok {
 		return codec, nil, false
 	}
-	dp, err := latm.New(latm.Config{MuxConfigPresent: false, StreamMuxConfig: lc.StreamMuxConfig})
+	dp, err := latm.New(latm.Config{MuxConfigPresent: lc.MuxConfigPresent, StreamMuxConfig: lc.StreamMuxConfig})
 	if err != nil {
+		// Only an out-of-band config can fail: in-band, latm.New ignores one it
+		// cannot parse.
 		logWarn(logger, "latm out-of-band StreamMuxConfig invalid; AudioSpecificConfig unavailable at Describe", "error", err)
 		return codec, nil, true
 	}
 	lc.AudioSpecificConfig = bytes.Clone(dp.AudioSpecificConfig())
+	if lc.MuxConfigPresent {
+		return lc, nil, false
+	}
 	return lc, dp, true
 }

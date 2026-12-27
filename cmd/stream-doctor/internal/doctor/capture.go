@@ -157,11 +157,11 @@ type rtspProber struct {
 	// learnedCodec is the most recent codec the library resolved DURING
 	// delivery for the audio target track and reported through
 	// Config.OnCodecUpdate, or nil until one fires. Today only an in-band
-	// MP4A-LATM track (cpresent=1) fires it, carrying the AudioSpecificConfig
-	// learned from the first packet; an out-of-band track is seeded from
-	// Describe and never fires it. onCodecUpdate writes it on the delivery
-	// goroutine and Collect reads it on the caller goroutine, so it is
-	// mutex-guarded.
+	// MP4A-LATM track (cpresent=1) fires it, carrying an AudioSpecificConfig
+	// learned from a packet; a track whose ASC Describe reported fires it only
+	// for a different one, which an out-of-band track never has. onCodecUpdate
+	// writes it on the delivery goroutine and Collect reads it on the caller
+	// goroutine, so it is mutex-guarded.
 	learnedCodec audiostream.Codec
 }
 
@@ -349,11 +349,11 @@ func (p *rtspProber) onFrame(f audiostream.Frame) {
 // onCodecUpdate is the OnCodecUpdate sink registered on the *rtsp.Client. It
 // records the codec the library resolved during delivery for the audio target
 // track, so Collect can surface an in-band MP4A-LATM AudioSpecificConfig that
-// Describe could not (the config is not in the SDP; the depacketizer learns it
-// from the first packet). Updates on any other track are dropped: only the
-// audio target is rendered and decoded. It runs on the delivery goroutine, so
-// it stores under codecMu; latest wins, so an SSRC reset that re-announces a
-// new config replaces the previous ASC rather than leaving a stale one.
+// Describe could not (the SDP has no usable config=) or that differs from the
+// SDP's. Updates on any other track are dropped: only the audio target is
+// rendered and decoded. It runs on the delivery goroutine, so it stores under
+// codecMu; latest wins, so an SSRC reset that re-announces a new config replaces
+// the previous ASC rather than leaving a stale one.
 func (p *rtspProber) onCodecUpdate(u audiostream.CodecUpdate) {
 	//nolint:gosec // audioTrackID was stored from an int track ID; the round trip through int32 is exact.
 	if u.TrackID != int(p.audioTrackID.Load()) {

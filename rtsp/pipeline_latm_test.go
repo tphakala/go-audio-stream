@@ -415,8 +415,8 @@ func TestDeliverLATMNilOnCodecUpdateSafe(t *testing.T) {
 }
 
 // TestResetDepacketizerClearsLATMState covers the SSRC-reset path: resetting
-// a LATM track's depacketizer state also clears the reader-owned ASC
-// snapshot, so a subsequent resolution re-announces via OnCodecUpdate.
+// an in-band LATM track with no config= in the SDP also clears the reader-owned
+// ASC snapshot, so a subsequent resolution re-announces via OnCodecUpdate.
 func TestResetDepacketizerClearsLATMState(t *testing.T) {
 	t.Parallel()
 	tr := newInBandLATMTrack(t)
@@ -440,9 +440,8 @@ func TestResetDepacketizerClearsLATMState(t *testing.T) {
 // out-of-band config (the ASC is fixed for the session, not learned from the
 // stream), so the next packet's unchanged ASC compared against a just-cleared
 // nil snapshot looked like a change and fired a spurious OnCodecUpdate with
-// the wrong MuxConfigPresent:true. resetDepacketizer must re-seed tr.latmASC
-// from whatever tr.latm.AudioSpecificConfig() reports right after Reset, so
-// an out-of-band track's snapshot survives the reset unchanged and never
+// the wrong MuxConfigPresent:true. The snapshot must survive the reset
+// while the depacketizer still has a config, so an out-of-band track never
 // refires, across any number of resets and deliveries.
 func TestResetDepacketizerLATMOutOfBandNeverRefires(t *testing.T) {
 	t.Parallel()

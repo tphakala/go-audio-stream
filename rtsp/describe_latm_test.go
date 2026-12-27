@@ -90,9 +90,10 @@ func TestDescribeLATMOutOfBandExtractsASC(t *testing.T) {
 	}
 }
 
-// TestDescribeLATMInBandASCUnknownAtDescribe covers the in-band case: the ASC
-// is not known until the stream carries it, so it must stay nil on the Track
-// Describe returns; it becomes available later through OnCodecUpdate.
+// TestDescribeLATMInBandASCUnknownAtDescribe covers an in-band track with no
+// config= in the SDP: the ASC is not known until the stream carries it, so it
+// must stay nil on the Track Describe returns; it becomes available later
+// through OnCodecUpdate.
 func TestDescribeLATMInBandASCUnknownAtDescribe(t *testing.T) {
 	s := testserver.New(t, testserver.Options{Handle: func(sc *testserver.ServerConn) {
 		serve(t, sc, methodOptions, 200, "OK", publicHeader(), nil)

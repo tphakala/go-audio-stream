@@ -180,9 +180,10 @@ func writeWAVAAC(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderSt
 
 // latmNoConfigReason names why a CodecMP4ALATM track reached the listen check with
 // no AudioSpecificConfig. In-band (cpresent=1, or absent, which defaults to
-// in-band) learns its config from a later packet via OnCodecUpdate; the doctor
-// captures that (see rtspProber.onCodecUpdate) and overlays it, so the ASC is
-// empty only when no packet resolved the config within the capture window.
+// in-band) learns a config the SDP does not carry from a packet via
+// OnCodecUpdate; the doctor captures that (see rtspProber.onCodecUpdate) and
+// overlays it, so the ASC is empty only when the SDP has no usable config= and
+// no packet resolved one within the capture window.
 // Out-of-band (cpresent=0) resolves its ASC from the SDP StreamMuxConfig at
 // Describe (rtsp.resolveLATMASC); a config that is missing or fails to parse
 // leaves the ASC nil.
