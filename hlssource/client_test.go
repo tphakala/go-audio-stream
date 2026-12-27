@@ -199,16 +199,26 @@ func wantDelivered(t *testing.T, url string, want [][]byte) {
 	}
 }
 
-func TestOpenFailsWithoutWholeFrame(t *testing.T) {
-	srv := vodServer(t, []string{segURL0}, map[string][]byte{
-		segURL0: buildTSSegment(append(adtsHeader(8000), 1, 2, 3), 0x1000, 0x0100),
-	})
-	c, err := Open(t.Context(), Config{URL: srv.URL + "/vod.m3u8"})
-	if err == nil {
-		_ = c.Close()
-	}
-	if !errors.Is(err, ErrMalformedSegment) {
-		t.Fatalf("Open = %v, want ErrMalformedSegment", err)
+// Without a frame that another one confirms, the first segment gives no format.
+func TestOpenFailsWithoutConfirmedFrame(t *testing.T) {
+	frames, _ := adtsStream(5, 60)
+	for _, tc := range []struct {
+		name string
+		adts []byte
+	}{
+		{"no whole frame", append(adtsHeader(8000), 1, 2, 3)},
+		{"false header that fits", append(adtsHeader(7+len(frames)), frames...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := vodServer(t, []string{segURL0}, map[string][]byte{segURL0: buildTSSegment(tc.adts, 0x1000, 0x0100)})
+			c, err := Open(t.Context(), Config{URL: srv.URL + "/vod.m3u8"})
+			if err == nil {
+				_ = c.Close()
+			}
+			if !errors.Is(err, ErrMalformedSegment) {
+				t.Fatalf("Open = %v, want ErrMalformedSegment", err)
+			}
+		})
 	}
 }
 

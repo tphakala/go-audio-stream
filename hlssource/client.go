@@ -266,8 +266,12 @@ func (c *Client) openHandshake(ctx context.Context) error {
 	if d.audioSpecificConfig() == nil {
 		// The framer can hold whole frames behind a false header that claims more than
 		// the segment has. Flush them, or Open fails, on a VOD playlist every time. A
-		// frame that goes on in the next segment is lost with that.
+		// frame that goes on in the next segment is lost with that. One frame alone can
+		// be a false header that happens to fit, and the format is for the whole stream.
 		d.resetContinuity(keep)
+		if len(c.pending) == 1 {
+			return fmt.Errorf("%w: first segment carried one unconfirmed AAC access unit", ErrMalformedSegment)
+		}
 	}
 	asc := d.audioSpecificConfig()
 	if asc == nil {

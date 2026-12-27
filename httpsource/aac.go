@@ -20,10 +20,9 @@ const adtsMaxFrameLen = 8191
 const bodyBufSize = 3 * readBufSize
 
 // adtsProbeLen is how many leading body bytes probeADTS peeks at first to resolve the
-// first frame's AudioSpecificConfig during Open, and how many more in each further step.
-// It comfortably spans a typical frame plus a following header for the consistency
-// check. A further step comes only when no frame is confirmed yet and one has run past
-// the bytes peeked.
+// first frame's AudioSpecificConfig during Open. It comfortably spans a typical frame
+// plus a following header for the consistency check. probeADTS peeks further only when
+// no frame is confirmed yet and one has run past the bytes peeked.
 const adtsProbeLen = 2048
 
 // maxID3v2SkipBytes bounds how much of a leading ID3v2 tag Open consumes to reach
@@ -121,7 +120,7 @@ func (c *Client) probeADTS() (adts.Header, error) {
 	// set, because when a false header turns out to be one, the next real header can still
 	// be out of view.
 	more := false
-	for n := adtsProbeLen; ; n += adtsProbeLen {
+	for n := adtsProbeLen; ; {
 		// A peek that a stall, a cancel or a transport error ended is a transient
 		// open-phase failure, whatever it holds: the request is dead, so even a
 		// confirmed frame would open a stream that ends at once (issue #92). A body that
@@ -131,7 +130,8 @@ func (c *Client) probeADTS() (adts.Header, error) {
 		if oe := c.classifyOpenRead(perr); oe != nil {
 			return adts.Header{}, oe
 		}
-		var first adts.Header // at offset 0, when its frame runs past head
+		next := n + adtsProbeLen // less when that settles a frame that runs past head
+		var first adts.Header    // at offset 0, when its frame runs past head
 		for i := 0; i+adts.MinHeaderLen <= len(head); i++ {
 			if head[i] != 0xFF || head[i+1]&0xF6 != 0xF0 {
 				continue
@@ -141,8 +141,8 @@ func (c *Client) probeADTS() (adts.Header, error) {
 				continue
 			}
 			end := i + h.FrameLen
-			if end+adts.MinHeaderLen > len(head) {
-				more = true
+			if need := end + adts.MinHeaderLen; need > len(head) {
+				more, next = true, min(next, need)
 				if i == 0 {
 					first = h
 				}
@@ -153,8 +153,9 @@ func (c *Client) probeADTS() (adts.Header, error) {
 		if perr != nil && first.FrameLen > 0 {
 			return first, nil
 		}
-		if perr != nil || !more || n+adtsProbeLen > bodyBufSize {
+		if perr != nil || !more || n == bodyBufSize {
 			return adts.Header{}, fmt.Errorf("%w: no ADTS frame header in the stream prefix", ErrFormatUnknown)
 		}
+		n = min(next, bodyBufSize)
 	}
 }

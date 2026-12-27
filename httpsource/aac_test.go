@@ -301,7 +301,7 @@ func TestAACProbeConfirmsLargeFirstFrame(t *testing.T) {
 // it, and a body without any header is refused.
 func TestAACProbeStopsWhenSettled(t *testing.T) {
 	large, _ := adtsFrame(1, 4600)
-	small, _ := adtsFrames(8, 300)
+	small, _ := adtsFrame(1, 300)
 	for _, tc := range []struct {
 		name   string
 		prefix []byte
