@@ -189,10 +189,11 @@ func TestReordererWindowOverflowForceRelease(t *testing.T) {
 // more numbers are missing than reordering explains.
 func TestReordererJumpBehindBuffered(t *testing.T) {
 	t.Parallel()
-	upTo227 := make([]uint16, 0, 126)
+	run := make([]uint16, 0, 126)
 	for seq := uint16(102); seq <= 227; seq++ {
-		upTo227 = append(upTo227, seq)
+		run = append(run, seq)
 	}
+	upTo127, upTo128 := run[:26], run[:27]
 	for _, tc := range []struct {
 		name     string
 		buffered []uint16 // behind the missing 101
@@ -202,7 +203,9 @@ func TestReordererJumpBehindBuffered(t *testing.T) {
 	}{
 		{"one run", []uint16{102, 103, 104}, 229, []uint16{102, 103, 104, 229}, 0},
 		{"a second gap", []uint16{102, 105}, 229, []uint16{102}, 2},
-		{"an overtaken neighbour", upTo227, 229, upTo227, 1},
+		{"101 numbers missing", upTo127, 229, append(slices.Clone(upTo127), 229), 0},
+		{"100 numbers missing", upTo128, 229, upTo128, 1},
+		{"an overtaken neighbour", run, 229, run, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
