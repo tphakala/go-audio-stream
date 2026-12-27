@@ -153,9 +153,12 @@ func (c *Client) sendReceiverReports() {
 func (c *Client) sendReceiverReport(tr *track, reporter uint32) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	// No noteWrite here: the write that left a rest behind has failed before, so the run
-	// is already logged.
-	if c.armWriteDeadline(c.cfg.Timeout) != nil || c.writeUnsent() != nil {
+	err := c.armWriteDeadline(c.cfg.Timeout)
+	if err == nil {
+		err = c.writeUnsent()
+	}
+	if err != nil {
+		c.noteWrite(err)
 		return
 	}
 	rr := tr.buildReceiverReport(reporter, time.Now())

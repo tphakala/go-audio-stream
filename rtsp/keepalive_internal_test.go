@@ -366,18 +366,23 @@ func TestFailedWritesLogOncePerRun(t *testing.T) {
 			time.Sleep(2 * time.Second)
 		}
 
+		c.unsent = []byte("rest")
+		c.sendReceiverReports() // the rest times out for both
+		wantWarnings("the rest of a message", 1)
+		read()
 		c.sendReceiverReports() // both time out
+		wantWarnings("reports", 2)
 		c.sendKeepalive()
-		wantWarnings("one run", 1)
+		wantWarnings("the same run", 2)
 		read()
 		c.sendKeepalive()
-		wantWarnings("a second run", 2)
+		wantWarnings("a keepalive", 3)
 		read()
 		go func() {
 			time.Sleep(time.Second)
 			_ = c.Close()
 		}()
 		c.sendKeepalive()
-		wantWarnings("shutdown", 2)
+		wantWarnings("shutdown", 3)
 	})
 }
