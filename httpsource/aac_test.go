@@ -271,12 +271,13 @@ func TestAACProbeConfirmsLargeFirstFrame(t *testing.T) {
 	hugeFrames, _ := adtsFrames(4, 4600)
 	falseHeader := func(frameLen int) []byte { return adtsHeaderFull(aacProfile, 3, 1, frameLen, 0, false) } // 48000 Hz mono
 	large, _ := adtsFrame(1, 4600)
+	largest, _ := adtsFrame(1, adtsMaxFrameLen-adts.MinHeaderLen)
 	for _, tc := range []struct {
 		name string
 		body []byte
 	}{
 		{"false header", append(falseHeader(5000), stream...)},
-		{"false header with the largest length", append(falseHeader(adtsMaxFrameLen), stream...)},
+		{"frame of the largest length", append(largest, stream[:307]...)},
 		{"false header, body ends inside its frame", append(falseHeader(5000), stream[:1535]...)},
 		{"false header, large real frames", append(falseHeader(2100), largeFrames[700:]...)},
 		{"false header that ends before the next real one", append(falseHeader(3000), hugeFrames[400:]...)},
