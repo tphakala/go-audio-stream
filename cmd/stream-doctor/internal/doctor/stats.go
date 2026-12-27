@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
@@ -83,12 +84,13 @@ type CaptureStats struct {
 	SenderClock audiostream.SenderClock
 	// SenderWall is the sender's wall-clock time of the last captured frame,
 	// extrapolated from SenderClock; the zero Time when the clock is
-	// invalid. When the clock is valid but no frames were captured it holds
-	// the Sender Report's own NTP time.
+	// invalid. When the clock is valid but no frames were captured, or the
+	// sender's clock stepped back after the last one, it holds the Sender
+	// Report's own NTP time.
 	SenderWall time.Time
 	// SenderOffset is SenderWall minus the last frame's local receive time:
-	// the gap between the sender's clock and this host's clock. Zero when no
-	// frames were captured.
+	// the gap between the sender's clock and this host's clock. When SenderWall
+	// is the report's own time, the report's receive time counts.
 	SenderOffset time.Duration
 }
 
@@ -142,26 +144,18 @@ func computeStats(frames []CapturedFrame, lib *audiostream.TrackStats, clockRate
 
 	// Sender clock: extrapolate the last captured frame's RTP timestamp to
 	// the sender's wall clock and record its offset from the local receive
-	// time. With no frames but a usable report, fall back to the report's own
-	// NTP time. A nonzero clock rate is required either way: WallClock needs
-	// it to extrapolate, and a rate-less report (a valid Sender Report on a
-	// track whose SDP declared no clock rate) carries no usable mapping at
-	// all, so the derived fields stay zero and render as the no-clock-rate
-	// none form rather than a timestamp for an unusable mapping.
-	if lib.SenderClock.Valid && lib.SenderClock.ClockRate > 0 {
-		switch {
-		case len(frames) > 0:
-			last := frames[len(frames)-1]
-			stats.SenderWall = lib.SenderClock.WallClock(last.RTPTime)
-			stats.SenderOffset = stats.SenderWall.Sub(last.ReceivedAt)
-		default:
-			// No media frame to anchor against: fall back to the sender
-			// report's own pair, so the offset reflects the report's wall
-			// clock against the time it was received rather than a misleading
-			// zero (which would read as perfectly synchronized clocks).
-			stats.SenderWall = lib.SenderClock.NTPTime
-			stats.SenderOffset = lib.SenderClock.NTPTime.Sub(lib.SenderClock.ReceivedAt)
+	// time. With no frame of this clock, the report's own pair counts, rather
+	// than a misleading zero offset. A nonzero clock rate is required either way:
+	// WallClock needs it to extrapolate, and a rate-less report (a valid Sender
+	// Report on a track whose SDP declared no clock rate) carries no usable
+	// mapping at all, so the derived fields stay zero and render as the
+	// no-clock-rate none form.
+	if sc := lib.SenderClock; sc.Valid && sc.ClockRate > 0 {
+		wall, received := sc.NTPTime, sc.ReceivedAt
+		if n := len(frames); n > 0 && !steppedAfter(sc, frames) {
+			wall, received = sc.WallClock(frames[n-1].RTPTime), frames[n-1].ReceivedAt
 		}
+		stats.SenderWall, stats.SenderOffset = wall, wall.Sub(received)
 	}
 
 	stats.JitterTicks = computeJitter(frames, clockRate)
@@ -170,6 +164,25 @@ func computeStats(frames []CapturedFrame, lib *audiostream.TrackStats, clockRate
 	}
 
 	return stats
+}
+
+// steppedAfter reports whether the sender's clock stepped back by more than half a second
+// between the last frame received before the report behind sc and that report: the frame
+// is then further ahead of the report than the time between them allows. A sender whose
+// media always runs that far ahead looks the same, and so does a report that a stall held
+// up. The other way round means nothing, because media can trail its reports. Nor do the
+// frames after the report, which can come in a burst. When they go on for half a second,
+// a stall is likelier than a step, which normally shows between the frames then.
+func steppedAfter(sc audiostream.SenderClock, frames []CapturedFrame) bool {
+	if n := len(frames); n > 0 && frames[n-1].ReceivedAt.Sub(sc.ReceivedAt) >= time.Second/2 {
+		return false
+	}
+	for i := range slices.Backward(frames) {
+		if since := sc.ReceivedAt.Sub(frames[i].ReceivedAt); since > 0 {
+			return sc.WallClock(frames[i].RTPTime).Sub(sc.NTPTime)+since > time.Second/2
+		}
+	}
+	return false
 }
 
 // computeJitter implements the RFC 3550 section 6.4.1 interarrival jitter

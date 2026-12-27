@@ -248,11 +248,11 @@ func TestRunListenBextWithValidSenderClock(t *testing.T) {
 			// derived start is exactly anchor. A timestamp may be behind the one before
 			// it by less than half a second.
 			Frames: []CapturedFrame{
-				{Data: make([]byte, 320), RTPTime: 0},
-				{Data: make([]byte, 320), RTPTime: 8000, PTS: time.Second},
-				{Data: make([]byte, 320), RTPTime: 4800, PTS: 600 * time.Millisecond},
+				{Data: make([]byte, 320), RTPTime: 0, ReceivedAt: anchor},
+				{Data: make([]byte, 320), RTPTime: 8000, PTS: time.Second, ReceivedAt: anchor.Add(time.Second)},
+				{Data: make([]byte, 320), RTPTime: 4800, PTS: 600 * time.Millisecond, ReceivedAt: anchor.Add(time.Second)},
 			},
-			Stats:  audiostream.TrackStats{SenderClock: audiostream.SenderClock{RTPTime: 0, NTPTime: anchor, ClockRate: 8000, Valid: true}},
+			Stats:  audiostream.TrackStats{SenderClock: audiostream.SenderClock{RTPTime: 0, NTPTime: anchor, ReceivedAt: anchor, ClockRate: 8000, Valid: true}},
 			Reason: EndCompleted,
 		},
 	}
@@ -317,15 +317,22 @@ func TestRunListenBextWithValidSenderClock(t *testing.T) {
 // is a plain RIFF/WAVE stream.
 func TestRunListenNoBextWithoutUsableClock(t *testing.T) {
 	t.Parallel()
-	valid := audiostream.SenderClock{NTPTime: time.Date(2026, 8, 4, 9, 12, 0, 0, time.UTC), ClockRate: 8000, Valid: true}
+	// The report comes a millisecond after the frames.
+	report := func(rtp uint32) audiostream.SenderClock {
+		return audiostream.SenderClock{
+			RTPTime: rtp, NTPTime: time.Date(2026, 8, 4, 9, 12, 0, 0, time.UTC),
+			ReceivedAt: time.Time{}.Add(time.Millisecond), ClockRate: 8000, Valid: true,
+		}
+	}
 	for _, tc := range []struct {
 		name  string
 		stats audiostream.TrackStats
 		last  uint32 // RTPTime of the last frame, behind one at 808000
 	}{
 		{"no sender clock", audiostream.TrackStats{}, 808160},
-		{"SSRC change", audiostream.TrackStats{SenderClock: valid, SSRCResets: 1}, 808160},
-		{"clock step of 600 ms", audiostream.TrackStats{SenderClock: valid}, 803200},
+		{"SSRC change", audiostream.TrackStats{SenderClock: report(808160), SSRCResets: 1}, 808160},
+		{"clock step of 600 ms", audiostream.TrackStats{SenderClock: report(803200)}, 803200},
+		{"clock step after the last frame", audiostream.TrackStats{SenderClock: report(808160 - 60*8000)}, 808160},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

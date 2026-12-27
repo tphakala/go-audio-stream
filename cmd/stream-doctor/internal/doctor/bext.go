@@ -70,9 +70,9 @@ func timeReferenceSamples(u time.Time, sampleRate int) uint64 {
 // descriptor that anchors a listen WAV to the sender's absolute wall-clock
 // capture time, or nil when senderStart is the zero value (no valid RTCP
 // sender clock, or an SSRC change during the capture, or a step back of the
-// sender's clock between the captured frames), in which case the encoder writes
-// a plain RIFF/WAVE stream with no bext chunk, matching HTTP sources and cameras
-// that send no Sender Reports.
+// sender's clock during it), in which case the encoder writes a plain RIFF/WAVE
+// stream with no bext chunk, matching HTTP sources and cameras that send no
+// Sender Reports.
 //
 // senderStart is the sender clock's wall-clock time of the WAV's first sample
 // (RTCP Sender-Report derived, from runner.listen's SenderClock.WallClock);

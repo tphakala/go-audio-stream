@@ -445,7 +445,7 @@ func (r *runner) listen() {
 	// bext chunk. So does an SSRC change, after which the clock and the first
 	// frame can belong to different sources, and a step back of the sender's
 	// clock, after which they can belong to different clocks. A step forward
-	// looks like a silence and is not noticed, nor is a step after the last frame.
+	// looks like a silence and is not noticed.
 	var senderStart time.Time
 	if sc := r.report.Capture.SenderClock; sc.Valid && r.report.Capture.SSRCResets == 0 && len(r.frames) > 0 && !clockStepped(sc, r.frames) {
 		senderStart = sc.WallClock(r.frames[0].RTPTime)
@@ -601,16 +601,17 @@ func (r *runner) failStep(name string, elapsed time.Duration, phase Phase, phras
 	r.termErr = err
 }
 
-// clockStepped reports whether the sender's clock stepped back between two frames. One
-// bad timestamp looks the same. A step of up to half a second can be jitter and is not
-// noticed, nor is one that a silence or a loss hides.
+// clockStepped reports whether the sender's clock stepped back between two frames, or
+// between a frame and the report behind sc. One bad timestamp looks the same. A step of
+// up to half a second can be jitter and is not noticed, nor is one that a silence or a
+// loss hides.
 func clockStepped(sc audiostream.SenderClock, frames []CapturedFrame) bool {
 	for i := 1; i < len(frames); i++ {
 		if sc.WallClock(frames[i].RTPTime).Sub(sc.WallClock(frames[i-1].RTPTime)) < -time.Second/2 {
 			return true
 		}
 	}
-	return false
+	return steppedAfter(sc, frames)
 }
 
 // timed runs fn between two now() reads and returns the elapsed duration and
