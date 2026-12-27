@@ -111,14 +111,11 @@ type track struct {
 	// otherwise. It carries adaptive state across packets, so it is reset only
 	// on an SSRC change (a new source), never on a plain sequence gap.
 	g726 *g726.Decoder
-	// latmASC is the last AudioSpecificConfig deliverLATM reported through
-	// Config.OnCodecUpdate (or, for an out-of-band track, the ASC newTrack
-	// seeded from Describe to suppress a redundant first callback). It is
-	// reader-owned: only deliverLATM and resetDepacketizer touch it, both on
-	// the delivery goroutine, so it needs no lock. resetDepacketizer
-	// re-seeds it from whatever survives an SSRC reset, so an in-band track
-	// re-announces its next resolved config while an out-of-band track
-	// (whose ASC survives the reset unchanged) never spuriously refires.
+	// latmASC is the last AudioSpecificConfig the consumer was given, on the
+	// Track by Describe (configureLATM seeds it) or through
+	// Config.OnCodecUpdate. It is reader-owned: only deliverLATM and
+	// resetDepacketizer touch it, both on the delivery goroutine, so it needs
+	// no lock. See resetDepacketizer for what an SSRC change does to it.
 	latmASC []byte
 	// pendingGap is the count of lost RTP packets not yet reported through a
 	// Frame.SeqGap. Every delivery path folds up.Gap into it before
@@ -605,7 +602,8 @@ func (tr *track) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 // newly resolved config). The resolution runs on every packet, in-band or
 // out-of-band, but only fires the callback when the depacketizer's ASC is
 // now non-nil and differs from the tr.latmASC snapshot; configureLATM seeds
-// that snapshot for an out-of-band track, so this path is a no-op there.
+// that snapshot from a config= in the SDP, so nothing fires while the
+// depacketizer stays on that config.
 // onCodecUpdate may be nil (deliver()'s generic dispatch passes nil, since it
 // has no Config to read one from; Client.process passes cfg.OnCodecUpdate).
 func (tr *track) deliverLATM(pkt rtp.Packet, up rtp.Update, now time.Time,
@@ -971,19 +969,11 @@ func (tr *track) ptsOf(ts uint64) time.Duration {
 // field in the same two lines, so there it cannot be nil. This function runs
 // for EVERY track on every gap, most of which have no depacketizer at all.
 //
-// On an SSRC change tr.latmASC is re-seeded from whatever survives
-// tr.latm.Reset(), rather than cleared unconditionally, so the change
-// re-announces the resolved config for an in-band track without spuriously
-// refiring one for an out-of-band track. latm.Depacketizer.Reset documents the
-// asymmetry this relies on: it clears a seedless in-band config (Reset sets its
-// ASC back to nil), re-establishes an in-band config= seed (Reset lands on the
-// seed's ASC), and leaves an out-of-band one untouched (Reset is a no-op there,
-// so the ASC survives unchanged). Re-seeding tr.latmASC after Reset therefore
-// lands on nil for a seedless in-band track, so the next resolved config's
-// deliverLATM sees no snapshot to compare against and reports it through
-// OnCodecUpdate again; and on unchanged bytes for a seeded in-band or an
-// out-of-band track, so the next packet's deliverLATM sees no change and never
-// fires.
+// tr.latmASC keeps the last ASC the consumer was given across that reset, so the
+// new source's config is reported only if it differs. It is cleared only when
+// Reset leaves the depacketizer without a config, which happens to an in-band
+// track with no usable config= in its SDP: its next config is reported again
+// even if it is the same one.
 func (tr *track) resetDepacketizer(onSSRCChange bool) {
 	if onSSRCChange {
 		// A new source restarts the sequence space, so any gap still pending from
@@ -1026,9 +1016,8 @@ func (tr *track) resetDepacketizer(onSSRCChange bool) {
 	}
 	if onSSRCChange && tr.latm != nil {
 		tr.latm.Reset()
-		tr.latmASC = nil
-		if asc := tr.latm.AudioSpecificConfig(); asc != nil {
-			tr.latmASC = bytes.Clone(asc)
+		if tr.latm.AudioSpecificConfig() == nil {
+			tr.latmASC = nil
 		}
 	}
 }

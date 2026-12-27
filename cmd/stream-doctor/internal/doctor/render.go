@@ -120,8 +120,9 @@ func decodable(t rtsp.Track) bool {
 
 // ascHex returns the AAC AudioSpecificConfig as lowercase hex, or "" for a
 // codec that carries no ASC or a track whose ASC was absent. Both CodecAAC and
-// CodecMP4ALATM (AAC in MP4A-LATM) carry one; an in-band LATM track has none
-// until its config is learned from a packet, so it renders "" at describe time.
+// CodecMP4ALATM (AAC in MP4A-LATM) carry one; an in-band LATM track whose SDP
+// has no usable config= has none until a packet carries it, so it renders "" at
+// describe time.
 // The ASC encodes the object type, sample rate, and channel configuration a
 // maintainer needs to reproduce an AAC decode issue. Hex only, so it carries no
 // PII.

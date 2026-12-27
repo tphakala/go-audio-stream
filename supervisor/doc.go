@@ -47,8 +47,13 @@
 //     also fire it WITHIN a session: hlssource does so when a live playlist
 //     scrolls in an EXT-X-MAP initialization segment that changes the audio
 //     configuration. Since Format is not part of audiostream.Source, a
-//     supervised consumer that must track codec configuration reads it from
-//     this callback rather than re-reading it at each session boundary.
+//     supervised consumer that must track codec configuration takes the one a
+//     session starts with from its Factory (the Track Describe returns for
+//     rtsp, Format for the other sources) and everything resolved later from
+//     this callback. An rtsp Factory can apply it before Setup, and so before
+//     the first frame. The other sources can deliver before Open returns, so
+//     the consumer holds their frames and updates until it has applied it and
+//     then handles them in the order they arrived.
 //   - RTP timestamps and sequence numbers restart. Each session has its own
 //     SSRC, timestamp base, and sequence origin, so Frame.RTPTime and the
 //     per-track sequence are discontinuous across a reconnect. Frame.PTS from a

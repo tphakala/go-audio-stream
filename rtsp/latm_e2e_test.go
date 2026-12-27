@@ -2,6 +2,9 @@ package rtsp_test
 
 import (
 	"bytes"
+	"encoding/hex"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -23,6 +26,9 @@ const (
 // StreamMuxConfig, PayloadLengthInfo 03, payload AA BB CC. It carries no config
 // of its own, so it decodes only while the depacketizer still holds V4's config.
 var latmV5Payload = []byte{0x81, 0xD5, 0x5D, 0xE6, 0x00}
+
+// latm48kPayload is latmV4Payload with a 48 kHz config: ASC 11 90.
+var latm48kPayload = []byte{0x20, 0x00, 0x11, 0x90, 0x1F, 0xE0, 0x1D, 0x55, 0xDE, 0x60}
 
 // latmV2Payload is the out-of-band AudioMuxElement vector (depacket/latm V2)
 // paired with latmOutOfBandSDP's config= (V1): a bare byte-aligned
@@ -113,11 +119,11 @@ func TestIntegrationUDPLATMOnCodecUpdate(t *testing.T) {
 }
 
 // TestOnCodecUpdateReannouncesAfterSSRCChange drives the in-band re-announce
-// round trip through Client.process: an SSRC change clears the retained
-// StreamMuxConfig and its snapshot (resetDepacketizer(true)), so a following
-// config-bearing packet must re-fire OnCodecUpdate rather than treat the config
-// as already known. The direct-call regression only asserts the snapshot nils;
-// this asserts the callback fires again end to end.
+// round trip through Client.process: with no config= in the SDP, an SSRC change
+// clears the retained StreamMuxConfig and its snapshot (resetDepacketizer(true)),
+// so a following config-bearing packet must re-fire OnCodecUpdate rather than
+// treat the config as already known. The direct-call regression only asserts the
+// snapshot nils; this asserts the callback fires again end to end.
 func TestOnCodecUpdateReannouncesAfterSSRCChange(t *testing.T) {
 	s := testserver.New(t, testserver.Options{Handle: func(sc *testserver.ServerConn) {
 		pairs, err := sc.Handshake(testserver.HandshakeConfig{
@@ -155,6 +161,75 @@ func TestOnCodecUpdateReannouncesAfterSSRCChange(t *testing.T) {
 				t.Errorf("event %d ASC = % x, want % x", i, ev.data, wantASC)
 			}
 		}
+	}
+}
+
+// TestInBandLATMWithSDPConfig covers an in-band track whose SDP carries a config=
+// too, 48 kHz here. The consumer needs the ASC before the first frame, from
+// Describe or from OnCodecUpdate, and must hear of a config only when it differs
+// from the last one it was given, also after an SSRC change. A config= that does
+// not parse is the exception: a new source's config is then always reported.
+func TestInBandLATMWithSDPConfig(t *testing.T) {
+	const (
+		ssrc1, ssrc2, ssrc3 = 0xA1B2C3D4, 0xBEEFCAFE, 0x12345678
+
+		shortConfig = "cpresent=1;config=40002320" // ends after the ASC, as GStreamer sends it
+
+		frame       = "frame aabbcc"
+		update48k   = "update 1190"
+		update44100 = "update 1210"
+	)
+	type packet struct {
+		ssrc    uint32
+		payload []byte
+	}
+	inline := []packet{{ssrc1, latm48kPayload}, {ssrc1, latm48kPayload}}
+	reuse := []packet{{ssrc1, latmV5Payload}, {ssrc1, latmV5Payload}}
+	for _, tc := range []struct {
+		name, fmtp string
+		packets    []packet
+		wantASC    string
+		want       []string
+	}{
+		{"short config, inline", shortConfig, inline, "1190", []string{frame, frame}},
+		{"cpresent absent, complete config", "config=400023203fc0", inline, "1190", []string{frame, frame}},
+		{"short config, reused", shortConfig, reuse, "1190", []string{frame, frame}},
+		{"packets differ, then change", shortConfig, []packet{{ssrc1, latmV4Payload}, {ssrc1, latmV4Payload}, {ssrc1, latm48kPayload}}, "1190", []string{update44100, frame, frame, update48k, frame}},
+		{"config does not parse", "cpresent=1;config=400050", []packet{{ssrc1, latm48kPayload}, {ssrc2, latm48kPayload}}, "", []string{update48k, frame, update48k, frame}},
+		{"ssrc changes", shortConfig, []packet{{ssrc1, latmV4Payload}, {ssrc2, latmV4Payload}, {ssrc3, latmV5Payload}}, "1190", []string{update44100, frame, frame, update48k, frame}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testserver.New(t, testserver.Options{Handle: func(sc *testserver.ServerConn) {
+				pairs, err := sc.Handshake(testserver.HandshakeConfig{
+					SDP:            strings.Replace(latmInBandSDP, "cpresent=1", tc.fmtp, 1),
+					SessionID:      testSessionID,
+					SessionTimeout: testTimeoutS,
+				})
+				if err != nil {
+					return
+				}
+				for i, p := range tc.packets {
+					_ = sc.InjectFrame(pairs[0].RTP, buildRTPPacket(ptLATM, uint16(i+1), uint32(i*1024), p.ssrc, true, p.payload))
+				}
+				drainRequests(sc)
+			}})
+			c, events := latmDeliverClient(t, s.URL("/stream"), rtsp.PreferTCP)
+			defer closeAndWait(t, c)
+
+			tracks := describeSetupPlay(t, c, nil)
+			codec, _ := tracks[0].Codec.(audiostream.CodecMP4ALATM)
+			if got := hex.EncodeToString(codec.AudioSpecificConfig); got != tc.wantASC {
+				t.Errorf("Describe ASC = %q, want %q", got, tc.wantASC)
+			}
+			var got []string
+			for range tc.want {
+				ev := recvLATMEvent(t, events)
+				got = append(got, fmt.Sprintf("%s %x", ev.kind, ev.data))
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("events = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -324,8 +399,8 @@ func testOutOfBandLATM(t *testing.T, config string, wantASC []byte) {
 
 	// Out-of-band: the ASC was resolved at Describe, so OnCodecUpdate must not
 	// fire and the first (and only) event is the decoded frame. An in-band track
-	// would emit an update first, so asserting the first event is the frame
-	// proves the adopted depacketizer already held the config.
+	// without a config= in the SDP would emit an update first, so asserting the
+	// first event is the frame proves the adopted depacketizer already held the config.
 	ev := recvLATMEvent(t, events)
 	if ev.kind != eventFrame {
 		t.Fatalf("first event = %q, want frame (out-of-band must not fire OnCodecUpdate)", ev.kind)
