@@ -137,7 +137,8 @@ type onAUFunc func(au []byte, dur time.Duration, readAt time.Time)
 // call to demux processes one whole segment, which was read at readAt, delivering
 // each AAC access unit to onAU in order; discontinuity requests a continuity-domain
 // reset before the segment (a no-op for the self-contained fMP4 fragments), and
-// resetDomain does that reset on its own, flushing any buffered trailing frame. end
+// resetDomain does that reset on its own, flushing any buffered trailing frame.
+// resetContinuity flushes it too, but keeps what is known about the mux. end
 // flushes that frame at true stream end, or when this demuxer is retired
 // mid-stream on an initialization-segment change. audioSpecificConfig
 // returns the resolved AAC configuration once known, by reference: it is the
@@ -148,6 +149,7 @@ type onAUFunc func(au []byte, dur time.Duration, readAt time.Time)
 type segmentDemuxer interface {
 	demux(seg []byte, readAt time.Time, discontinuity bool, onAU onAUFunc) error
 	resetDomain(onAU onAUFunc)
+	resetContinuity(onAU onAUFunc)
 	end(onAU onAUFunc)
 	audioSpecificConfig() []byte
 	gapCount() uint64
@@ -265,7 +267,7 @@ func (c *Client) openHandshake(ctx context.Context) error {
 		// The framer can hold whole frames behind a false header that claims more than
 		// the segment has. Flush them, or Open fails, on a VOD playlist every time. A
 		// frame that goes on in the next segment is lost with that.
-		d.resetDomain(keep)
+		d.resetContinuity(keep)
 	}
 	asc := d.audioSpecificConfig()
 	if asc == nil {
