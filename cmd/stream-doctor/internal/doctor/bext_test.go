@@ -246,11 +246,12 @@ func TestRunListenBextWithValidSenderClock(t *testing.T) {
 		result: CaptureResult{
 			// frames[0].RTPTime 0 maps to the sender-report anchor, so the
 			// derived start is exactly anchor. The last packet has two frames, which
-			// share its timestamp, and more than half a second of audio.
+			// share its timestamp, and more than half a second of audio. PTS may be
+			// off from the timestamps by less than that.
 			Frames: []CapturedFrame{
 				{Data: make([]byte, 320), RTPTime: 0},
-				{Data: make([]byte, 320), RTPTime: 160, PTS: 20 * time.Millisecond},
-				{Data: make([]byte, 320), RTPTime: 160, PTS: 620 * time.Millisecond},
+				{Data: make([]byte, 320), RTPTime: 160, PTS: 420 * time.Millisecond},
+				{Data: make([]byte, 320), RTPTime: 160, PTS: 1020 * time.Millisecond},
 			},
 			Stats:  audiostream.TrackStats{SenderClock: audiostream.SenderClock{RTPTime: 0, NTPTime: anchor, ClockRate: 8000, Valid: true}},
 			Reason: EndCompleted,
@@ -325,7 +326,7 @@ func TestRunListenNoBextWithoutUsableClock(t *testing.T) {
 	}{
 		{"no sender clock", audiostream.TrackStats{}, 800160},
 		{"SSRC change", audiostream.TrackStats{SenderClock: valid, SSRCResets: 1}, 800160},
-		{"clock step", audiostream.TrackStats{SenderClock: valid}, 0},
+		{"clock step of 600 ms", audiostream.TrackStats{SenderClock: valid}, 795360},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

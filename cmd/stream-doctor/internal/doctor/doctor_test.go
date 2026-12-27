@@ -134,7 +134,7 @@ capture (10s, track 0, ended: completed)
   wire bitrate  56.0 kbit/s
   jitter        0.00 ms
   last frame    0.4s ago
-  sender clock  none (no RTCP sender report)
+  sender clock  none (no usable RTCP sender report)
 `
 
 func TestRunHappyPathWalkthrough(t *testing.T) {

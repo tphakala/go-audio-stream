@@ -275,7 +275,7 @@ func TestRenderCaptureTelemetryAbsent(t *testing.T) {
 	if !strings.Contains(got, "  last frame    none\n") {
 		t.Errorf("walkthrough missing the last-frame none form:\n%s", got)
 	}
-	if !strings.Contains(got, "  sender clock  none (no RTCP sender report)\n") {
+	if !strings.Contains(got, "  sender clock  none (no usable RTCP sender report)\n") {
 		t.Errorf("walkthrough missing the sender-clock none form:\n%s", got)
 	}
 }

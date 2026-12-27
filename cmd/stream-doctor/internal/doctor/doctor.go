@@ -445,7 +445,7 @@ func (r *runner) listen() {
 	// bext chunk. So does an SSRC change, after which the clock and the first
 	// frame can belong to different sources, and a step back of the sender's
 	// clock, after which they can belong to different clocks. A step forward
-	// looks like a silence and is not noticed.
+	// looks like a silence and is not noticed, nor is a step after the last frame.
 	var senderStart time.Time
 	if sc := r.report.Capture.SenderClock; sc.Valid && r.report.Capture.SSRCResets == 0 && len(r.frames) > 0 && !clockStepped(sc, r.frames) {
 		senderStart = sc.WallClock(r.frames[0].RTPTime)

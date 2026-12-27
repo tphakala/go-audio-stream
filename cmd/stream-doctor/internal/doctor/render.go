@@ -332,13 +332,14 @@ func lastFrameCell(c *CaptureStats) string {
 // senderClockCell renders the sender-clock value shared by both renderers: the
 // last frame's extrapolated sender wall clock and its offset from local time,
 // or a "none" form when the sender clock is unusable. The two none forms are
-// distinct: no RTCP sender report arrived at all, versus a report that arrived
-// but whose track declared no clock rate, so WallClock cannot extrapolate a
+// distinct: no RTCP sender report that still holds (none arrived, it had no wall
+// clock, or the SSRC changed or the sender's clock stepped back after it), versus a
+// report whose track declared no clock rate, so WallClock cannot extrapolate a
 // wall time (a zero SenderWall) and a year-one timestamp is suppressed.
 func senderClockCell(c *CaptureStats) string {
 	switch {
 	case !c.SenderClock.Valid:
-		return "none (no RTCP sender report)"
+		return "none (no usable RTCP sender report)"
 	case c.SenderWall.IsZero():
 		return "none (sender report, no clock rate)"
 	}
