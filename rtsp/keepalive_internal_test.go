@@ -341,6 +341,11 @@ func TestClockStepDropsOnlyOldClock(t *testing.T) {
 	if !valid() {
 		t.Error("SenderClock of the new clock is gone after its first packet")
 	}
+	// Sequence numbers that start over a little back look late, but the step counts.
+	receive(2, 500_000)
+	if valid() {
+		t.Error("SenderClock is still valid after a step on a late packet")
+	}
 }
 
 // A run of failed keepalives and Receiver Reports logs one warning, and the next run
