@@ -245,13 +245,12 @@ func TestRunListenBextWithValidSenderClock(t *testing.T) {
 		session: happySession(),
 		result: CaptureResult{
 			// frames[0].RTPTime 0 maps to the sender-report anchor, so the
-			// derived start is exactly anchor. The last packet has two frames, which
-			// share its timestamp, and more than half a second of audio. PTS may be
-			// off from the timestamps by less than that.
+			// derived start is exactly anchor. A timestamp may be behind the one before
+			// it by less than half a second.
 			Frames: []CapturedFrame{
 				{Data: make([]byte, 320), RTPTime: 0},
-				{Data: make([]byte, 320), RTPTime: 160, PTS: 420 * time.Millisecond},
-				{Data: make([]byte, 320), RTPTime: 160, PTS: 1020 * time.Millisecond},
+				{Data: make([]byte, 320), RTPTime: 8000, PTS: time.Second},
+				{Data: make([]byte, 320), RTPTime: 4800, PTS: 600 * time.Millisecond},
 			},
 			Stats:  audiostream.TrackStats{SenderClock: audiostream.SenderClock{RTPTime: 0, NTPTime: anchor, ClockRate: 8000, Valid: true}},
 			Reason: EndCompleted,
@@ -322,11 +321,11 @@ func TestRunListenNoBextWithoutUsableClock(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		stats audiostream.TrackStats
-		last  uint32 // RTPTime of the last frame, 20 ms after the first one at 800000
+		last  uint32 // RTPTime of the last frame, behind one at 808000
 	}{
-		{"no sender clock", audiostream.TrackStats{}, 800160},
-		{"SSRC change", audiostream.TrackStats{SenderClock: valid, SSRCResets: 1}, 800160},
-		{"clock step of 600 ms", audiostream.TrackStats{SenderClock: valid}, 795360},
+		{"no sender clock", audiostream.TrackStats{}, 808160},
+		{"SSRC change", audiostream.TrackStats{SenderClock: valid, SSRCResets: 1}, 808160},
+		{"clock step of 600 ms", audiostream.TrackStats{SenderClock: valid}, 803200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -337,7 +336,8 @@ func TestRunListenNoBextWithoutUsableClock(t *testing.T) {
 				result: CaptureResult{
 					Frames: []CapturedFrame{
 						{Data: make([]byte, 320), RTPTime: 800000},
-						{Data: make([]byte, 320), RTPTime: tc.last, PTS: 20 * time.Millisecond},
+						{Data: make([]byte, 320), RTPTime: 808000, PTS: time.Second},
+						{Data: make([]byte, 320), RTPTime: tc.last, PTS: 400 * time.Millisecond},
 					},
 					Stats:  tc.stats,
 					Reason: EndCompleted,

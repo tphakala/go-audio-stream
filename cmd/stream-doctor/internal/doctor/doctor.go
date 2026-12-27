@@ -601,17 +601,16 @@ func (r *runner) failStep(name string, elapsed time.Duration, phase Phase, phras
 	r.termErr = err
 }
 
-// clockStepped reports whether the sender's clock stepped back between the first and the
-// last frame. PTS normally goes on across a step and the RTP timestamps do not, so the
-// two then differ by the step. A small step that PTS follows is not noticed.
+// clockStepped reports whether the sender's clock stepped back between two frames. One
+// bad timestamp looks the same. A step of up to half a second can be jitter and is not
+// noticed, nor is one that a silence or a loss hides.
 func clockStepped(sc audiostream.SenderClock, frames []CapturedFrame) bool {
-	last := len(frames) - 1
-	// Several frames of one packet share its timestamp, which is that of the first.
-	for last > 0 && frames[last-1].RTPTime == frames[last].RTPTime {
-		last--
+	for i := 1; i < len(frames); i++ {
+		if sc.WallClock(frames[i].RTPTime).Sub(sc.WallClock(frames[i-1].RTPTime)) < -time.Second/2 {
+			return true
+		}
 	}
-	onClock := sc.WallClock(frames[last].RTPTime).Sub(sc.WallClock(frames[0].RTPTime))
-	return (frames[last].PTS - frames[0].PTS - onClock).Abs() > time.Second/2
+	return false
 }
 
 // timed runs fn between two now() reads and returns the elapsed duration and
