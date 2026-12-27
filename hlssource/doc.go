@@ -43,8 +43,9 @@
 // in TS, a non-AAC fMP4 sample entry), adaptive bitrate switching, and Digest
 // authentication. An unsupported container or EXT-X-KEY (playlist-level)
 // encryption fails Open with ErrUnsupportedPlaylist; an encrypted or non-AAC fMP4
-// sample entry fails with ErrUnsupportedCodec; a segment carrying no audio at all
-// (video-only) fails with ErrMalformedSegment.
+// sample entry fails with ErrUnsupportedCodec; a first segment carrying no audio at
+// all (video-only) fails Open with ErrMalformedSegment. Later on such an MPEG-TS
+// segment delivers nothing and is no error.
 //
 // Changing initialization segment. A live fMP4 playlist that scrolls in a new
 // EXT-X-MAP keeps playing: the replacement init segment is fetched, the demuxer

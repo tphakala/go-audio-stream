@@ -269,6 +269,7 @@ func TestAACProbeConfirmsLargeFirstFrame(t *testing.T) {
 	stream, _ := adtsFrames(60, 300)
 	largeFrames, _ := adtsFrames(9, 1500)
 	hugeFrames, _ := adtsFrames(4, 4600)
+	longestFrames, _ := adtsFrames(3, 6141-adts.MinHeaderLen)
 	falseHeader := func(frameLen int) []byte { return adtsHeaderFull(aacProfile, 3, 1, frameLen, 0, false) } // 48000 Hz mono
 	large, _ := adtsFrame(1, 4600)
 	largest, _ := adtsFrame(1, adtsMaxFrameLen-adts.MinHeaderLen)
@@ -282,6 +283,7 @@ func TestAACProbeConfirmsLargeFirstFrame(t *testing.T) {
 		{"false header, large real frames", append(falseHeader(2100), largeFrames[700:]...)},
 		{"false header that ends before the next real one", append(falseHeader(3000), hugeFrames[400:]...)},
 		{"rest of a cut frame, large real frames", largeFrames[507:]},
+		{"rest of a cut frame, the longest that the buffer allows", longestFrames[1:]},
 		{"large frame", append(bytes.Clone(large), stream[:307]...)},
 		{"one whole frame", large},
 	} {
@@ -298,7 +300,7 @@ func TestAACProbeConfirmsLargeFirstFrame(t *testing.T) {
 }
 
 // Open waits for no more of a live body than it needs: a confirmed large frame opens
-// it, and a body without any header is refused.
+// it, and a body without any header is refused when the buffer is full.
 func TestAACProbeStopsWhenSettled(t *testing.T) {
 	large, _ := adtsFrame(1, 4600)
 	small, _ := adtsFrame(1, 300)
@@ -308,7 +310,8 @@ func TestAACProbeStopsWhenSettled(t *testing.T) {
 		want   error
 	}{
 		{"large frame", append(large, small...), nil},
-		{"no header", make([]byte, 3000), ErrFormatUnknown},
+		{"no header", make([]byte, bodyBufSize), ErrFormatUnknown},
+		{"false header only", append(adtsHeaderFull(aacProfile, aacSRIdx, aacChanCfg, 2100, 0, false), make([]byte, bodyBufSize)...), ErrFormatUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			release := make(chan struct{})

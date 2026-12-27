@@ -108,7 +108,7 @@ func (s *Stream) ReceivedAt() time.Time {
 func (s *Stream) NextFrame() (data []byte, dur time.Duration, ok bool) {
 	for {
 		rem := s.buf[s.off:]
-		i, h, found := scanADTS(rem)
+		i, h, found := Scan(rem)
 		if !found {
 			s.dropUnsynced(len(rem))
 			return nil, 0, false
@@ -169,7 +169,7 @@ func (s *Stream) nextWhole(rem []byte) int {
 		return 0
 	}
 	for at := 1; ; at++ {
-		i, h, found := scanADTS(rem[at:])
+		i, h, found := Scan(rem[at:])
 		if !found {
 			return 0
 		}
@@ -187,6 +187,11 @@ func (s *Stream) nextWhole(rem []byte) int {
 // Its AudioSpecificConfig method synthesizes the ASC an AAC decoder needs, so a
 // demuxer can report the same descriptor an RTSP or httpsource AAC track carries.
 func (s *Stream) Header() adts.Header { return s.hdr }
+
+// Confirmed reports whether a header has confirmed the frame that NextFrame has just
+// returned, or one before it in the same run. At the end of a stream NextFrame also
+// returns a last frame for which that is not so, and which can be a false header.
+func (s *Stream) Confirmed() bool { return s.synced }
 
 // Compact slides the unconsumed bytes to the front so the buffer tracks the
 // backlog rather than the whole stream. It runs after each drain, once every
@@ -246,11 +251,12 @@ func (s *Stream) dropUnsynced(remLen int) {
 	s.gaps++
 }
 
-// scanADTS finds the first valid ADTS frame header in rem, returning its index
+// Scan finds the first valid ADTS frame header in rem, returning its index
 // and parsed geometry. The 0xFF plus syncword-low-nibble-and-layer prefilter
 // (b[1] high nibble 0xF and layer bits 0) skips the parse for the common
-// non-sync byte before validating a candidate.
-func scanADTS(rem []byte) (int, adts.Header, bool) {
+// non-sync byte before validating a candidate. It is exported for the same
+// Open-time probe as Consistent.
+func Scan(rem []byte) (int, adts.Header, bool) {
 	for i := 0; i+adts.MinHeaderLen <= len(rem); i++ {
 		if rem[i] != 0xFF || rem[i+1]&0xF6 != 0xF0 {
 			continue

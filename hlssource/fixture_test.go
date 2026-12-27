@@ -89,10 +89,13 @@ func tsPacket(pid uint16, pusi bool, cc *uint8, data []byte) []byte {
 	return pkt
 }
 
-// buildPAT builds a single-packet PAT mapping program 1 to pmtPID. The CRC is
-// left zero; the demux does not validate it.
-func buildPAT(pmtPID uint16) []byte {
-	sec := []byte{
+// buildPAT builds a single-packet PAT mapping program 1 to pmtPID.
+func buildPAT(pmtPID uint16) []byte { return psiPackets(patPID, buildPATSection(pmtPID)) }
+
+// buildPATSection builds the raw section of buildPAT. The CRC is left zero; the demux
+// does not validate it.
+func buildPATSection(pmtPID uint16) []byte {
+	return []byte{
 		0x00,       // table_id
 		0xB0, 0x0D, // section_syntax_indicator + section_length = 13
 		0x00, 0x01, // transport_stream_id
@@ -102,8 +105,6 @@ func buildPAT(pmtPID uint16) []byte {
 		byte(0xE0 | (pmtPID>>8)&0x1F), byte(pmtPID), // reserved + program_map_PID
 		0x00, 0x00, 0x00, 0x00, // CRC (ignored)
 	}
-	var cc uint8
-	return tsPacket(patPID, true, &cc, append([]byte{0x00}, sec...))
 }
 
 // buildPMT builds a single-packet PMT declaring one elementary stream of

@@ -264,6 +264,32 @@ func TestComputeStatsSenderClock(t *testing.T) {
 		t.Errorf("SenderOffset = %v, want 40ms (NTP time minus report receive time)", noFrames.SenderOffset)
 	}
 
+	// The last report can belong to a clock that stepped back after the last frame before
+	// it. That frame is then too far ahead of it, and the report's own pair counts.
+	report := audiostream.SenderClock{RTPTime: 10 * clockRate, NTPTime: anchor, ReceivedAt: recv, ClockRate: clockRate, Valid: true}
+	frame := func(rtp uint32, after time.Duration) CapturedFrame {
+		return CapturedFrame{RTPTime: rtp, ReceivedAt: recv.Add(after)}
+	}
+	for _, tc := range []struct {
+		name   string
+		frames []CapturedFrame
+		wall   time.Duration // from anchor
+		offset time.Duration
+	}{
+		{"step back of 600 ms", []CapturedFrame{frame(10.4*clockRate, -200*time.Millisecond)}, 0, -880 * time.Millisecond},
+		{"step back of 600 ms after a late first frame", []CapturedFrame{frame(5.6*clockRate, -4*time.Second), frame(10.4*clockRate, -200*time.Millisecond)}, 0, -880 * time.Millisecond},
+		{"450 ms ahead", []CapturedFrame{frame(10.4*clockRate, -50*time.Millisecond)}, 400 * time.Millisecond, -430 * time.Millisecond},
+		{"step back, old media goes on after the report", []CapturedFrame{frame(70*clockRate, -20*time.Millisecond), frame(70.4*clockRate, 450*time.Millisecond)}, 0, -880 * time.Millisecond},
+		{"media behind the reports", []CapturedFrame{frame(8*clockRate, -20*time.Millisecond)}, -2 * time.Second, -2860 * time.Millisecond},
+		{"late report, then more media", []CapturedFrame{frame(9.98*clockRate, -2*time.Second), frame(12.6*clockRate, 600*time.Millisecond)}, 2600 * time.Millisecond, 1120 * time.Millisecond},
+		{"burst after the report", []CapturedFrame{frame(10*clockRate, -time.Millisecond), frame(13*clockRate, 10*time.Millisecond)}, 3 * time.Second, 2110 * time.Millisecond},
+	} {
+		got := computeStats(tc.frames, &audiostream.TrackStats{SenderClock: report}, clockRate, time.Second, time.Time{})
+		if want := anchor.Add(tc.wall); !got.SenderWall.Equal(want) || got.SenderOffset != tc.offset {
+			t.Errorf("%s: SenderWall = %v, SenderOffset = %v, want %v and %v", tc.name, got.SenderWall, got.SenderOffset, want, tc.offset)
+		}
+	}
+
 	// A valid report on a track that declared no clock rate carries no usable
 	// mapping: WallClock returns the zero time, so the derived fields must stay
 	// zero (not a garbage negative offset) whether or not frames were captured.

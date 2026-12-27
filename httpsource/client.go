@@ -250,7 +250,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	if serr := responseStatusError(resp); serr != nil {
 		return nil, serr
 	}
-	c.br = bufio.NewReaderSize(resp.Body, bodyBufSize)
+	c.br = bufio.NewReaderSize(bodyReader{resp.Body}, bodyBufSize)
 	// Arm the open-phase read-error classifier before probing the format, so a
 	// stall or a caller cancellation mid-header is reported through the
 	// open-phase taxonomy rather than as a format error (issue #92).
@@ -411,13 +411,33 @@ func classifyOpenErr(ctx context.Context, err error, timedOut *atomic.Bool) erro
 // an otherwise-quiet stream, i.e. a genuinely short but well-formed stream, so
 // the parser reports it as its own format error (ErrMalformedWAV /
 // ErrFormatUnknown). An open-phase timeout or a caller cancellation takes
-// precedence over the read error's surface shape.
+// precedence over the read error's surface shape. A body that the server cut short
+// is not a short read; see bodyReader.
 func classifyHeaderReadErr(ctx context.Context, err error, timedOut *atomic.Bool) error {
-	if !timedOut.Load() && ctx.Err() == nil &&
+	if !timedOut.Load() && ctx.Err() == nil && !errors.Is(err, errBodyCut) &&
 		(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
 		return nil
 	}
 	return classifyOpenErr(ctx, err, timedOut)
+}
+
+// errBodyCut is the read error of a body that ends before its Content-Length or before
+// its chunked transfer coding does.
+var errBodyCut = fmt.Errorf("httpsource: response body cut short: %w", io.ErrUnexpectedEOF)
+
+// bodyReader reads a response body. For a cut one net/http returns a plain
+// io.ErrUnexpectedEOF, which io.ReadFull and the WAV readers also make out of a clean
+// end. bodyReader returns errBodyCut instead, so that classifyHeaderReadErr can tell.
+// With neither of the two, a server that closes the connection early ends the body
+// cleanly.
+type bodyReader struct{ io.Reader }
+
+func (r bodyReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		err = errBodyCut
+	}
+	return n, err
 }
 
 // classifyOpenRead applies the open-phase read-error classifier armed for the

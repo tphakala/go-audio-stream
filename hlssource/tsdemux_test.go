@@ -219,7 +219,7 @@ func TestTSDemuxGapCountAccumulatesAcrossReset(t *testing.T) {
 func TestTSDemuxResetAllocatesNothing(t *testing.T) {
 	d := newTSDemux()
 	allocs := testing.AllocsPerRun(100, func() {
-		d.resetDomain(func([]byte, time.Duration, time.Time) { t.Error("an empty demuxer delivered a frame") })
+		d.resetLoss(func([]byte, time.Duration, time.Time) { t.Error("an empty demuxer delivered a frame") })
 	})
 	if allocs != 0 {
 		t.Errorf("a reset allocates %v times, want 0", allocs)

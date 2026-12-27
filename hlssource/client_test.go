@@ -160,16 +160,155 @@ func TestOpenResolvesASC(t *testing.T) {
 }
 
 // A false header can claim more than the first segment holds. Open then flushes the
-// segment, and delivery goes on with the next one, also when that has no PAT and PMT of
-// its own.
-func TestOpenPastFalseHeaderInShortSegment(t *testing.T) {
+// segment, and delivery goes on with the next one, also when that has no PAT and a PMT
+// damaged so that it reads MP3. One can also end just where a transport packet is
+// missing. Its frame is delivered then, but does not give the configuration, because a
+// header confirms the frames behind it. Without any confirmed frame the first one counts.
+func TestOpenPastFalseHeader(t *testing.T) {
 	first, aus := adtsStream(5, 60)
 	second, more := adtsStream(5, 70)
-	srv := vodServer(t, []string{segURL0, segURL1}, map[string][]byte{
-		segURL0: buildTSSegment(append(adtsHeader(8000), first...), 0x1000, 0x0100),
-		segURL1: tsPESPackets(0x0100, buildPES(second)),
-	})
-	wantDelivered(t, srv.URL, slices.Concat(aus, more))
+	long := adtsHeader(8000)
+	fake, fakeAU := falseFrame()
+	apart := slices.Concat(buildPAT(0x1000), buildPMT(0x1000, 0x0100, streamTypeAAC),
+		lonePackets(first[:67], first[67:134], fake, first[134:201]))
+	// The last frame before a change is lost, because the header behind it differs.
+	other, changed := adtsStream(3, 90)
+	for i := range 3 {
+		other[97*i+2] = fxProfile<<6 | 3<<2 // 48000 Hz
+	}
+	for _, tc := range []struct {
+		name      string
+		seg       []byte
+		want      [][]byte
+		malformed uint64
+	}{
+		{"longer than the segment", buildTSSegment(slices.Concat(long, first), 0x1000, 0x0100), aus, 1},
+		{"longer than the segment, with two frames", buildTSSegment(slices.Concat(long, first[:134]), 0x1000, 0x0100), aus[:2], 1},
+		{"ends at a break", slices.Concat(buildPAT(0x1000), buildPMT(0x1000, 0x0100, streamTypeAAC),
+			lonePackets(fake, first[:67]), tsPESPackets(0x0100, buildPES(first[67:]))), slices.Concat([][]byte{fakeAU}, aus), 2},
+		{"ends at a break behind frames that stand alone", apart, [][]byte{aus[0], aus[1], fakeAU, aus[2]}, 3},
+		{"none, but the configuration changes later on", buildTSSegment(slices.Concat(first, other), 0x1000, 0x0100), slices.Concat(aus[:4], changed), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := vodServer(t, []string{segURL0, segURL1}, map[string][]byte{
+				segURL0: tc.seg,
+				segURL1: append(buildPMT(0x1000, 0x0100, streamTypeMP3a), tsPESPackets(0x0100, buildPES(second))...),
+			})
+			wantDelivered(t, srv.URL, slices.Concat(tc.want, more), tc.malformed)
+		})
+	}
+}
+
+// falseFrame builds a frame for 48000 Hz, and its access unit.
+func falseFrame() (frame, au []byte) {
+	frame, au = adtsFrame(0x55, 90)
+	frame[2] = fxProfile<<6 | 3<<2
+	return frame, au
+}
+
+// lonePackets puts each frame into a packet of its own, with packets missing in between.
+func lonePackets(frames ...[]byte) []byte {
+	out := make([]byte, 0, len(frames)*tsPacketLen)
+	for i, frame := range frames {
+		cc := uint8(5 * (i + 1))
+		out = append(out, tsPacket(0x0100, true, &cc, buildPES(frame))...)
+	}
+	return out
+}
+
+// A lost segment does not change the mux: the tables from before it hold for a segment
+// that brings none. The first PMT after it replaces the old one, whatever it holds. A
+// marked discontinuity drops the tables, once.
+func TestTablesAfterLoss(t *testing.T) {
+	fastReload(t)
+	es0, before := adtsStream(3, 40)
+	es1, after := adtsStream(3, 50)
+	both := slices.Concat(before, after)
+	nextPAT, nextPMT := buildPATSection(0x1001), buildPMTSection(0x0100, 0x1B, 0)
+	nextPAT[5] &^= 1 // current_next_indicator
+	nextPMT[5] &^= 1
+	longPMT := func(streamType byte) []byte { return psiPackets(0x1000, buildPMTSection(0x0100, streamType, 300)) }
+	// The start of a frame on the old audio PID, whose end would be that of the first frame
+	// of es1, comes ahead of the tables. The counter of es1 begins at 0.
+	start := func(cc uint8) []byte {
+		return tsPacket(0x0100, true, &cc, buildPES(append(adtsHeader(20+57), make([]byte, 13)...)))
+	}
+	split := tsPESPackets(0x0100, buildPES(es1))
+	segs := map[string][]byte{
+		"/first.ts":   buildTSSegment(es0, 0x1000, 0x0100),
+		"/bare.ts":    tsPESPackets(0x0100, buildPES(es1)),
+		"/tables.ts":  buildTSSegment(es1, 0x1000, 0x0100),
+		"/moved.ts":   buildTSSegment(es1, 0x1001, 0x0101),
+		"/mp3.ts":     buildTSSegmentType(es1, 0x1000, 0x0100, streamTypeMP3a),
+		"/video.ts":   buildTSSegmentType(es1, 0x1000, 0x0100, 0x1B),
+		"/nextpmt.ts": slices.Concat(psiPackets(0x1000, nextPMT), tsPESPackets(0x0100, buildPES(es1))),
+		"/nextpat.ts": slices.Concat(psiPackets(patPID, nextPAT), buildPMT(0x1000, 0x0101, streamTypeAAC),
+			tsPESPackets(0x0101, buildPES(es1))),
+		// The counter begins again at 0 with each PES, which is a break.
+		"/break.ts": slices.Concat(tsPESPackets(0x0100, buildPES(es1)), tsPESPackets(0x0100, buildPES(es1)),
+			buildPMT(0x1000, 0x0100, streamTypeMP3a), tsPESPackets(0x0100, buildPES(es1))),
+		"/repeated.ts":  append(start(0), buildTSSegment(es1, 0x1001, 0x0101)...),
+		"/continued.ts": append(start(15), buildTSSegment(es1, 0x1001, 0x0101)...),
+		"/off.ts":       slices.Concat(start(0), buildPAT(0x1000), buildPMT(0x1000, 0x0100, 0x1B)),
+		"/split.ts": slices.Concat(split[:tsPacketLen], buildPAT(0x1000), buildPMT(0x1000, 0x0100, streamTypeAAC),
+			split[tsPacketLen:]),
+		// A PMT of two packets, of which the second one is lost, and the end of another one.
+		"/cut.ts":  append(tsPESPackets(0x0100, buildPES(es1)), longPMT(streamTypeAAC)[:tsPacketLen]...),
+		"/tail.ts": append(longPMT(streamTypeMP3a)[tsPacketLen:], tsPESPackets(0x0100, buildPES(es1))...),
+		"/splice.ts": slices.Concat(tsAudioPacketsCC(0x0100, buildPES(es1), -1, 0),
+			buildPMT(0x1000, 0x0100, streamTypeMP3a), tsPESPackets(0x0100, buildPES(es1))),
+	}
+	seg := func(name string) segSpec { return segSpec{uri: name + ".ts", duration: 1} }
+	gap, bare := seg("gap"), seg("bare")
+	gap.gap = true
+	markedGap, markedTables := gap, seg("tables")
+	markedGap.discontinuity, markedTables.discontinuity = true, true
+	for _, tc := range []struct {
+		name string
+		seq  uint64 // of the first segment after the reload; 1 follows the first segment
+		segs []segSpec
+		want [][]byte
+		err  error
+	}{
+		{"gap", 1, []segSpec{gap, bare}, both, ErrStreamEnded},
+		{"lost window", 5, []segSpec{bare}, both, ErrStreamEnded},
+		{"discontinuity on a gap segment", 1, []segSpec{markedGap, gap, bare}, before, ErrStreamEnded},
+		{"discontinuity one segment ago", 1, []segSpec{markedTables, bare}, slices.Concat(both, after), ErrStreamEnded},
+		{"new PIDs", 1, []segSpec{gap, seg("moved")}, both, ErrStreamEnded},
+		{"new PIDs behind old audio, same counter", 1, []segSpec{gap, seg("repeated")}, both, ErrStreamEnded},
+		{"new PIDs behind old audio, next counter", 1, []segSpec{gap, seg("continued")}, both, ErrStreamEnded},
+		{"same PIDs behind audio", 1, []segSpec{gap, seg("split")}, both, ErrStreamEnded},
+		{"no audio behind old audio, then the old PID again", 1, []segSpec{gap, seg("off"), seg("tables")}, both, ErrStreamEnded},
+		{"PMT with video only", 1, []segSpec{gap, seg("video")}, before, ErrStreamEnded},
+		{"PMT with MP3 only", 1, []segSpec{gap, seg("mp3")}, before, ErrUnsupportedCodec},
+		{"PMT with MP3 only, nothing lost", 1, []segSpec{seg("mp3")}, both, ErrStreamEnded},
+		{"PMT with MP3 only, second one after a gap", 1, []segSpec{gap, seg("tables"), seg("mp3")}, slices.Concat(both, after), ErrStreamEnded},
+		{"PMT with MP3 only, behind a break", 1, []segSpec{seg("break")}, slices.Concat(both, after, after), ErrStreamEnded},
+		{"PMT with MP3 only, behind a marked splice", 1, []segSpec{seg("splice")}, slices.Concat(both, after), ErrStreamEnded},
+		{"PMT cut by a gap", 1, []segSpec{seg("cut"), gap, seg("tail")}, slices.Concat(both, after), ErrStreamEnded},
+		{"PMT not in force yet", 1, []segSpec{gap, seg("nextpmt")}, both, ErrStreamEnded},
+		{"PAT not in force yet", 1, []segSpec{seg("nextpat")}, both, ErrStreamEnded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &hlsServer{segments: segs, playlist: func(n int) (string, int) {
+				if n == 1 {
+					return buildMediaPlaylist(1, 0, false, []segSpec{{uri: "first.ts", duration: 1}}), http.StatusOK
+				}
+				return buildMediaPlaylist(1, tc.seq, true, tc.segs), http.StatusOK
+			}}
+			col := &collector{}
+			c, err := Open(t.Context(), Config{URL: h.start(t).URL + "/live.m3u8", OnFrame: col.onFrame})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if err := c.Wait(t.Context()); !errors.Is(err, tc.err) {
+				t.Errorf("Wait = %v, want %v", err, tc.err)
+			}
+			if !slices.EqualFunc(col.datas, tc.want, bytes.Equal) {
+				t.Errorf("delivered %d access units that differ from the %d expected", len(col.datas), len(tc.want))
+			}
+		})
+	}
 }
 
 // The first segment is not flushed when it gives the format, so a frame that goes on in
@@ -180,11 +319,23 @@ func TestOpenKeepsFrameSplitAfterFirstSegment(t *testing.T) {
 	wantDelivered(t, vodServer(t, []string{segURL0, segURL1}, map[string][]byte{
 		segURL0: buildTSSegment(stream[:cut], 0x1000, 0x0100),
 		segURL1: buildTSSegment(stream[cut:], 0x1000, 0x0100),
-	}).URL, aus)
+	}).URL, aus, 0)
 }
 
-// wantDelivered plays the VOD playlist at url to its end and checks the access units.
-func wantDelivered(t *testing.T, url string, want [][]byte) {
+// After Open the frames of another configuration are delivered too, also when a break
+// follows each of them.
+func TestLoneFramesOfNewConfiguration(t *testing.T) {
+	first, aus := adtsStream(5, 60)
+	fake, fakeAU := falseFrame()
+	wantDelivered(t, vodServer(t, []string{segURL0, segURL1}, map[string][]byte{
+		segURL0: buildTSSegment(first, 0x1000, 0x0100),
+		segURL1: lonePackets(fake, fake, fake),
+	}).URL, slices.Concat(aus, [][]byte{fakeAU, fakeAU, fakeAU}), 2)
+}
+
+// wantDelivered plays the VOD playlist at url to its end and checks the configuration, the
+// access units and the malformed count.
+func wantDelivered(t *testing.T, url string, want [][]byte, malformed uint64) {
 	t.Helper()
 	col := &collector{}
 	c, err := Open(t.Context(), Config{URL: url + "/vod.m3u8", OnFrame: col.onFrame})
@@ -197,10 +348,17 @@ func wantDelivered(t *testing.T, url string, want [][]byte) {
 	if !slices.EqualFunc(col.datas, want, bytes.Equal) {
 		t.Errorf("delivered %d access units that differ from the %d sent", len(col.datas), len(want))
 	}
+	if aac, ok := c.Format().Codec.(audiostream.CodecAAC); !ok || !bytes.Equal(aac.AudioSpecificConfig, wantASC) {
+		t.Errorf("Codec = %+v, want the AudioSpecificConfig %x", c.Format().Codec, wantASC)
+	}
+	if got := c.Stats().Tracks[0].Malformed; got != malformed {
+		t.Errorf("Malformed = %d, want %d", got, malformed)
+	}
 }
 
-// Without a frame that another one confirms, the first segment gives no format.
-func TestOpenFailsWithoutConfirmedFrame(t *testing.T) {
+// A first segment gives no format without a whole frame, or with a single one that no
+// header confirms.
+func TestOpenFailsOnOneUnconfirmedFrame(t *testing.T) {
 	frames, _ := adtsStream(5, 60)
 	for _, tc := range []struct {
 		name string

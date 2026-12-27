@@ -532,14 +532,7 @@ func TestMP3CloseMidStream(t *testing.T) {
 // final frame, so the EOF-only finish path must not run.
 func TestMP3ConnLossMidStream(t *testing.T) {
 	stream, _ := mp3Frames(3)
-	handler := func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "audio/mpeg")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(stream)
-		flush(w)
-		panic(http.ErrAbortHandler) // drops the connection mid-stream
-	}
-	srv := httptest.NewServer(http.HandlerFunc(handler))
+	srv := httptest.NewServer(serveThenAbort("audio/mpeg", stream))
 	defer srv.Close()
 
 	c := openOK(t, srv, Config{})

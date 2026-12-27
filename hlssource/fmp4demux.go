@@ -60,12 +60,12 @@ func (d *fmp4Demux) demux(seg []byte, readAt time.Time, _ bool, onAU onAUFunc) e
 // trailing frame to flush at true stream end.
 func (d *fmp4Demux) end(onAUFunc) {}
 
-// resetDomain is a no-op for the same reason, and because every fragment is its own
+// resetContinuity is a no-op for the same reason, and because every fragment is its own
 // continuity domain.
-func (d *fmp4Demux) resetDomain(onAUFunc) {}
-
-// resetContinuity is a no-op like resetDomain.
 func (d *fmp4Demux) resetContinuity(onAUFunc) {}
+
+// resetLoss is a no-op like resetContinuity.
+func (d *fmp4Demux) resetLoss(onAUFunc) {}
 
 // audioSpecificConfig returns the AAC AudioSpecificConfig resolved from the
 // initialization segment. It is known before the first fragment is demuxed.
