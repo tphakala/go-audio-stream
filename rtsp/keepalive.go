@@ -95,10 +95,11 @@ func rtcpReportIntervalUDP() time.Duration {
 // fire-and-forget: it allocates a CSeq, registers no pending channel, and never
 // waits for a reply. Liveness is judged by the watchdog on received frames,
 // never by a keepalive reply (many cameras never reply). A write error is
-// ignored: on a dead connection the reader's next read will fail and funnel
-// shutdown, and on plain TCP what a timed-out write left unsent goes out first next
-// time. Over TLS every write after one that has timed out fails, so no more keepalives
-// go out and the server may end the session at its own timeout.
+// logged by noteWrite and does not end the session: on a dead connection the reader's
+// next read will fail and funnel shutdown, and on plain TCP what a timed-out write left
+// unsent goes out first next time. Over TLS every write after one that has timed out
+// fails, so no more keepalives go out and the server may end the session at its own
+// timeout.
 // Credentials come from marshalBareRequest, which every request built outside
 // roundTrip shares.
 func (c *Client) sendKeepalive() {
@@ -126,7 +127,7 @@ func (c *Client) sendKeepalive() {
 			"method", method, "error", err)
 		return
 	}
-	_ = c.send(raw)
+	c.noteWrite(c.send(raw))
 }
 
 // sendReceiverReports emits one RTCP Receiver Report per non-discard track on
@@ -152,7 +153,12 @@ func (c *Client) sendReceiverReports() {
 func (c *Client) sendReceiverReport(tr *track, reporter uint32) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.armWriteDeadline(c.cfg.Timeout) != nil || c.writeUnsent() != nil {
+	err := c.armWriteDeadline(c.cfg.Timeout)
+	if err == nil {
+		err = c.writeUnsent()
+	}
+	if err != nil {
+		c.noteWrite(err)
 		return
 	}
 	rr := tr.buildReceiverReport(reporter, time.Now())
@@ -167,7 +173,26 @@ func (c *Client) sendReceiverReport(tr *track, reporter uint32) {
 		return
 	}
 	// Under the deadline set above, so that one report blocks for one Timeout at most.
-	_ = c.write(raw)
+	c.noteWrite(c.write(raw))
+}
+
+// noteWrite logs the first of a run of failed keepalive and Receiver Report writes. The
+// media can still arrive, so the session goes on, but the server can end it for lack of
+// keepalives, and nothing else would say why. The caller holds writeMu.
+func (c *Client) noteWrite(err error) {
+	if err == nil {
+		c.writeFailing = false
+		return
+	}
+	select {
+	case <-c.closing:
+		return // the shutdown interrupted the write
+	default:
+	}
+	if !c.writeFailing {
+		c.writeFailing = true
+		logWarn(c.cfg.Logger, "could not send a keepalive or receiver report; the server may end the session", "error", err)
+	}
 }
 
 // sendReceiverReportsUDP emits one RTCP Receiver Report per non-discard track

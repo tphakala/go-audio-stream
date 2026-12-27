@@ -184,6 +184,46 @@ func TestReordererWindowOverflowForceRelease(t *testing.T) {
 	}
 }
 
+// A jump behind a missing packet releases what the window has no room for and the run
+// that follows it. The new packet follows at once only when that empties the buffer and
+// more numbers are missing than reordering explains.
+func TestReordererJumpBehindBuffered(t *testing.T) {
+	t.Parallel()
+	run := make([]uint16, 0, 126)
+	for seq := uint16(102); seq <= 227; seq++ {
+		run = append(run, seq)
+	}
+	upTo127, upTo128 := run[:26], run[:27]
+	for _, tc := range []struct {
+		name     string
+		buffered []uint16 // behind the missing 101
+		jump     uint16
+		want     []uint16
+		held     int
+	}{
+		{"one run", []uint16{102, 103, 104}, 229, []uint16{102, 103, 104, 229}, 0},
+		{"a second gap", []uint16{102, 105}, 229, []uint16{102}, 2},
+		{"101 numbers missing", upTo127, 229, append(slices.Clone(upTo127), 229), 0},
+		{"100 numbers missing", upTo128, 229, upTo128, 1},
+		{"an overtaken neighbour", run, 229, run, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var r rtp.Reorderer
+			out := r.Push(100, nil, nil)
+			for _, seq := range tc.buffered {
+				out = r.Push(seq, nil, out)
+			}
+			if out = r.Push(tc.jump, nil, out); !seqsEqual(out, tc.want) {
+				t.Errorf("push %d: got %v, want %v", tc.jump, seqs(out), tc.want)
+			}
+			if st := r.Stats(); st.Buffered != tc.held {
+				t.Errorf("Buffered = %d, want %d", st.Buffered, tc.held)
+			}
+		})
+	}
+}
+
 // A force-release whose walk passes over an already-BUFFERED slot must evict
 // that slot into the released output WITHOUT counting it as forced loss: only
 // the genuinely-missing sequence numbers the walk skips are forced. This
@@ -215,17 +255,17 @@ func TestReordererForceReleaseEvictsOccupiedSlot(t *testing.T) {
 	forcing := uint16(n + 5 + rtp.MaxReorderWindow)
 	out = r.Push(forcing, []byte{0x99}, out)
 
-	if want := []uint16{n + 5}; !seqsEqual(out, want) {
-		t.Fatalf("push %d: got %v, want [%d] (occupied slot evicted, forcing packet buffered)", forcing, seqs(out), n+5)
+	if want := []uint16{n + 5, forcing}; !seqsEqual(out, want) {
+		t.Fatalf("push %d: got %v, want %v (occupied slot evicted, then the forcing packet)", forcing, seqs(out), want)
 	}
 	if out[0].Payload[0] != 0x55 {
 		t.Fatalf("evicted N+5 payload = %v, want the buffered copy 0x55", out[0].Payload)
 	}
-	if st := r.Stats(); st.Forced != 4 {
-		t.Fatalf("Forced = %d, want 4 (only N+1..N+4 are missing; the present N+5 is evicted, not forced)", st.Forced)
+	if st := r.Stats(); st.Forced != 4+rtp.MaxReorderWindow-1 {
+		t.Fatalf("Forced = %d, want %d (N+1..N+4 and N+6 up to the forcing packet; the present N+5 is evicted, not forced)", st.Forced, 4+rtp.MaxReorderWindow-1)
 	}
-	if st := r.Stats(); st.Buffered != 1 {
-		t.Fatalf("Buffered = %d, want 1 (the forcing packet %d is now buffered)", st.Buffered, forcing)
+	if st := r.Stats(); st.Buffered != 0 {
+		t.Fatalf("Buffered = %d, want 0 (nothing before the forcing packet %d is there to wait for)", st.Buffered, forcing)
 	}
 }
 

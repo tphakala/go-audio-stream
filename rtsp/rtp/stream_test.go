@@ -276,6 +276,18 @@ func TestObserveClockStep(t *testing.T) {
 	}
 }
 
+// A late packet reports a step back only when it is more than half a second behind.
+func TestObserveClockStepOnLatePacket(t *testing.T) {
+	t.Parallel()
+	for behind, want := range map[uint32]bool{20: false, 500: false, 501: true} {
+		s := rtp.Stream{ClockRate: 1000}
+		s.Observe(hdr(10, 9000, 7))
+		if got := s.Observe(hdr(9, 9000-behind, 7)).ClockStep; got != want {
+			t.Errorf("%d ms behind: ClockStep = %v, want %v", behind, got, want)
+		}
+	}
+}
+
 // Without a clock rate a step back cannot be told from jitter, so the timestamps
 // are only unwrapped.
 func TestObserveClockStepWithoutClockRate(t *testing.T) {

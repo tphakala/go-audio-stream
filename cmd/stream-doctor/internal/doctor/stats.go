@@ -78,7 +78,7 @@ type CaptureStats struct {
 	LastFrameAge time.Duration
 	// SenderClock is the raw RTP-to-wall-clock correspondence from the
 	// track's most recent RTCP Sender Report (from the library
-	// Stats.SenderClock), invalid until one arrives. It is retained raw for
+	// Stats.SenderClock), invalid without a usable one. It is retained raw for
 	// the listen path; only an RTCP-bearing source ever populates it.
 	SenderClock audiostream.SenderClock
 	// SenderWall is the sender's wall-clock time of the last captured frame,

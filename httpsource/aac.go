@@ -13,11 +13,16 @@ import (
 // header's lookahead fit without repeated growth; a typical frame is far smaller.
 const adtsMaxFrameLen = 8191
 
-// adtsProbeLen bounds how many leading body bytes setupAAC peeks to resolve the
-// first frame's AudioSpecificConfig during Open. It comfortably spans a typical
-// frame plus a following header for the consistency check; a rare larger frame
-// is adopted without the second-frame confirmation rather than read further, so
-// Open never waits on an unbounded prefix.
+// bodyBufSize is the size of the buffered body and the most that probeADTS peeks. It
+// holds the largest frame and the header behind it, 8198 bytes. It is a multiple of
+// readBufSize, or a full buffer would come out as whole reads and a rest of a few
+// bytes, each its own PCM frame.
+const bodyBufSize = 3 * readBufSize
+
+// adtsProbeLen is how many leading body bytes probeADTS peeks at first to resolve the
+// first frame's AudioSpecificConfig during Open. It comfortably spans a typical frame
+// plus a following header for the consistency check. probeADTS peeks further only when
+// no frame is confirmed yet and one has run past the bytes peeked.
 const adtsProbeLen = 2048
 
 // maxID3v2SkipBytes bounds how much of a leading ID3v2 tag Open consumes to reach
@@ -100,54 +105,57 @@ func (c *Client) skipLeadingID3() error {
 // probeADTS peeks the buffered body prefix and returns the first ADTS header it
 // can accept, without consuming it. It first skips a leading ID3v2 tag (see
 // skipLeadingID3), so a static .aac file that carries one still resolves. It
-// confirms a candidate against the following frame's header when the prefix
-// reaches it, so a coincidental sync in leading noise is rejected. A candidate at
-// offset 0 whose frame is too large to confirm within the prefix is trusted,
-// since a body labeled AAC begins with a real frame; an unconfirmable candidate
-// found only after skipped leading bytes is NOT adopted, so a coincidental sync
-// in that noise cannot seed a wrong ASC. A prefix with no confirmable ADTS header
-// fails Open rather than delivering unframed bytes.
+// confirms a candidate against the following frame's header, so a coincidental sync
+// is rejected, also one at offset 0, where a body that joins a stream inside a frame
+// can begin with one. When the body ends before the header that would confirm the
+// candidate at offset 0, that one is adopted if nothing else can be confirmed. An
+// unconfirmable candidate after skipped leading bytes is NOT adopted, so a
+// coincidental sync in that noise cannot seed a wrong ASC. A prefix with no usable
+// ADTS header fails Open rather than delivering unframed bytes.
 func (c *Client) probeADTS() (adts.Header, error) {
 	if err := c.skipLeadingID3(); err != nil {
 		return adts.Header{}, err
 	}
-	n := adtsProbeLen
-	if sz := c.br.Size(); n > sz {
-		n = sz
-	}
-	// A short read returns fewer bytes with a non-nil error; scan whatever the
-	// prefix held rather than failing on a stream shorter than the probe window.
-	head, perr := c.br.Peek(n)
-	for i := 0; i+adts.MinHeaderLen <= len(head); i++ {
-		if head[i] != 0xFF || head[i+1]&0xF6 != 0xF0 {
-			continue
+	// more is whether a frame has run past head, so that a longer peek can help. It stays
+	// set, because when a false header turns out to be one, the next real header can still
+	// be out of view.
+	more := false
+	for n := adtsProbeLen; ; {
+		// A peek that a stall, a cancel or a transport error ended is a transient
+		// open-phase failure, whatever it holds: the request is dead, so even a
+		// confirmed frame would open a stream that ends at once (issue #92). A body that
+		// ends early, or that the server cuts short, leaves an EOF that the classifier
+		// ignores: scan whatever it held.
+		head, perr := c.br.Peek(n)
+		if oe := c.classifyOpenRead(perr); oe != nil {
+			return adts.Header{}, oe
 		}
-		h, err := adts.Parse(head[i:])
-		if err != nil {
-			continue
-		}
-		end := i + h.FrameLen
-		if end+adts.MinHeaderLen <= len(head) {
-			if adtsframe.Consistent(head[end:], h) {
+		next := n + adtsProbeLen // less when that settles a frame that runs past head
+		var first adts.Header    // at offset 0, when its frame runs past head
+		for i := 0; i+adts.MinHeaderLen <= len(head); i++ {
+			if head[i] != 0xFF || head[i+1]&0xF6 != 0xF0 {
+				continue
+			}
+			h, err := adts.Parse(head[i:])
+			if err != nil {
+				continue
+			}
+			end := i + h.FrameLen
+			if need := end + adts.MinHeaderLen; need > len(head) {
+				more, next = true, min(next, need)
+				if i == 0 {
+					first = h
+				}
+			} else if adtsframe.Consistent(head[end:], h) {
 				return h, nil
 			}
-			continue // a following header is present but inconsistent: a false sync
 		}
-		if i == 0 {
-			// The frame runs past the prefix and cannot be confirmed here; trust
-			// it only at offset 0, where a body labeled AAC really begins.
-			return h, nil
+		if perr != nil && first.FrameLen > 0 {
+			return first, nil
 		}
-		// Unconfirmable and not at offset 0: keep scanning for a confirmable one.
+		if perr != nil || !more || n == bodyBufSize {
+			return adts.Header{}, fmt.Errorf("%w: no ADTS frame header in the stream prefix", ErrFormatUnknown)
+		}
+		n = min(next, bodyBufSize)
 	}
-	// No confirmable ADTS header in the prefix. If the prefix ended because the
-	// open phase stalled, the caller cancelled, or the transport failed, that is
-	// a transient open-phase failure, not proof the body is not AAC: report it
-	// through the open-phase taxonomy rather than as a format verdict (issue #92).
-	// A clean short read leaves perr as an EOF the classifier ignores, so a
-	// genuinely non-ADTS prefix still fails with ErrFormatUnknown.
-	if oe := c.classifyOpenRead(perr); oe != nil {
-		return adts.Header{}, oe
-	}
-	return adts.Header{}, fmt.Errorf("%w: no ADTS frame header in the stream prefix", ErrFormatUnknown)
 }

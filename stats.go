@@ -83,9 +83,11 @@ type TrackStats struct {
 	// which is acceptable for a diagnostic.
 	LastFrameAt time.Time
 	// SenderClock is the RTP-to-wall-clock correspondence from the track's
-	// most recent RTCP Sender Report, invalid until one arrives. Only the
-	// sources that receive RTCP populate it: rtsp, and udpsource when
-	// RTCPListenAddr or RTCPMux is set. The others leave it invalid.
+	// most recent RTCP Sender Report, invalid until one arrives. An SSRC reset
+	// clears it until the next one, and so does a step back of the sender's clock
+	// normally, see SenderClock. Only the sources that receive RTCP populate it:
+	// rtsp, and udpsource when RTCPListenAddr or RTCPMux is set. The others leave
+	// it invalid.
 	SenderClock SenderClock
 }
 
@@ -100,8 +102,12 @@ type TrackStats struct {
 // cameras send Sender Reports irregularly or not at all, and a sender with
 // no wall clock may send an all-zero NTP timestamp (RFC 3550 section 6.4.1),
 // which never yields a valid mapping. An SSRC reset clears the mapping until
-// the new source's first Sender Report. A discard track is never parsed, so
-// its mapping stays invalid. Absence never affects media delivery.
+// the new source's first Sender Report. A step of the sender's RTP clock back by
+// more than half a second normally clears it until the next report, and one RTP
+// timestamp that is wrong by as much looks the same. A step forward looks like a
+// silence, so after one the mapping is off until the next report. A discard track
+// is never parsed, so its mapping stays invalid. Absence never affects media
+// delivery.
 //
 // NTPTime is only as trustworthy as the sender's own clock: a camera with an
 // unsynchronized clock reports a correspondence to a wrong wall clock, and
@@ -121,7 +127,8 @@ type SenderClock struct {
 	// the pair; 0 when the SDP declared no usable rate.
 	ClockRate int
 	// Valid is true once a Sender Report supplied the pair since the track's
-	// last SSRC change; the zero value is invalid.
+	// last SSRC change or noticed step back of the sender's clock; the zero
+	// value is invalid.
 	Valid bool
 }
 

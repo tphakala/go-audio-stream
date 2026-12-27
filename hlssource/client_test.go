@@ -159,6 +159,69 @@ func TestOpenResolvesASC(t *testing.T) {
 	}
 }
 
+// A false header can claim more than the first segment holds. Open then flushes the
+// segment, and delivery goes on with the next one, also when that has no PAT and PMT of
+// its own.
+func TestOpenPastFalseHeaderInShortSegment(t *testing.T) {
+	first, aus := adtsStream(5, 60)
+	second, more := adtsStream(5, 70)
+	srv := vodServer(t, []string{segURL0, segURL1}, map[string][]byte{
+		segURL0: buildTSSegment(append(adtsHeader(8000), first...), 0x1000, 0x0100),
+		segURL1: tsPESPackets(0x0100, buildPES(second)),
+	})
+	wantDelivered(t, srv.URL, slices.Concat(aus, more))
+}
+
+// The first segment is not flushed when it gives the format, so a frame that goes on in
+// the next one is delivered whole.
+func TestOpenKeepsFrameSplitAfterFirstSegment(t *testing.T) {
+	stream, aus := adtsStream(10, 60)
+	cut := len(stream)/2 + 20
+	wantDelivered(t, vodServer(t, []string{segURL0, segURL1}, map[string][]byte{
+		segURL0: buildTSSegment(stream[:cut], 0x1000, 0x0100),
+		segURL1: buildTSSegment(stream[cut:], 0x1000, 0x0100),
+	}).URL, aus)
+}
+
+// wantDelivered plays the VOD playlist at url to its end and checks the access units.
+func wantDelivered(t *testing.T, url string, want [][]byte) {
+	t.Helper()
+	col := &collector{}
+	c, err := Open(t.Context(), Config{URL: url + "/vod.m3u8", OnFrame: col.onFrame})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := c.Wait(t.Context()); !errors.Is(err, ErrStreamEnded) {
+		t.Fatalf("Wait = %v, want ErrStreamEnded", err)
+	}
+	if !slices.EqualFunc(col.datas, want, bytes.Equal) {
+		t.Errorf("delivered %d access units that differ from the %d sent", len(col.datas), len(want))
+	}
+}
+
+// Without a frame that another one confirms, the first segment gives no format.
+func TestOpenFailsWithoutConfirmedFrame(t *testing.T) {
+	frames, _ := adtsStream(5, 60)
+	for _, tc := range []struct {
+		name string
+		adts []byte
+	}{
+		{"no whole frame", append(adtsHeader(8000), 1, 2, 3)},
+		{"false header that fits", append(adtsHeader(7+len(frames)), frames...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := vodServer(t, []string{segURL0}, map[string][]byte{segURL0: buildTSSegment(tc.adts, 0x1000, 0x0100)})
+			c, err := Open(t.Context(), Config{URL: srv.URL + "/vod.m3u8"})
+			if err == nil {
+				_ = c.Close()
+			}
+			if !errors.Is(err, ErrMalformedSegment) {
+				t.Fatalf("Open = %v, want ErrMalformedSegment", err)
+			}
+		})
+	}
+}
+
 func TestVODDeliversAllSegmentsThenEnds(t *testing.T) {
 	var wantAUs [][]byte
 	segs := map[string][]byte{}

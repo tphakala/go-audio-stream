@@ -102,8 +102,9 @@ type Config struct {
 	OnFrame func(audiostream.Frame)
 	// Logger receives diagnostics for conditions this package handles rather
 	// than fails on: a track degraded to raw delivery by an unsupported codec
-	// or a quirky fmtp, and a SETUP response whose Session header is missing or
-	// inconsistent. Credentials are never logged.
+	// or a quirky fmtp, a SETUP response whose Session header is missing or
+	// inconsistent, and a keepalive or Receiver Report that could not be sent.
+	// Credentials are never logged.
 	Logger *slog.Logger
 	// Transport selects the media transport the client negotiates at Setup.
 	// The zero value, PreferTCP, reproduces the phase 1 TCP-interleaved

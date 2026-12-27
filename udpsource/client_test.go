@@ -977,18 +977,15 @@ func TestReorderWindowOverflowForcesRelease(t *testing.T) {
 	send := senderFor(t, c)
 	sendAndSettle(t, c, send, rtpPacket(96, 1, 0, 1, []byte{1}))                         // released, next=2
 	sendAndSettle(t, c, send, rtpPacket(96, 3, 0, 1, []byte{3}))                         // buffered, waits for 2
-	sendAndSettle(t, c, send, rtpPacket(96, 3+rtp.MaxReorderWindow, 0, 1, []byte{0x7F})) // forces seq 2 lost, releases 3
-	waitCount(t, &col, 2, 2*time.Second)
+	sendAndSettle(t, c, send, rtpPacket(96, 3+rtp.MaxReorderWindow, 0, 1, []byte{0x7F})) // forces seq 2 lost, releases 3 and itself
+	waitCount(t, &col, 3, 2*time.Second)
 
-	if got := deliveredSeqMarkers(col.snapshot()); !bytes.Equal(got, []byte{1, 3}) {
-		t.Fatalf("delivery = %v, want [1 3] (seq 2 force-released as lost)", got)
+	if got := deliveredSeqMarkers(col.snapshot()); !bytes.Equal(got, []byte{1, 3, 0x7F}) {
+		t.Fatalf("delivery = %v, want [1 3 127] (seq 2 force-released as lost)", got)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for c.Stats().Tracks[0].SeqGaps == 0 && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
-	}
-	if g := c.Stats().Tracks[0].SeqGaps; g != 1 {
-		t.Errorf("SeqGaps = %d, want 1 (the lost seq 2)", g)
+	// The gap is counted before the frame behind it is delivered.
+	if g := c.Stats().Tracks[0].SeqGaps; g != rtp.MaxReorderWindow {
+		t.Errorf("SeqGaps = %d, want %d (seq 2 and everything between 3 and the last one)", g, rtp.MaxReorderWindow)
 	}
 }
 

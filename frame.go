@@ -15,8 +15,8 @@ type Frame struct {
 	Data []byte
 	// RTPTime is the raw 32-bit RTP timestamp of the packet that
 	// completed this frame. Pass it to TrackStats.SenderClock.WallClock
-	// to map it to the sender's wall clock when the track has a Sender
-	// Report.
+	// to map it to the sender's wall clock while that SenderClock is
+	// valid.
 	RTPTime uint32
 	// PTS is the presentation time relative to the first received
 	// frame of the track. For an RTP source it is computed from the

@@ -262,9 +262,73 @@ func TestAACProbeRejectsUnconfirmedLeadingSync(t *testing.T) {
 	}
 }
 
+// A header at offset 0 whose frame does not fit in the first Peek counts only when a
+// header follows its frame. When the body ends before that, it counts when nothing else
+// can be confirmed. Behind a false one, large real frames are found too.
+func TestAACProbeConfirmsLargeFirstFrame(t *testing.T) {
+	stream, _ := adtsFrames(60, 300)
+	largeFrames, _ := adtsFrames(9, 1500)
+	hugeFrames, _ := adtsFrames(4, 4600)
+	falseHeader := func(frameLen int) []byte { return adtsHeaderFull(aacProfile, 3, 1, frameLen, 0, false) } // 48000 Hz mono
+	large, _ := adtsFrame(1, 4600)
+	largest, _ := adtsFrame(1, adtsMaxFrameLen-adts.MinHeaderLen)
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"false header", append(falseHeader(5000), stream...)},
+		{"frame of the largest length", append(largest, stream[:307]...)},
+		{"false header, body ends inside its frame", append(falseHeader(5000), stream[:1535]...)},
+		{"false header, large real frames", append(falseHeader(2100), largeFrames[700:]...)},
+		{"false header that ends before the next real one", append(falseHeader(3000), hugeFrames[400:]...)},
+		{"rest of a cut frame, large real frames", largeFrames[507:]},
+		{"large frame", append(bytes.Clone(large), stream[:307]...)},
+		{"one whole frame", large},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(serveStatic("audio/aac", tc.body))
+			defer srv.Close()
+			c := openOK(t, srv, Config{})
+			defer func() { _ = c.Close() }()
+			if aac, ok := c.Format().Codec.(audiostream.CodecAAC); !ok || !bytes.Equal(aac.AudioSpecificConfig, aacWantASC) {
+				t.Errorf("Codec = %+v, want the AudioSpecificConfig % x", c.Format().Codec, aacWantASC)
+			}
+		})
+	}
+}
+
+// Open waits for no more of a live body than it needs: a confirmed large frame opens
+// it, and a body without any header is refused.
+func TestAACProbeStopsWhenSettled(t *testing.T) {
+	large, _ := adtsFrame(1, 4600)
+	small, _ := adtsFrame(1, 300)
+	for _, tc := range []struct {
+		name   string
+		prefix []byte
+		want   error
+	}{
+		{"large frame", append(large, small...), nil},
+		{"no header", make([]byte, 3000), ErrFormatUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			defer close(release)
+			srv := httptest.NewServer(serveThenPark(ctAudioAAC, tc.prefix, release))
+			defer srv.Close()
+			c, err := Open(t.Context(), Config{URL: srv.URL})
+			if err == nil {
+				_ = c.Close()
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Open = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 // aacID3v2Tag builds an ID3v2.3 tag: a 10-byte header, a body of bodyLen bytes,
 // and an optional 10-byte footer. The body size is written as a proper 4-byte
-// syncsafe integer so bodyLen may exceed the 4 KiB reader buffer, as an album-art
+// syncsafe integer so bodyLen may exceed the reader buffer, as an album-art
 // tag does. Per ID3v2 the syncsafe size counts neither the header nor the footer,
 // matching the skip length id3v2TagLen computes. The body is filled with bytes
 // that mimic ADTS syncs (0xFF 0xFx), so a correct length-driven skip must ignore
@@ -335,7 +399,7 @@ func TestAACSkipsLeadingID3v2(t *testing.T) {
 	runAACID3Skip(t, append(aacID3v2Tag(64, false), stream...), aus)
 }
 
-// TestAACSkipsLargeID3v2 covers an album-art-sized tag larger than the 4 KiB
+// TestAACSkipsLargeID3v2 covers an album-art-sized tag larger than the
 // reader buffer, which Peek cannot see past: Open must consume the tag by its
 // declared length to reach the first ADTS frame far beyond any peek window.
 func TestAACSkipsLargeID3v2(t *testing.T) {

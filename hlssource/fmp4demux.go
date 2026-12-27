@@ -64,6 +64,9 @@ func (d *fmp4Demux) end(onAUFunc) {}
 // continuity domain.
 func (d *fmp4Demux) resetDomain(onAUFunc) {}
 
+// resetContinuity is a no-op like resetDomain.
+func (d *fmp4Demux) resetContinuity(onAUFunc) {}
+
 // audioSpecificConfig returns the AAC AudioSpecificConfig resolved from the
 // initialization segment. It is known before the first fragment is demuxed.
 func (d *fmp4Demux) audioSpecificConfig() []byte { return d.init.ASC }

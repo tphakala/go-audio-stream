@@ -8,6 +8,7 @@ import (
 	"time"
 
 	audiostream "github.com/tphakala/go-audio-stream"
+	"github.com/tphakala/go-audio-stream/rtsp/rtp"
 )
 
 // buildSR builds a minimal RTCP Sender Report datagram (version 2, no padding,
@@ -377,4 +378,84 @@ func TestRTCPSeparateSocketCloseNoLeak(t *testing.T) {
 	if err := waitResult(t, c, 2*time.Second); !errors.Is(err, audiostream.ErrClosed) {
 		t.Fatalf("Wait = %v, want ErrClosed", err)
 	}
+}
+
+// After the sender's clock steps back, the mapping of the old clock is gone from the
+// first packet of the new one until a report of the new one arrives. One that came
+// ahead of that packet stays.
+func TestClockStepClearsSenderClock(t *testing.T) {
+	const (
+		ssrc  = 7
+		clock = 8000
+		oldTS = 9_000_000 // at second 0; the new clock starts there at 0
+		ntp   = 1_000_000_000
+	)
+	type event func(c *Client, ts uint32, sec int64, now time.Time)
+	report := func(c *Client, ts uint32, sec int64, now time.Time) {
+		c.handleRTCP(buildSR(ssrc, ntpAt(ntp+sec), ts, 1, 1), now)
+	}
+	packet := func(seq uint16) event {
+		return func(c *Client, ts uint32, _ int64, now time.Time) {
+			c.processRTP(rtp.Packet{Header: rtp.Header{PayloadType: 96, SequenceNumber: seq, Timestamp: ts, SSRC: ssrc}, Payload: []byte{1}}, now)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		after []event // on the new clock, one a second
+		want  bool
+	}{
+		{"step", []event{packet(501)}, false},
+		{"with restarted sequence numbers", []event{packet(1)}, false},
+		{"with sequence numbers restarted a little back", []event{packet(450)}, false},
+		{"report of the new clock first", []event{report, packet(501)}, true},
+		{"report of the new clock after", []event{packet(501), report}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newRTCPClient(clock, 0, false)
+			c.cfg.PayloadType = 96
+			c.stream.ClockRate = clock
+			start := time.Now()
+			packet(500)(c, oldTS, 0, start)
+			report(c, oldTS, 0, start)
+			for i, f := range tc.after {
+				sec := int64(i + 1)
+				f(c, uint32(sec*clock), sec, start.Add(time.Duration(sec)*time.Second))
+			}
+			sc := c.Stats().Tracks[0].SenderClock
+			if sc.Valid != tc.want {
+				t.Fatalf("SenderClock.Valid = %v, want %v", sc.Valid, tc.want)
+			}
+			if want := time.Unix(ntp, 0); sc.Valid && !sc.WallClock(0).Equal(want) {
+				t.Errorf("WallClock(0) = %v, want %v", sc.WallClock(0).UTC(), want.UTC())
+			}
+		})
+	}
+}
+
+// A snapshot never shows the clock of a new source with the reset count from before it.
+// Source n reports the RTP timestamp n, so the count can only be ahead of the timestamp.
+func TestStatsNewClockHasNewResetCount(t *testing.T) {
+	c := newRTCPClient(8000, 0, false)
+	c.cfg.PayloadType = 96
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		now := time.Now()
+		for n := range uint32(100_000) {
+			c.processRTP(rtp.Packet{Header: rtp.Header{PayloadType: 96, SequenceNumber: 1, SSRC: n}, Payload: []byte{1}}, now)
+			c.handleRTCP(buildSR(n, ntpAt(1), n, 1, 1), now)
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		if s := c.Stats().Tracks[0]; uint64(s.SenderClock.RTPTime) > s.SSRCResets {
+			t.Errorf("clock of source %d with %d SSRC resets", s.SenderClock.RTPTime, s.SSRCResets)
+			break
+		}
+	}
+	<-done
 }

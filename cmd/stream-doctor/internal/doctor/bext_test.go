@@ -245,8 +245,13 @@ func TestRunListenBextWithValidSenderClock(t *testing.T) {
 		session: happySession(),
 		result: CaptureResult{
 			// frames[0].RTPTime 0 maps to the sender-report anchor, so the
-			// derived start is exactly anchor.
-			Frames: []CapturedFrame{{Data: make([]byte, 320), RTPTime: 0}},
+			// derived start is exactly anchor. A timestamp may be behind the one before
+			// it by less than half a second.
+			Frames: []CapturedFrame{
+				{Data: make([]byte, 320), RTPTime: 0},
+				{Data: make([]byte, 320), RTPTime: 8000, PTS: time.Second},
+				{Data: make([]byte, 320), RTPTime: 4800, PTS: 600 * time.Millisecond},
+			},
 			Stats:  audiostream.TrackStats{SenderClock: audiostream.SenderClock{RTPTime: 0, NTPTime: anchor, ClockRate: 8000, Valid: true}},
 			Reason: EndCompleted,
 		},
@@ -316,9 +321,11 @@ func TestRunListenNoBextWithoutUsableClock(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		stats audiostream.TrackStats
+		last  uint32 // RTPTime of the last frame, behind one at 808000
 	}{
-		{"no sender clock", audiostream.TrackStats{}},
-		{"SSRC change", audiostream.TrackStats{SenderClock: valid, SSRCResets: 1}},
+		{"no sender clock", audiostream.TrackStats{}, 808160},
+		{"SSRC change", audiostream.TrackStats{SenderClock: valid, SSRCResets: 1}, 808160},
+		{"clock step of 600 ms", audiostream.TrackStats{SenderClock: valid}, 803200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -327,7 +334,11 @@ func TestRunListenNoBextWithoutUsableClock(t *testing.T) {
 				tracks:  []rtsp.Track{g711},
 				session: happySession(),
 				result: CaptureResult{
-					Frames: []CapturedFrame{{Data: make([]byte, 320)}},
+					Frames: []CapturedFrame{
+						{Data: make([]byte, 320), RTPTime: 800000},
+						{Data: make([]byte, 320), RTPTime: 808000, PTS: time.Second},
+						{Data: make([]byte, 320), RTPTime: tc.last, PTS: 400 * time.Millisecond},
+					},
 					Stats:  tc.stats,
 					Reason: EndCompleted,
 				},

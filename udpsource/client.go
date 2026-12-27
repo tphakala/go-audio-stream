@@ -189,16 +189,16 @@ type Client struct {
 	// until the first accepted packet identifies that source; they are read by
 	// handleRTCP. srClock holds the most recent RTP-to-wall-clock correspondence
 	// (nil until a usable Sender Report arrives): it has TWO writers, the RTP reader
-	// (clears it on an SSRC change) and, on the separate-socket path, the RTCP
-	// goroutine (publishes it in handleRTCP), and is read by Stats on any external
-	// goroutine, so it stays an atomic.Pointer for Stats to read lock-free.
+	// (clears it on an SSRC change or clock step) and, on the separate-socket path,
+	// the RTCP goroutine (publishes it in handleRTCP), and is read by Stats on any
+	// external goroutine, so it stays an atomic.Pointer for Stats to read lock-free.
 	//
 	// rtcpMu serializes handleRTCP's read-match-publish against processRTP's
 	// SSRC-reset identity swap, so a delayed Sender Report for the old source cannot
 	// publish a mapping after the reset cleared it (a check-then-store the atomics
 	// alone cannot make indivisible). It is taken only when the source identity
-	// changes (first packet or SSRC reset) and per RTCP packet, never on the
-	// steady-state media path, so the zero-alloc hot path is untouched.
+	// changes (first packet or SSRC reset), on a clock step and per RTCP packet,
+	// never on the steady-state media path, so the zero-alloc hot path is untouched.
 	rtcpConn  *net.UDPConn
 	rtcpWG    sync.WaitGroup
 	rtcpMu    sync.Mutex
@@ -653,8 +653,7 @@ func (c *Client) processRTP(pkt rtp.Packet, now time.Time) {
 	// for the old source that races an SSRC reset either publishes before the swap
 	// (and is then cleared by srClock.Store(nil) inside the same critical section)
 	// or is evaluated after it against the new mediaSSRC, never leaving a stale
-	// mapping. The lock is taken only when the identity changes, never on the
-	// steady-state media path, so the zero-alloc delivery path is unaffected.
+	// mapping.
 	if up.SSRCReset || !c.tsBaseSet {
 		c.tsBase = up.Timestamp
 		c.tsBaseSet = true
@@ -665,6 +664,16 @@ func (c *Client) processRTP(pkt rtp.Packet, now time.Time) {
 		}
 		c.mediaSSRC.Store(pkt.Header.SSRC)
 		c.baseSet.Store(true)
+		c.rtcpMu.Unlock()
+	}
+	if up.ClockStep {
+		// The mapping describes the clock before the step, unless a report of the new
+		// one came first. Ahead of the duplicate check, because the first packet after
+		// a restart of the sequence numbers is one and can carry the step.
+		c.rtcpMu.Lock()
+		if !mediatime.SameClock(c.srClock.Load(), pkt.Header.Timestamp, now) {
+			c.srClock.Store(nil)
+		}
 		c.rtcpMu.Unlock()
 	}
 	if up.Duplicate {
@@ -1080,6 +1089,9 @@ func (c *Client) Close() error {
 // allocated map keyed by the single track ID 0. Safe from any goroutine,
 // including from inside OnFrame.
 func (c *Client) Stats() audiostream.Stats {
+	// Read before ssrcResets: a source change is counted before its clock can appear
+	// here, so a snapshot never pairs the new clock with the old count.
+	clock := c.srClock.Load()
 	ts := audiostream.TrackStats{
 		Packets:        c.packets.Load(),
 		PayloadBytes:   c.payload.Load(),
@@ -1096,8 +1108,8 @@ func (c *Client) Stats() audiostream.Stats {
 	// Publish a value copy of the sender-clock mapping so the snapshot never
 	// aliases the internal pointer the RTCP goroutine swaps. Nil (the default and
 	// the disabled path) leaves SenderClock at its invalid zero value.
-	if sc := c.srClock.Load(); sc != nil {
-		ts.SenderClock = *sc
+	if clock != nil {
+		ts.SenderClock = *clock
 	}
 	return audiostream.Stats{
 		CapturedAt: time.Now(),

@@ -1,7 +1,9 @@
 package rtsp
 
 import (
+	"bytes"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"runtime"
@@ -304,4 +306,117 @@ func TestNextMessageFinishesPartialWrite(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A step back of the sender's clock drops the old clock's mapping and nothing else: a
+// Receiver Report still answers the last Sender Report, and a mapping of the new clock
+// that came ahead of its first packet stays.
+func TestClockStepDropsOnlyOldClock(t *testing.T) {
+	t.Parallel()
+	const ssrc = 0xAAAA
+	tr := &track{kind: deliverRaw, clockRate: 8000, sdpPayloadType: payloadTypeUnknown, stream: rtp.Stream{ClockRate: 8000}}
+	c := &Client{tracks: []*track{tr}}
+	at := time.Now()
+	receive := func(seq uint16, ts uint32) {
+		c.process(tr, rtp.Packet{Header: rtp.Header{PayloadType: 96, SequenceNumber: seq, Timestamp: ts, SSRC: ssrc}, Payload: []byte{1}}, at)
+	}
+	report := func(ts uint32) {
+		sr := rtp.SenderReport{SSRC: ssrc, NTPTimestamp: ssrc << 16, RTPTimestamp: ts}
+		c.handleRTCP(tr, sr.Marshal(), at)
+	}
+	valid := func() bool { return c.Stats().Tracks[0].SenderClock.Valid }
+
+	receive(1, 9_000_000)
+	report(9_000_000)
+	receive(2, 5_000_000)
+	if valid() {
+		t.Error("SenderClock of the old clock is still valid after the step")
+	}
+	want := rtp.ReportBlock{SSRC: ssrc, HighestSequence: 2, LastSR: ssrc, DelaySinceLastSR: 2 << 16}
+	if got := tr.buildReceiverReport(1, at.Add(2*time.Second)).Blocks[0]; got != want {
+		t.Errorf("report %+v after the step, want %+v", got, want)
+	}
+	report(1_000_000)
+	receive(3, 1_000_000)
+	if !valid() {
+		t.Error("SenderClock of the new clock is gone after its first packet")
+	}
+	// Sequence numbers that start over a little back look late, but the step counts.
+	receive(2, 500_000)
+	if valid() {
+		t.Error("SenderClock is still valid after a step on a late packet")
+	}
+}
+
+// A run of failed keepalives and Receiver Reports logs one warning, and the next run
+// another one. A write that the shutdown interrupts logs none.
+func TestFailedWritesLogOncePerRun(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c, peer := reportingClient(t, 2)
+		c.baseURL = "rtsp://cam/s"
+		var log bytes.Buffer
+		c.cfg.Logger = slog.New(slog.NewTextHandler(&log, nil))
+		wantWarnings := func(when string, want int) {
+			t.Helper()
+			if got := strings.Count(log.String(), "level=WARN"); got != want {
+				t.Errorf("%s: %d warnings, want %d:\n%s", when, got, want, log.String())
+			}
+		}
+		// The peer reads for a second, which lets one write through.
+		read := func() {
+			_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+			go func() { _, _ = io.Copy(io.Discard, peer) }()
+			c.sendKeepalive()
+			time.Sleep(2 * time.Second)
+		}
+
+		c.unsent = []byte("rest")
+		c.sendReceiverReports() // the rest times out for both
+		wantWarnings("the rest of a message", 1)
+		read()
+		c.sendReceiverReports() // both time out
+		wantWarnings("reports", 2)
+		c.sendKeepalive()
+		wantWarnings("the same run", 2)
+		read()
+		c.sendKeepalive()
+		wantWarnings("a keepalive", 3)
+		read()
+		go func() {
+			time.Sleep(time.Second)
+			_ = c.Close()
+		}()
+		c.sendKeepalive()
+		wantWarnings("shutdown", 3)
+	})
+}
+
+// A snapshot never shows the clock of a new source with the reset count from before it.
+// Source n reports the RTP timestamp n, so the count can only be ahead of the timestamp.
+func TestStatsNewClockHasNewResetCount(t *testing.T) {
+	t.Parallel()
+	tr := &track{kind: deliverRaw, clockRate: 8000, sdpPayloadType: payloadTypeUnknown}
+	c := &Client{tracks: []*track{tr}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for n := range uint32(100_000) {
+			receiveFrom(t, c, tr, n, 1)
+			sr := rtp.SenderReport{SSRC: n, NTPTimestamp: 1 << 32, RTPTimestamp: n}
+			c.handleRTCP(tr, sr.Marshal(), time.Now())
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		if s := c.Stats().Tracks[0]; uint64(s.SenderClock.RTPTime) > s.SSRCResets {
+			t.Errorf("clock of source %d with %d SSRC resets", s.SenderClock.RTPTime, s.SSRCResets)
+			break
+		}
+	}
+	<-done
 }
