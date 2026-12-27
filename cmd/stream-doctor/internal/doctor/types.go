@@ -150,8 +150,8 @@ type ListenResult struct {
 	SkipReason string
 	// SenderStart is the sender's wall-clock time of the first captured
 	// frame that supplied audio, extrapolated from the RTCP sender clock; the
-	// zero Time without a sender clock and after an SSRC change. It anchors
-	// the written WAV to absolute time.
+	// zero Time without a sender clock and after an SSRC change or a step back
+	// of the sender's clock. It anchors the written WAV to absolute time.
 	SenderStart time.Time
 }
 

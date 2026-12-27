@@ -69,9 +69,9 @@ func timeReferenceSamples(u time.Time, sampleRate int) uint64 {
 // buildBext returns the bext (Broadcast Wave Format, EBU Tech 3285) chunk
 // descriptor that anchors a listen WAV to the sender's absolute wall-clock
 // capture time, or nil when senderStart is the zero value (no valid RTCP
-// sender clock, or an SSRC change during the capture), in which case the
-// encoder writes a plain RIFF/WAVE stream with no bext chunk, matching HTTP
-// sources and cameras that send no Sender Reports.
+// sender clock, or an SSRC change or a step back of the sender's clock during
+// the capture), in which case the encoder writes a plain RIFF/WAVE stream with
+// no bext chunk, matching HTTP sources and cameras that send no Sender Reports.
 //
 // senderStart is the sender clock's wall-clock time of the WAV's first sample
 // (RTCP Sender-Report derived, from runner.listen's SenderClock.WallClock);

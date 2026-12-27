@@ -443,9 +443,11 @@ func (r *runner) listen() {
 	// bext.go); HTTP sources and cameras that send no Sender Reports leave
 	// senderStart at its zero value and the WAV stays plain RIFF/WAVE, with no
 	// bext chunk. So does an SSRC change, after which the clock and the first
-	// frame can belong to different sources.
+	// frame can belong to different sources, and a step back of the sender's
+	// clock, after which they can belong to different clocks. A step forward
+	// looks like a silence and is not noticed.
 	var senderStart time.Time
-	if sc := r.report.Capture.SenderClock; sc.Valid && r.report.Capture.SSRCResets == 0 && len(r.frames) > 0 {
+	if sc := r.report.Capture.SenderClock; sc.Valid && r.report.Capture.SSRCResets == 0 && len(r.frames) > 0 && !clockStepped(sc, r.frames) {
 		senderStart = sc.WallClock(r.frames[0].RTPTime)
 	}
 
@@ -597,6 +599,19 @@ func (r *runner) failStep(name string, elapsed time.Duration, phase Phase, phras
 	r.report.Result = phrase
 	r.res.Phase = phase
 	r.termErr = err
+}
+
+// clockStepped reports whether the sender's clock stepped back between the first and the
+// last frame. PTS normally goes on across a step and the RTP timestamps do not, so the
+// two then differ by the step. A small step that PTS follows is not noticed.
+func clockStepped(sc audiostream.SenderClock, frames []CapturedFrame) bool {
+	last := len(frames) - 1
+	// Several frames of one packet share its timestamp, which is that of the first.
+	for last > 0 && frames[last-1].RTPTime == frames[last].RTPTime {
+		last--
+	}
+	onClock := sc.WallClock(frames[last].RTPTime).Sub(sc.WallClock(frames[0].RTPTime))
+	return (frames[last].PTS - frames[0].PTS - onClock).Abs() > time.Second/2
 }
 
 // timed runs fn between two now() reads and returns the elapsed duration and
