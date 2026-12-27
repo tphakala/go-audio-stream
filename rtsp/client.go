@@ -156,6 +156,9 @@ type Client struct {
 	// unsent is the rest of a message that a failed write sent only in part, see write.
 	// Guarded by writeMu.
 	unsent []byte
+	// writeFailing is true while keepalive and report writes fail, so that a run of them
+	// is logged once. writeMu guards it.
+	writeFailing bool
 
 	// pendMu guards pending, the CSeq rendezvous table.
 	pendMu  sync.Mutex

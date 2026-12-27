@@ -1,7 +1,9 @@
 package rtsp
 
 import (
+	"bytes"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"runtime"
@@ -339,4 +341,43 @@ func TestClockStepDropsOnlyOldClock(t *testing.T) {
 	if !valid() {
 		t.Error("SenderClock of the new clock is gone after its first packet")
 	}
+}
+
+// A run of failed keepalives and Receiver Reports logs one warning, and the next run
+// another one. A write that the shutdown interrupts logs none.
+func TestFailedWritesLogOncePerRun(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c, peer := reportingClient(t, 2)
+		c.baseURL = "rtsp://cam/s"
+		var log bytes.Buffer
+		c.cfg.Logger = slog.New(slog.NewTextHandler(&log, nil))
+		wantWarnings := func(when string, want int) {
+			t.Helper()
+			if got := strings.Count(log.String(), "level=WARN"); got != want {
+				t.Errorf("%s: %d warnings, want %d:\n%s", when, got, want, log.String())
+			}
+		}
+		// The peer reads for a second, which lets one write through.
+		read := func() {
+			_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+			go func() { _, _ = io.Copy(io.Discard, peer) }()
+			c.sendKeepalive()
+			time.Sleep(2 * time.Second)
+		}
+
+		c.sendReceiverReports() // both time out
+		c.sendKeepalive()
+		wantWarnings("one run", 1)
+		read()
+		c.sendKeepalive()
+		wantWarnings("a second run", 2)
+		read()
+		go func() {
+			time.Sleep(time.Second)
+			_ = c.Close()
+		}()
+		c.sendKeepalive()
+		wantWarnings("shutdown", 2)
+	})
 }
