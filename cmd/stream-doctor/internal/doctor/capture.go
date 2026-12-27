@@ -159,9 +159,9 @@ type rtspProber struct {
 	// Config.OnCodecUpdate, or nil until one fires. Today only an in-band
 	// MP4A-LATM track (cpresent=1) fires it, carrying an AudioSpecificConfig
 	// learned from a packet; a track whose ASC Describe reported fires it only
-	// for a different one, which an out-of-band track never has. onCodecUpdate
-	// writes it on the delivery goroutine and Collect reads it on the caller
-	// goroutine, so it is mutex-guarded.
+	// once its config changes, which an out-of-band track's never does.
+	// onCodecUpdate writes it on the delivery goroutine and Collect reads it on
+	// the caller goroutine, so it is mutex-guarded.
 	learnedCodec audiostream.Codec
 }
 
@@ -348,9 +348,9 @@ func (p *rtspProber) onFrame(f audiostream.Frame) {
 
 // onCodecUpdate is the OnCodecUpdate sink registered on the *rtsp.Client. It
 // records the codec the library resolved during delivery for the audio target
-// track, so Collect can surface an in-band MP4A-LATM AudioSpecificConfig that
-// Describe could not (the SDP has no usable config=) or that differs from the
-// SDP's. Updates on any other track are dropped: only the audio target is
+// track, so Collect can surface an in-band MP4A-LATM AudioSpecificConfig when
+// Describe could not (the SDP has no usable config=) or when the packets change
+// it. Updates on any other track are dropped: only the audio target is
 // rendered and decoded. It runs on the delivery goroutine, so it stores under
 // codecMu; latest wins, so an SSRC reset that re-announces a new config replaces
 // the previous ASC rather than leaving a stale one.

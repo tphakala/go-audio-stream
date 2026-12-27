@@ -109,11 +109,10 @@ type CaptureResult struct {
 	Elapsed time.Duration
 	// Reason records why capture stopped.
 	Reason EndReason
-	// LearnedCodec is a codec configuration the source resolved DURING capture
-	// rather than at Describe, or nil when nothing new was learned. Today this
-	// is an in-band MP4A-LATM AudioSpecificConfig (cpresent=1) that the SDP did
-	// not carry or that differs from the SDP's, which the depacketizer learns
-	// from an RTP packet and reports through rtsp.Config.OnCodecUpdate. The
+	// LearnedCodec is the last codec configuration the source resolved DURING
+	// capture rather than at Describe, or nil when nothing new was learned.
+	// Today this is the AudioSpecificConfig that an in-band MP4A-LATM track
+	// (cpresent=1) last reported through rtsp.Config.OnCodecUpdate. The
 	// runner overlays it onto the audio track so the tracks block and the
 	// listen check see the resolved config. It stays nil for in-band LATM whose
 	// packets keep to the config in the SDP, for out-of-band LATM (whose ASC is

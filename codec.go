@@ -13,10 +13,10 @@ type Codec interface {
 // without another signature break.
 //
 // TrackID is the track whose codec was resolved. Codec is the resolved codec
-// value; for in-band MP4A-LATM (cpresent=1) it carries an AudioSpecificConfig
-// that Describe did not report, or one that replaces it. The Codec value and any
-// slices it carries (notably AudioSpecificConfig) are owned by the callee only
-// for the duration of the call; copy what you need to retain it.
+// value; for in-band MP4A-LATM (cpresent=1) it carries the AudioSpecificConfig
+// that the stream now uses. The Codec value and any slices it carries (notably
+// AudioSpecificConfig) are owned by the callee only for the duration of the
+// call; copy what you need to retain it.
 type CodecUpdate struct {
 	TrackID int
 	Codec   Codec
@@ -116,8 +116,8 @@ func (CodecUnknown) isCodec() {}
 // from StreamMuxConfig in both modes. It is nil when the SDP carries no config=
 // or one that does not parse; for an in-band track it then arrives through
 // Config.OnCodecUpdate, which also reports a later packet's config when it
-// differs. This mirrors CodecAAC.AudioSpecificConfig, so a consumer handles both
-// codecs the same way once the field is populated.
+// differs from the last one. This mirrors CodecAAC.AudioSpecificConfig, so a
+// consumer handles both codecs the same way once the field is populated.
 type CodecMP4ALATM struct {
 	StreamMuxConfig     []byte
 	MuxConfigPresent    bool
