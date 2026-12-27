@@ -215,17 +215,17 @@ func TestReordererForceReleaseEvictsOccupiedSlot(t *testing.T) {
 	forcing := uint16(n + 5 + rtp.MaxReorderWindow)
 	out = r.Push(forcing, []byte{0x99}, out)
 
-	if want := []uint16{n + 5}; !seqsEqual(out, want) {
-		t.Fatalf("push %d: got %v, want [%d] (occupied slot evicted, forcing packet buffered)", forcing, seqs(out), n+5)
+	if want := []uint16{n + 5, forcing}; !seqsEqual(out, want) {
+		t.Fatalf("push %d: got %v, want %v (occupied slot evicted, then the forcing packet)", forcing, seqs(out), want)
 	}
 	if out[0].Payload[0] != 0x55 {
 		t.Fatalf("evicted N+5 payload = %v, want the buffered copy 0x55", out[0].Payload)
 	}
-	if st := r.Stats(); st.Forced != 4 {
-		t.Fatalf("Forced = %d, want 4 (only N+1..N+4 are missing; the present N+5 is evicted, not forced)", st.Forced)
+	if st := r.Stats(); st.Forced != 4+rtp.MaxReorderWindow-1 {
+		t.Fatalf("Forced = %d, want %d (N+1..N+4 and N+6 up to the forcing packet; the present N+5 is evicted, not forced)", st.Forced, 4+rtp.MaxReorderWindow-1)
 	}
-	if st := r.Stats(); st.Buffered != 1 {
-		t.Fatalf("Buffered = %d, want 1 (the forcing packet %d is now buffered)", st.Buffered, forcing)
+	if st := r.Stats(); st.Buffered != 0 {
+		t.Fatalf("Buffered = %d, want 0 (nothing before the forcing packet %d is there to wait for)", st.Buffered, forcing)
 	}
 }
 
