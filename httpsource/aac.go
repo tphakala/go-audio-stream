@@ -117,7 +117,10 @@ func (c *Client) probeADTS() (adts.Header, error) {
 	if err := c.skipLeadingID3(); err != nil {
 		return adts.Header{}, err
 	}
-	more := false // whether a frame has run past head, so that a longer peek can help
+	// more is whether a frame has run past head, so that a longer peek can help. It stays
+	// set, because when a false header turns out to be one, the next real header can still
+	// be out of view.
+	more := false
 	for n := adtsProbeLen; ; n += adtsProbeLen {
 		// A peek that a stall, a cancel or a transport error ended is a transient
 		// open-phase failure, whatever it holds: the request is dead, so even a
