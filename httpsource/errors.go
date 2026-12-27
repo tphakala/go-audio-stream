@@ -22,8 +22,8 @@ var (
 	ErrConnectionClosed = errors.New("httpsource: connection closed")
 	// ErrRequestTimeout ends the open phase when the request did not complete
 	// within Config.Timeout. It is the open-phase counterpart to
-	// audiostream.ErrReadTimeout, which covers the read-idle watchdog: both mean
-	// the peer went quiet.
+	// audiostream.ErrReadTimeout, which covers the read-idle watchdog: the peer
+	// went quiet, or it sent too slowly for Open to find the format in time.
 	ErrRequestTimeout = errors.New("httpsource: request timeout")
 	// ErrStreamEnded is the terminal cause for an orderly end of stream: a clean
 	// EOF, or a WAV data chunk whose declared size has been fully consumed.
@@ -53,7 +53,9 @@ var (
 	// parsed: a missing RIFF/WAVE signature, a data chunk before fmt, a fmt
 	// chunk that is too small or whose WAVE_FORMAT_EXTENSIBLE cbSize overruns
 	// the chunk, a header that exceeds the pre-data budget, or a truncation
-	// (which wraps io.ErrUnexpectedEOF).
+	// (which wraps io.ErrUnexpectedEOF). A response body that ends before its
+	// Content-Length, or before its chunked transfer coding does, is
+	// ErrConnectionClosed instead.
 	ErrMalformedWAV = errors.New("httpsource: malformed WAV stream")
 	// ErrInsecureAuth reports that Open refused to send Basic credentials over a
 	// plaintext http connection: the server answered the bare request with a

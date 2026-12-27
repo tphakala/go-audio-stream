@@ -40,7 +40,7 @@ var shortAAC, _ = adtsFrames(3, 40)
 var largeFrameStart = append(adtsHeaderFull(aacProfile, aacSRIdx, aacChanCfg, 8000, 0, false), make([]byte, 3000)...)
 
 // openClassifyCase drives the Open-time format parsers through the same
-// stall/cancel scenario, so the WAV, ADTS AAC, and unlabeled-sniff open-phase
+// stall, cancel and cut scenarios, so the WAV, ADTS AAC, and unlabeled-sniff open-phase
 // paths are asserted to classify a transient failure identically (the
 // consistency #92 is about).
 type openClassifyCase struct {
@@ -63,7 +63,7 @@ const (
 )
 
 // openClassifyCases covers every Open-time body-read site that classifies a
-// stall: WAV (parseWAVHeader), the AAC sites (skipLeadingID3's detect Peek and its
+// read error: WAV (parseWAVHeader), the AAC sites (skipLeadingID3's detect Peek and its
 // Discard, and probeADTS's two Peeks), and the unlabeled sniff Peek.
 var openClassifyCases = []openClassifyCase{
 	{name: "wav", contentType: "audio/wav", prefix: incompleteWAVHeader},
@@ -131,6 +131,25 @@ func TestOpenHeaderCallerCancelClassifiesAsCanceled(t *testing.T) {
 			}
 			if errors.Is(err, ErrMalformedWAV) || errors.Is(err, ErrFormatUnknown) {
 				t.Fatalf("Open error = %v, still classified as a format error", err)
+			}
+		})
+	}
+}
+
+// A body that the server cuts short is a lost connection. It is not a format error, which
+// a clean end at the same place is, and it does not open as raw PCM.
+func TestOpenHeaderCutClassifiesAsConnectionClosed(t *testing.T) {
+	for _, tc := range openClassifyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(serveThenAbort(tc.contentType, tc.prefix))
+			defer srv.Close()
+
+			c, err := Open(t.Context(), Config{URL: srv.URL, Format: tc.format})
+			if err == nil {
+				_ = c.Close()
+			}
+			if !errors.Is(err, ErrConnectionClosed) || errors.Is(err, ErrMalformedWAV) || errors.Is(err, ErrFormatUnknown) {
+				t.Fatalf("Open on a cut %s header = %v, want ErrConnectionClosed alone", tc.name, err)
 			}
 		})
 	}

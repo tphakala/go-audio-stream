@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -156,6 +157,17 @@ func serveThenPark(contentType string, header []byte, release <-chan struct{}) h
 		case <-r.Context().Done():
 		case <-release:
 		}
+	}
+}
+
+// serveThenAbort writes body, then drops the connection.
+func serveThenAbort(contentType string, body []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		flush(w)
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -516,20 +528,12 @@ func TestCleanEOFvsAbort(t *testing.T) {
 	})
 
 	t.Run("mid-body abort", func(t *testing.T) {
-		handler := func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "audio/wav")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(header)
-			_, _ = w.Write(pcmMono(200))
-			flush(w)
-			panic(http.ErrAbortHandler) // drops the connection mid-stream
-		}
-		srv := httptest.NewServer(http.HandlerFunc(handler))
+		srv := httptest.NewServer(serveThenAbort("audio/wav", append(header, pcmMono(200)...)))
 		defer srv.Close()
 		c := openOK(t, srv, Config{})
 		err := waitResult(t, c, 5*time.Second)
-		if !errors.Is(err, ErrConnectionClosed) {
-			t.Fatalf("Wait = %v, want ErrConnectionClosed", err)
+		if !errors.Is(err, ErrConnectionClosed) || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Wait = %v, want ErrConnectionClosed that wraps io.ErrUnexpectedEOF", err)
 		}
 		if errors.Is(err, ErrStreamEnded) {
 			t.Fatalf("Wait = %v, an abort must not read as an orderly end", err)

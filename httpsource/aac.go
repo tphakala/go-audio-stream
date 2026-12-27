@@ -14,15 +14,16 @@ import (
 const adtsMaxFrameLen = 8191
 
 // bodyBufSize is the size of the buffered body and the most that probeADTS peeks. It
-// holds the largest frame and the header behind it, 8198 bytes. It is a multiple of
-// readBufSize, or a full buffer would come out as whole reads and a rest of a few
-// bytes, each its own PCM frame.
+// holds the largest frame and the header behind it, 8198 bytes. When the body begins inside
+// a frame, it holds the rest of that one, the next frame and a header, for frames of up to
+// 6141 bytes. It is a multiple of readBufSize, or a full buffer would come out as whole
+// reads and a rest of a few bytes, each its own PCM frame.
 const bodyBufSize = 3 * readBufSize
 
 // adtsProbeLen is how many leading body bytes probeADTS peeks at first to resolve the
 // first frame's AudioSpecificConfig during Open. It comfortably spans a typical frame
-// plus a following header for the consistency check. probeADTS peeks further only when
-// no frame is confirmed yet and one has run past the bytes peeked.
+// plus a following header for the consistency check. probeADTS peeks further only while
+// no frame is confirmed.
 const adtsProbeLen = 2048
 
 // maxID3v2SkipBytes bounds how much of a leading ID3v2 tag Open consumes to reach
@@ -91,9 +92,8 @@ func (c *Client) skipLeadingID3() error {
 		if _, err := c.br.Discard(tagLen); err != nil {
 			// A stall that tripped the open deadline, a caller cancellation, or a
 			// transport failure while skipping the tag is a transient open-phase
-			// failure, not a format verdict (issue #92). A clean short read (a tag
-			// the stream never finishes delivering) falls through to
-			// ErrFormatUnknown, the pre-#92 behavior.
+			// failure, not a format verdict (issue #92). A body that ends inside its
+			// tag falls through to ErrFormatUnknown.
 			if oe := c.classifyOpenRead(err); oe != nil {
 				return oe
 			}
@@ -116,33 +116,26 @@ func (c *Client) probeADTS() (adts.Header, error) {
 	if err := c.skipLeadingID3(); err != nil {
 		return adts.Header{}, err
 	}
-	// more is whether a frame has run past head, so that a longer peek can help. It stays
-	// set, because when a false header turns out to be one, the next real header can still
-	// be out of view.
-	more := false
 	for n := adtsProbeLen; ; {
-		// A peek that a stall, a cancel or a transport error ended is a transient
-		// open-phase failure, whatever it holds: the request is dead, so even a
+		// A peek that a stall, a cancel, a cut body or a transport error ended is a
+		// transient open-phase failure, whatever it holds: the request is dead, so even a
 		// confirmed frame would open a stream that ends at once (issue #92). A body that
-		// ends early, or that the server cuts short, leaves an EOF that the classifier
-		// ignores: scan whatever it held.
+		// ends early leaves an EOF that the classifier ignores: scan whatever it held.
 		head, perr := c.br.Peek(n)
 		if oe := c.classifyOpenRead(perr); oe != nil {
 			return adts.Header{}, oe
 		}
-		next := n + adtsProbeLen // less when that settles a frame that runs past head
-		var first adts.Header    // at offset 0, when its frame runs past head
-		for i := 0; i+adts.MinHeaderLen <= len(head); i++ {
-			if head[i] != 0xFF || head[i+1]&0xF6 != 0xF0 {
-				continue
+		next := min(n+adtsProbeLen, bodyBufSize) // less when that settles a frame that runs past head
+		var first adts.Header                    // at offset 0, when its frame runs past head
+		for i := 0; ; i++ {
+			skipped, h, found := adtsframe.Scan(head[i:])
+			if !found {
+				break
 			}
-			h, err := adts.Parse(head[i:])
-			if err != nil {
-				continue
-			}
+			i += skipped
 			end := i + h.FrameLen
 			if need := end + adts.MinHeaderLen; need > len(head) {
-				more, next = true, min(next, need)
+				next = min(next, need)
 				if i == 0 {
 					first = h
 				}
@@ -153,9 +146,9 @@ func (c *Client) probeADTS() (adts.Header, error) {
 		if perr != nil && first.FrameLen > 0 {
 			return first, nil
 		}
-		if perr != nil || !more || n == bodyBufSize {
+		if perr != nil || n == bodyBufSize {
 			return adts.Header{}, fmt.Errorf("%w: no ADTS frame header in the stream prefix", ErrFormatUnknown)
 		}
-		n = min(next, bodyBufSize)
+		n = next
 	}
 }
