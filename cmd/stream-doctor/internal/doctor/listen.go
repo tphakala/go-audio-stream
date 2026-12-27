@@ -52,7 +52,7 @@ const opusMaxFrameSamples = 5760
 // in the codec is given before the empty capture, because it can be the cause of
 // it. A quirk of the captured stream must never crash the tool. A non-nil error
 // means the WAV output itself could not be produced, for example a write failure
-// on w.
+// on w. senderStart is the sender's time of frames[0], or zero when it is unknown.
 func writeWAV(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderStart time.Time) (ListenResult, error) {
 	var write func(io.Writer, rtsp.Track, []CapturedFrame, time.Time) (ListenResult, error)
 	switch codec := track.Codec.(type) {
@@ -96,6 +96,9 @@ func writeWAVPCM(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderSt
 	}
 	pcm := make([]byte, 0, total)
 	for i := range frames {
+		if len(pcm) == 0 && len(frames[i].Data) > 0 {
+			senderStart = startAt(senderStart, frames, i)
+		}
 		pcm = append(pcm, frames[i].Data...)
 	}
 
@@ -132,11 +135,7 @@ func writeWAVOpus(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderS
 		return ListenResult{Skipped: true, SkipReason: "opus: " + err.Error()}, nil //nolint:nilerr // intentional: see comment above.
 	}
 
-	enc, err := wavpcm.NewEncoder(w, wavpcm.Config{SampleRate: opusSampleRate, BitDepth: 16, Channels: ch, Format: wav.SampleFormatPCM, Bext: buildBext(senderStart, opusSampleRate)})
-	if err != nil {
-		return ListenResult{}, err
-	}
-
+	var enc *wavpcm.Encoder // opened at the first packet that decodes
 	buf := make([]int16, opusMaxFrameSamples*ch)
 	var totalSamples int
 	for i := range frames {
@@ -146,18 +145,25 @@ func writeWAVOpus(w io.Writer, track rtsp.Track, frames []CapturedFrame, senderS
 			// it and keep decoding the rest of the capture.
 			continue
 		}
+		if enc == nil {
+			senderStart = startAt(senderStart, frames, i)
+			enc, err = wavpcm.NewEncoder(w, wavpcm.Config{SampleRate: opusSampleRate, BitDepth: 16, Channels: ch, Format: wav.SampleFormatPCM, Bext: buildBext(senderStart, opusSampleRate)})
+			if err != nil {
+				return ListenResult{}, err
+			}
+		}
 		if _, werr := enc.Write(int16sToLE(buf[:n*ch])); werr != nil {
 			return ListenResult{}, werr
 		}
 		totalSamples += n
 	}
-	if err := enc.Close(); err != nil {
-		return ListenResult{}, err
-	}
-	if totalSamples == 0 {
+	if enc == nil {
 		// Every captured packet failed to decode: the stream is not usable
 		// Opus, a quirk worth surfacing rather than a clean, silent WAV.
 		return ListenResult{Skipped: true, SkipReason: "opus: no packets decoded"}, nil
+	}
+	if err := enc.Close(); err != nil {
+		return ListenResult{}, err
 	}
 
 	return ListenResult{
@@ -236,11 +242,7 @@ func decodeAACAccessUnits(w io.Writer, frames []CapturedFrame, senderStart time.
 			continue
 		}
 		if enc == nil {
-			// The bext chunk dates the WAV's first sample, which belongs to this
-			// unit and not to the rejected ones before it.
-			if !senderStart.IsZero() {
-				senderStart = senderStart.Add(frames[i].PTS - frames[0].PTS)
-			}
+			senderStart = startAt(senderStart, frames, i)
 			enc, err = wavpcm.NewEncoder(w, wavpcm.Config{SampleRate: rate, BitDepth: 16, Channels: channels, Format: wav.SampleFormatPCM, Bext: buildBext(senderStart, rate)})
 			if err != nil {
 				return ListenResult{}, err
@@ -266,6 +268,15 @@ func decodeAACAccessUnits(w io.Writer, frames []CapturedFrame, senderStart time.
 		Frames:      totalSamples,
 		SenderStart: senderStart,
 	}, nil
+}
+
+// startAt returns the sender's time of frames[i], which supplies the WAV's first
+// sample, from start, that of frames[0]. A zero start stays zero.
+func startAt(start time.Time, frames []CapturedFrame, i int) time.Time {
+	if start.IsZero() {
+		return start
+	}
+	return start.Add(frames[i].PTS - frames[0].PTS)
 }
 
 // int16sToLE encodes interleaved little-endian s16 PCM from s.

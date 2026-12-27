@@ -244,18 +244,16 @@ func TestWriteWAVL16(t *testing.T) {
 	}
 }
 
-func TestWriteWAVOpus(t *testing.T) {
-	t.Parallel()
+// opusListenFrames returns a sine tone as Opus packets of 20 ms.
+func opusListenFrames(t *testing.T, channels, numPackets int) []CapturedFrame {
+	t.Helper()
 	const sampleRate = 48000
-	const channels = 2
-	const samplesPerFrame = sampleRate / 1000 * 20 // 20 ms, a valid Opus frame duration
-	const numPackets = 10
+	const samplesPerFrame = sampleRate / 1000 * 20
 
 	enc, err := opus.NewEncoder(opus.EncoderConfig{SampleRate: sampleRate, Channels: channels})
 	if err != nil {
 		t.Fatalf("opus.NewEncoder: %v", err)
 	}
-
 	pcmBuf := make([]int16, samplesPerFrame*channels)
 	packetBuf := make([]byte, 1276)
 	frames := make([]CapturedFrame, 0, numPackets)
@@ -265,9 +263,19 @@ func TestWriteWAVOpus(t *testing.T) {
 		if encErr != nil {
 			t.Fatalf("Encode packet %d: %v", p, encErr)
 		}
-		frames = append(frames, CapturedFrame{Data: bytes.Clone(packetBuf[:n])})
+		frames = append(frames, CapturedFrame{Data: bytes.Clone(packetBuf[:n]), PTS: time.Duration(p) * 20 * time.Millisecond})
 	}
+	return frames
+}
 
+func TestWriteWAVOpus(t *testing.T) {
+	t.Parallel()
+	const sampleRate = 48000
+	const channels = 2
+	const samplesPerFrame = sampleRate / 1000 * 20 // 20 ms, a valid Opus frame duration
+	const numPackets = 10
+
+	frames := opusListenFrames(t, channels, numPackets)
 	track := rtsp.Track{ID: 0, Media: audiostream.MediaAudio, Codec: audiostream.CodecOpus{}, ClockRate: sampleRate, Channels: channels}
 	var buf bytes.Buffer
 	res, err := writeWAV(&buf, track, frames, time.Time{})
@@ -368,40 +376,57 @@ func TestWriteWAVAACSkipsCorruptUnits(t *testing.T) {
 	}
 }
 
-// The bext chunk and the reported start name the WAV's first sample, so units the
-// decoder rejects before it must move the start along.
-func TestWriteWAVAACCorruptStartKeepsClock(t *testing.T) {
+// The bext chunk and the reported start name the WAV's first sample, so frames before
+// it that supply no audio must move the start along.
+func TestWriteWAVUnusableStartKeepsClock(t *testing.T) {
 	t.Parallel()
-	frames, asc := aacListenFrames(t, 48000, 1, 5)
-	track := rtsp.Track{Codec: audiostream.CodecAAC{AudioSpecificConfig: asc}}
-	// A capture does not have to start at PTS 0.
-	for i := range frames {
-		frames[i].PTS += time.Second
+	aacFrames, asc := aacListenFrames(t, 48000, 1, 5)
+	pcmFrames := make([]CapturedFrame, 5)
+	for i := range pcmFrames {
+		pcmFrames[i] = CapturedFrame{Data: make([]byte, 320), PTS: time.Duration(i) * 20 * time.Millisecond}
 	}
-	start := time.Date(2026, 8, 4, 9, 12, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name     string
+		codec    audiostream.Codec
+		frames   []CapturedFrame
+		unusable []byte
+	}{
+		{"AAC", audiostream.CodecAAC{AudioSpecificConfig: asc}, aacFrames, bytes.Repeat([]byte{0xde, 0xad}, 200)},
+		{"Opus", audiostream.CodecOpus{}, opusListenFrames(t, 1, 5), []byte{0xff}},
+		{"G.711", audiostream.CodecG711{Law: audiostream.MuLaw}, pcmFrames, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			track, frames := rtsp.Track{Codec: tc.codec, ClockRate: 8000}, tc.frames
+			// A capture does not have to start at PTS 0.
+			for i := range frames {
+				frames[i].PTS += time.Second
+			}
+			start := time.Date(2026, 8, 4, 9, 12, 0, 0, time.UTC)
 
-	var want, got bytes.Buffer
-	wantRes, err := writeWAV(&want, track, frames[2:], start.Add(frames[2].PTS-frames[0].PTS))
-	if err != nil {
-		t.Fatalf("writeWAV: %v", err)
-	}
-	frames[0].Data = bytes.Repeat([]byte{0xde, 0xad}, 200)
-	frames[1].Data = frames[0].Data
-	gotRes, err := writeWAV(&got, track, frames, start)
-	if err != nil {
-		t.Fatalf("writeWAV with corrupt units: %v", err)
-	}
-	if gotRes != wantRes || !bytes.Equal(got.Bytes(), want.Bytes()) {
-		t.Errorf("result = %+v, want %+v and the same bytes, bext chunk included", gotRes, wantRes)
-	}
+			var want, got bytes.Buffer
+			wantRes, err := writeWAV(&want, track, frames[2:], start.Add(frames[2].PTS-frames[0].PTS))
+			if err != nil {
+				t.Fatalf("writeWAV: %v", err)
+			}
+			frames[0].Data, frames[1].Data = tc.unusable, tc.unusable
+			gotRes, err := writeWAV(&got, track, frames, start)
+			if err != nil {
+				t.Fatalf("writeWAV with an unusable start: %v", err)
+			}
+			if gotRes != wantRes || !bytes.Equal(got.Bytes(), want.Bytes()) {
+				t.Errorf("result = %+v, want %+v and the same bytes, bext chunk included", gotRes, wantRes)
+			}
 
-	// Without a sender clock there is no start to move.
-	undated, err := writeWAV(&bytes.Buffer{}, track, frames, time.Time{})
-	if err != nil {
-		t.Fatalf("writeWAV without a sender clock: %v", err)
-	}
-	if !undated.SenderStart.IsZero() {
-		t.Errorf("SenderStart = %v without a sender clock, want the zero time", undated.SenderStart)
+			// Without a sender clock there is no start to move.
+			undated, err := writeWAV(&bytes.Buffer{}, track, frames, time.Time{})
+			if err != nil {
+				t.Fatalf("writeWAV without a sender clock: %v", err)
+			}
+			if !undated.SenderStart.IsZero() {
+				t.Errorf("SenderStart = %v without a sender clock, want the zero time", undated.SenderStart)
+			}
+		})
 	}
 }
 

@@ -307,35 +307,47 @@ func TestRunListenBextWithValidSenderClock(t *testing.T) {
 	}
 }
 
-// TestRunListenNoBextWithoutSenderClock drives Run end to end with no RTCP
-// sender clock (the zero value: Valid false) and asserts the written --wav
-// file has no bext chunk and is a plain RIFF/WAVE stream, matching the
-// behavior for HTTP sources and cameras that never send Sender Reports.
-func TestRunListenNoBextWithoutSenderClock(t *testing.T) {
+// TestRunListenNoBextWithoutUsableClock drives Run end to end without a sender clock
+// that can date the capture and asserts the written --wav file has no bext chunk and
+// is a plain RIFF/WAVE stream.
+func TestRunListenNoBextWithoutUsableClock(t *testing.T) {
 	t.Parallel()
-	g711 := rtsp.Track{ID: 0, Media: audiostream.MediaAudio, Codec: audiostream.CodecG711{Law: audiostream.MuLaw}, ClockRate: 8000, Channels: 1}
-	f := &fakeProber{
-		tracks:  []rtsp.Track{g711},
-		session: happySession(),
-		result: CaptureResult{
-			Frames: []CapturedFrame{{Data: make([]byte, 320)}},
-			Reason: EndCompleted,
-		},
-	}
-	wavPath := filepath.Join(t.TempDir(), testWAVName)
-	opts := Options{URL: testTargetURL, Duration: time.Second, WAVPath: wavPath}
+	valid := audiostream.SenderClock{NTPTime: time.Date(2026, 8, 4, 9, 12, 0, 0, time.UTC), ClockRate: 8000, Valid: true}
+	for _, tc := range []struct {
+		name  string
+		stats audiostream.TrackStats
+	}{
+		{"no sender clock", audiostream.TrackStats{}},
+		{"SSRC change", audiostream.TrackStats{SenderClock: valid, SSRCResets: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g711 := rtsp.Track{ID: 0, Media: audiostream.MediaAudio, Codec: audiostream.CodecG711{Law: audiostream.MuLaw}, ClockRate: 8000, Channels: 1}
+			f := &fakeProber{
+				tracks:  []rtsp.Track{g711},
+				session: happySession(),
+				result: CaptureResult{
+					Frames: []CapturedFrame{{Data: make([]byte, 320)}},
+					Stats:  tc.stats,
+					Reason: EndCompleted,
+				},
+			}
+			wavPath := filepath.Join(t.TempDir(), testWAVName)
+			opts := Options{URL: testTargetURL, Duration: time.Second, WAVPath: wavPath}
 
-	var out strings.Builder
-	_, _ = Run(t.Context(), opts, f, &out, os.Stderr, testEnv(), fixedClock(time.Millisecond))
+			var out strings.Builder
+			_, _ = Run(t.Context(), opts, f, &out, os.Stderr, testEnv(), fixedClock(time.Millisecond))
 
-	wavBytes, rerr := os.ReadFile(wavPath)
-	if rerr != nil {
-		t.Fatalf("reading --wav output: %v", rerr)
-	}
-	if _, ok := findRIFFChunk(t, wavBytes, "bext"); ok {
-		t.Error("output contains a bext chunk, want a plain WAV with no sender clock available")
-	}
-	if strings.Contains(out.String(), "sender clock start") {
-		t.Errorf("walkthrough carries a sender-clock start line without a valid sender clock:\n%s", out.String())
+			wavBytes, rerr := os.ReadFile(wavPath)
+			if rerr != nil {
+				t.Fatalf("reading --wav output: %v", rerr)
+			}
+			if _, ok := findRIFFChunk(t, wavBytes, "bext"); ok {
+				t.Error("output contains a bext chunk, want a plain WAV")
+			}
+			if strings.Contains(out.String(), "sender clock start") {
+				t.Errorf("walkthrough carries a sender-clock start line:\n%s", out.String())
+			}
+		})
 	}
 }
