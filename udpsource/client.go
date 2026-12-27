@@ -619,8 +619,9 @@ func (c *Client) drainReleased(released []rtp.Released, now time.Time) {
 // malformed (without observing it, so it never perturbs the sequence or timestamp
 // state), then observes the header for gap, duplicate, SSRC-reset, and
 // timestamp-unwrap, re-seeds the PTS origin on the first packet and every SSRC
-// change, drops a duplicate, folds the gap and packet counts, and delivers the
-// frame. pkt aliases memory valid only for this call.
+// change, drops a duplicate (also the first packet after the sender restarted its
+// sequence numbers), folds the gap and packet counts, and delivers the frame. pkt
+// aliases memory valid only for this call.
 func (c *Client) processRTP(pkt rtp.Packet, now time.Time) {
 	if pkt.Header.PayloadType != c.cfg.PayloadType {
 		c.malformed.Add(1)
@@ -670,13 +671,14 @@ func (c *Client) processRTP(pkt rtp.Packet, now time.Time) {
 		c.duplicates.Add(1)
 		return
 	}
-	if up.Gap > 0 {
+	if up.Gap > 0 || up.Restart {
 		c.seqGaps.Add(up.Gap)
 		// A sequence gap means a lost packet, which for AAC may be a lost
 		// fragment; drop the partial reassembly so the missing bytes cannot be
 		// spliced onto the next access unit, mirroring rtsp.resetDepacketizer. The
 		// gap branch is after the duplicate return, so a duplicate (no real hole)
-		// never discards a valid in-progress fragment.
+		// never discards a valid in-progress fragment. A restart of the sequence
+		// numbers therefore resets at its second packet; the first one was dropped.
 		c.resetReassembly()
 	}
 	c.packets.Add(1)

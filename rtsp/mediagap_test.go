@@ -169,6 +169,14 @@ func TestMediaGap(t *testing.T) {
 			// the old position its frames just look early.
 			ts += tc.ticks + tc.clock/2
 			send("500 ms dropped after the new SSRC", seq+1, ts, 2, 500*time.Millisecond, 0)
+
+			// The sequence numbers start over further back than a late packet can be.
+			ts += tc.ticks + tc.clock/2
+			send("500 ms dropped at a restart", 65000, ts, 2, 500*time.Millisecond, 0)
+			ts += tc.ticks
+			send("second packet after the restart", 65001, ts, 2, 0, 0)
+			ts += 2 * tc.ticks
+			send("after a packet lost since the restart", 65003, ts, 2, packet, 1)
 		})
 	}
 }
@@ -362,7 +370,7 @@ func TestPTSAcrossClockStep(t *testing.T) {
 				for range clock / packet {
 					send(0)
 				}
-				if step.restart || !tc.measured {
+				if !tc.measured {
 					return
 				}
 				next() // lost

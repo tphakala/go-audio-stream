@@ -27,6 +27,7 @@ func FuzzReorderer(f *testing.F) {
 	f.Add(reorderSeed(65534, 65535, 0, 1)) // wraparound
 	f.Add(reorderSeed(65535, 1, 0))        // reordered wrap
 	f.Add(reorderSeed(100, 101, 100))      // duplicate
+	f.Add(reorderSeed(110, 112, 0, 1, 2))  // restart while a packet is missing
 	{
 		seeds := make([]uint16, 0, 130)
 		seeds = append(seeds, 100)
@@ -61,8 +62,10 @@ func FuzzReorderer(f *testing.F) {
 		var last uint16
 
 		checkReleases := func(rel []rtp.Released) {
-			for _, one := range rel {
-				if haveLast && ahead(one.Seq, last) <= 0 {
+			for i, one := range rel {
+				// Only a restart goes back: by more than 100, and with its second packet.
+				restart := ahead(one.Seq, last) < -100 && i+1 < len(rel) && rel[i+1].Seq == one.Seq+1
+				if haveLast && ahead(one.Seq, last) <= 0 && !restart {
 					t.Fatalf("release %d not strictly ascending after %d", one.Seq, last)
 				}
 				last = one.Seq

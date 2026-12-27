@@ -44,6 +44,8 @@ type TrackStats struct {
 	// already force-declared its sequence number lost is counted once in SeqGaps
 	// (when the window advanced) and once here (on its late arrival), the same
 	// dual count the TCP path produces for a packet that arrives after its gap.
+	// The first packet after a sender starts its sequence numbers over without a
+	// new SSRC counts here as well.
 	Duplicates uint64
 	// Malformed is the number of packets discarded without being delivered,
 	// for any reason: an RTP header that will not parse, a payload type the

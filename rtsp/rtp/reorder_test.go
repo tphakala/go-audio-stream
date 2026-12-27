@@ -1,6 +1,7 @@
 package rtp_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/tphakala/go-audio-stream/rtsp/rtp"
@@ -331,6 +332,39 @@ func TestReordererResetClearsCumulativeCounters(t *testing.T) {
 	}
 	if st := r.Stats(); st.Buffered != 0 {
 		t.Fatalf("buffered after reset+push = %d, want 0", st.Buffered)
+	}
+}
+
+func TestReordererSequenceRestart(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		push, want []uint16
+		late       uint64
+	}{
+		{"while a packet is missing", []uint16{300, 302, 5, 1, 2, 4, 3}, []uint16{300, 302, 1, 2, 3, 4}, 1},
+		{"101 back", []uint16{300, 199, 200, 201}, []uint16{300, 199, 200, 201}, 0},
+		{"100 back", []uint16{300, 200, 201, 202}, []uint16{300}, 3},
+		{"old packets that do not follow each other", []uint16{300, 1, 301, 2, 302}, []uint16{300, 301, 302}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var r rtp.Reorderer
+			var out []rtp.Released
+			got := make([]uint16, 0, len(tc.push))
+			for _, seq := range tc.push {
+				out = r.Push(seq, []byte{byte(seq)}, out)
+				for _, rel := range out {
+					if rel.Payload[0] != byte(rel.Seq) {
+						t.Errorf("packet %d released with the payload of another one", rel.Seq)
+					}
+				}
+				got = append(got, seqs(out)...)
+			}
+			if late := r.Stats().Late; !slices.Equal(got, tc.want) || late != tc.late {
+				t.Errorf("released %v with %d late, want %v with %d", got, late, tc.want, tc.late)
+			}
+		})
 	}
 }
 

@@ -125,8 +125,8 @@ type Config struct {
 	// Reorder enables RTP resequencing for ModeRTP: late-but-in-window datagrams
 	// are recovered and delivered in ascending sequence order through the shared
 	// rtsp/rtp.Reorderer, instead of the default immediate-delivery path that
-	// drops any backward-sequence datagram as a duplicate. It trades a small,
-	// bounded resequencing latency and one heap copy per datagram for
+	// drops a datagram that arrives out of order as a duplicate. It trades a
+	// small, bounded resequencing latency and one heap copy per datagram for
 	// out-of-order recovery, so it is opt-in: the default (false) keeps the
 	// zero-copy, zero-alloc steady-state delivery path byte-for-byte unchanged.
 	// It has no effect in ModePCM, whose datagrams carry no sequence numbers.

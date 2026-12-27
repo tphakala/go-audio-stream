@@ -918,11 +918,11 @@ func (tr *track) takeGap() int {
 }
 
 // mediaGap returns the media missing before a frame of samples at rate Hz that
-// starts offset ticks into its packet. A packet whose sequence number did not
-// advance reports nothing.
+// starts offset ticks into its packet. A repeated or late packet reports
+// nothing. The first one of a restart is neither.
 func (tr *track) mediaGap(up rtp.Update, offset uint32, samples, rate int) time.Duration {
 	ts := up.Timestamp + uint64(offset)
-	if up.Duplicate {
+	if up.Duplicate && !up.Restart {
 		tr.gap.Repeat(ts, tr.clockRate, uint64(samples), uint64(rate))
 		return 0
 	}
@@ -932,7 +932,7 @@ func (tr *track) mediaGap(up rtp.Update, offset uint32, samples, rate int) time.
 // checkedGap is like mediaGap, for a codec whose declared frame length can be
 // wrong.
 func (tr *track) checkedGap(up rtp.Update, offset uint64, samples, rate int) time.Duration {
-	if up.Duplicate {
+	if up.Duplicate && !up.Restart {
 		tr.checked.Repeat(up.Timestamp+offset, tr.clockRate, uint64(samples), uint64(rate))
 		return 0
 	}
@@ -950,10 +950,11 @@ func (tr *track) ptsOf(ts uint64) time.Duration {
 }
 
 // resetDepacketizer clears codec reassembly state. Every codec that reassembles a
-// coded unit across packets (AAC, FLAC, MP3) has its reassembly state cleared on
-// BOTH a gap and an SSRC change (regardless of onSSRCChange), so a lost fragment
-// cannot corrupt the next access unit or frame: each fragments a unit across
-// packets, so a hole leaves partial state that must be dropped.
+// coded unit across packets (AAC, FLAC, MP3) has its reassembly state cleared on a
+// gap or a restart of the sequence numbers, and on an SSRC change (regardless of
+// onSSRCChange), so a lost fragment cannot corrupt the next access unit or frame:
+// each fragments a unit across packets, so a hole leaves partial state that must be
+// dropped.
 // LATM does not fragment across packets, so it carries no cross-packet fragment
 // state, only a retained StreamMuxConfig. That config must SURVIVE a gap and be
 // reset only on an SSRC change (onSSRCChange true), where a new source may use a

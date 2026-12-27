@@ -290,6 +290,23 @@ func TestUDPRecvReordered(t *testing.T) {
 	h.stop()
 }
 
+func TestUDPRecvSequenceRestart(t *testing.T) {
+	h := newRecvHarness(t, harnessOpts{})
+	h.start()
+	for i, seq := range []uint16{20000, 0, 1, 2} {
+		h.sendRTP(buildTestRTP(96, seq, uint32(i), 7, []byte{1}))
+	}
+	for i := range uint32(4) {
+		if f := h.waitFrame(); f.RTPTime != i || f.SeqGap != 0 {
+			t.Errorf("frame %d: RTPTime = %d, SeqGap = %d, want %d and 0", i, f.RTPTime, f.SeqGap, i)
+		}
+	}
+	h.stop()
+	if d := h.tr.duplicates.Load() + h.tr.reorderDrops.Load(); d != 1 {
+		t.Errorf("Duplicates = %d, want 1", d)
+	}
+}
+
 // A packet more than the reorder window ahead force-releases the gap, and the
 // buffered packets past the hole surface the real loss as SeqGap == 1 on the
 // first of them. It also proves the HOLD: the buffered run is NOT delivered
