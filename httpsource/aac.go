@@ -13,15 +13,17 @@ import (
 // header's lookahead fit without repeated growth; a typical frame is far smaller.
 const adtsMaxFrameLen = 8191
 
-// bodyBufSize is the size of the buffered body. probeADTS peeks up to a whole frame and
-// the header behind it, 8198 bytes. It is a multiple of readBufSize, or a full buffer
-// would come out as whole reads and a rest of a few bytes, each its own PCM frame.
+// bodyBufSize is the size of the buffered body and the most that probeADTS peeks. It
+// holds the largest frame and the header behind it, 8198 bytes. It is a multiple of
+// readBufSize, or a full buffer would come out as whole reads and a rest of a few
+// bytes, each its own PCM frame.
 const bodyBufSize = 3 * readBufSize
 
-// adtsProbeLen is how many leading body bytes probeADTS peeks to resolve the first
-// frame's AudioSpecificConfig during Open. It comfortably spans a typical frame plus
-// a following header for the consistency check. Only when the body begins with a
-// rare larger frame does probeADTS peek further.
+// adtsProbeLen is how many leading body bytes probeADTS peeks at first to resolve the
+// first frame's AudioSpecificConfig during Open, and how many more in each further step.
+// It comfortably spans a typical frame plus a following header for the consistency
+// check. A further step comes only when no frame is confirmed yet and one runs past the
+// bytes peeked so far.
 const adtsProbeLen = 2048
 
 // maxID3v2SkipBytes bounds how much of a leading ID3v2 tag Open consumes to reach
@@ -105,10 +107,9 @@ func (c *Client) skipLeadingID3() error {
 // can accept, without consuming it. It first skips a leading ID3v2 tag (see
 // skipLeadingID3), so a static .aac file that carries one still resolves. It
 // confirms a candidate against the following frame's header, so a coincidental sync
-// is rejected. For a candidate at offset 0 it peeks as far as that takes, since a
-// body labeled AAC normally begins with a real frame, but one that joins a stream
-// inside a frame can begin with a false header. When the body ends before the next
-// header, the candidate at offset 0 is adopted if nothing else can be confirmed. An
+// is rejected, also one at offset 0, where a body that joins a stream inside a frame
+// can begin with one. When the body ends before the header that would confirm the
+// candidate at offset 0, that one is adopted if nothing else can be confirmed. An
 // unconfirmable candidate after skipped leading bytes is NOT adopted, so a
 // coincidental sync in that noise cannot seed a wrong ASC. A prefix with no usable
 // ADTS header fails Open rather than delivering unframed bytes.
@@ -116,42 +117,41 @@ func (c *Client) probeADTS() (adts.Header, error) {
 	if err := c.skipLeadingID3(); err != nil {
 		return adts.Header{}, err
 	}
-	// A short read returns fewer bytes with a non-nil error; scan whatever the
-	// prefix held rather than failing on a stream shorter than the probe window.
-	// A prefix that ended because the open phase stalled, the caller cancelled, or the
-	// transport failed is a transient open-phase failure, whatever it holds: the
-	// request is dead, so even a confirmed frame would open a stream that ends at once
-	// (issue #92). A clean short read leaves perr as an EOF the classifier ignores.
-	head, perr := c.br.Peek(adtsProbeLen)
-	if oe := c.classifyOpenRead(perr); oe != nil {
-		return adts.Header{}, oe
-	}
-	var first adts.Header // the header at offset 0 when the body ends before the next one
-	for i := 0; i+adts.MinHeaderLen <= len(head); i++ {
-		if head[i] != 0xFF || head[i+1]&0xF6 != 0xF0 {
-			continue
+	for n := adtsProbeLen; ; n += adtsProbeLen {
+		// A peek that a stall, a cancel or a transport error ended is a transient
+		// open-phase failure, whatever it holds: the request is dead, so even a
+		// confirmed frame would open a stream that ends at once (issue #92). A body that
+		// ends early, or that the server cuts short, leaves an EOF that the classifier
+		// ignores: scan whatever it held.
+		head, perr := c.br.Peek(n)
+		if oe := c.classifyOpenRead(perr); oe != nil {
+			return adts.Header{}, oe
 		}
-		h, err := adts.Parse(head[i:])
-		if err != nil {
-			continue
-		}
-		end := i + h.FrameLen
-		if i == 0 && end+adts.MinHeaderLen > len(head) {
-			// The frame runs past the prefix, so peek as far as the header behind it.
-			head, perr = c.br.Peek(end + adts.MinHeaderLen)
-			if oe := c.classifyOpenRead(perr); oe != nil {
-				return adts.Header{}, oe
+		var first adts.Header // at offset 0, when its frame runs past head
+		more := false         // whether any frame does, so that a longer peek can confirm it
+		for i := 0; i+adts.MinHeaderLen <= len(head); i++ {
+			if head[i] != 0xFF || head[i+1]&0xF6 != 0xF0 {
+				continue
 			}
-			if perr != nil {
-				first = h
+			h, err := adts.Parse(head[i:])
+			if err != nil {
+				continue
+			}
+			end := i + h.FrameLen
+			if end+adts.MinHeaderLen > len(head) {
+				more = true
+				if i == 0 {
+					first = h
+				}
+			} else if adtsframe.Consistent(head[end:], h) {
+				return h, nil
 			}
 		}
-		if end+adts.MinHeaderLen <= len(head) && adtsframe.Consistent(head[end:], h) {
-			return h, nil
+		if perr != nil && first.FrameLen > 0 {
+			return first, nil
+		}
+		if perr != nil || !more || n+adtsProbeLen > bodyBufSize {
+			return adts.Header{}, fmt.Errorf("%w: no ADTS frame header in the stream prefix", ErrFormatUnknown)
 		}
 	}
-	if first.FrameLen > 0 {
-		return first, nil
-	}
-	return adts.Header{}, fmt.Errorf("%w: no ADTS frame header in the stream prefix", ErrFormatUnknown)
 }

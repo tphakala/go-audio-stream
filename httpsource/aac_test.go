@@ -264,9 +264,10 @@ func TestAACProbeRejectsUnconfirmedLeadingSync(t *testing.T) {
 
 // A header at offset 0 whose frame does not fit in the first Peek counts only when a
 // header follows its frame. When the body ends before that, it counts when nothing else
-// can be confirmed.
+// can be confirmed. Behind a false one, large real frames are found too.
 func TestAACProbeConfirmsLargeFirstFrame(t *testing.T) {
 	stream, _ := adtsFrames(60, 300)
+	largeFrames, _ := adtsFrames(9, 1500)
 	falseHeader := func(frameLen int) []byte { return adtsHeaderFull(aacProfile, 3, 1, frameLen, 0, false) } // 48000 Hz mono
 	large, _ := adtsFrame(1, 4600)
 	for _, tc := range []struct {
@@ -275,7 +276,9 @@ func TestAACProbeConfirmsLargeFirstFrame(t *testing.T) {
 	}{
 		{"false header", append(falseHeader(5000), stream...)},
 		{"false header with the largest length", append(falseHeader(adtsMaxFrameLen), stream...)},
-		{"false header, body ends inside its frame", append(falseHeader(5000), stream[:3070]...)},
+		{"false header, body ends inside its frame", append(falseHeader(5000), stream[:1535]...)},
+		{"false header, large real frames", append(falseHeader(2100), largeFrames[700:]...)},
+		{"large frame", append(bytes.Clone(large), stream[:307]...)},
 		{"one whole frame", large},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,6 +288,35 @@ func TestAACProbeConfirmsLargeFirstFrame(t *testing.T) {
 			defer func() { _ = c.Close() }()
 			if aac, ok := c.Format().Codec.(audiostream.CodecAAC); !ok || !bytes.Equal(aac.AudioSpecificConfig, aacWantASC) {
 				t.Errorf("Codec = %+v, want the AudioSpecificConfig % x", c.Format().Codec, aacWantASC)
+			}
+		})
+	}
+}
+
+// Open waits for no more of a live body than it needs: a confirmed large frame opens
+// it, and a body without any header is refused.
+func TestAACProbeStopsWhenSettled(t *testing.T) {
+	large, _ := adtsFrame(1, 4600)
+	small, _ := adtsFrames(8, 300)
+	for _, tc := range []struct {
+		name   string
+		prefix []byte
+		want   error
+	}{
+		{"large frame", append(large, small...), nil},
+		{"no header", make([]byte, 3000), ErrFormatUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			defer close(release)
+			srv := httptest.NewServer(serveThenPark(ctAudioAAC, tc.prefix, release))
+			defer srv.Close()
+			c, err := Open(t.Context(), Config{URL: srv.URL, Timeout: 2 * time.Second})
+			if err == nil {
+				_ = c.Close()
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Open = %v, want %v", err, tc.want)
 			}
 		})
 	}

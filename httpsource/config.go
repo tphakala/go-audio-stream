@@ -12,8 +12,8 @@ import (
 
 // Client defaults. A zero Config field falls back to these.
 const (
-	// DefaultTimeout bounds the whole open phase (connect, TLS handshake, and
-	// the response headers) when Config.Timeout is zero.
+	// DefaultTimeout bounds the whole open phase (connect, TLS handshake, the
+	// response headers, and the start of the body) when Config.Timeout is zero.
 	DefaultTimeout = 10 * time.Second
 	// DefaultUserAgent is sent on the request when Config.UserAgent is empty. It
 	// matches the value the rtsp client uses, so both sources identify the
@@ -92,8 +92,10 @@ type Config struct {
 	Username string
 	Password string
 	// Timeout bounds the whole open phase: the TCP connect, the TLS handshake
-	// for https, and the wait for the response headers. Zero or negative uses
-	// DefaultTimeout. It does not bound the streaming body; ReadIdle does.
+	// for https, the wait for the response headers, and the start of the body that
+	// gives the format. Of an AAC stream that is up to 12 KiB, besides an ID3 tag.
+	// Zero or negative uses DefaultTimeout. It does not bound the streaming body;
+	// ReadIdle does.
 	Timeout time.Duration
 	// ReadIdle is the read-idle watchdog window: once streaming, no body data
 	// within ReadIdle ends Wait with audiostream.ErrReadTimeout. Zero or
