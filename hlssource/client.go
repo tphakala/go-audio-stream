@@ -255,10 +255,17 @@ func (c *Client) openHandshake(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if derr := d.demux(body, time.Now(), false, func(au []byte, dur time.Duration, readAt time.Time) {
+	keep := func(au []byte, dur time.Duration, readAt time.Time) {
 		c.pending = append(c.pending, pendingAU{data: bytes.Clone(au), dur: dur, readAt: readAt})
-	}); derr != nil {
+	}
+	if derr := d.demux(body, time.Now(), false, keep); derr != nil {
 		return derr
+	}
+	if d.audioSpecificConfig() == nil {
+		// The framer can hold whole frames behind a false header that claims more than
+		// the segment has. Flush them, or Open fails, on a VOD playlist every time. A
+		// frame that goes on in the next segment is lost with that.
+		d.resetDomain(keep)
 	}
 	asc := d.audioSpecificConfig()
 	if asc == nil {

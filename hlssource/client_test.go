@@ -159,6 +159,28 @@ func TestOpenResolvesASC(t *testing.T) {
 	}
 }
 
+// A false header can claim more than the first segment holds. Open then flushes the
+// segment, and delivery goes on with the next one.
+func TestOpenPastFalseHeaderInShortSegment(t *testing.T) {
+	first, aus := adtsStream(5, 60)
+	second, more := adtsStream(5, 70)
+	srv := vodServer(t, []string{segURL0, segURL1}, map[string][]byte{
+		segURL0: buildTSSegment(append(adtsHeader(8000), first...), 0x1000, 0x0100),
+		segURL1: buildTSSegment(second, 0x1000, 0x0100),
+	})
+	col := &collector{}
+	c, err := Open(t.Context(), Config{URL: srv.URL + "/vod.m3u8", OnFrame: col.onFrame})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := c.Wait(t.Context()); !errors.Is(err, ErrStreamEnded) {
+		t.Fatalf("Wait = %v, want ErrStreamEnded", err)
+	}
+	if want := slices.Concat(aus, more); !slices.EqualFunc(col.datas, want, bytes.Equal) {
+		t.Errorf("delivered %d access units that differ from the %d sent", len(col.datas), len(want))
+	}
+}
+
 func TestVODDeliversAllSegmentsThenEnds(t *testing.T) {
 	var wantAUs [][]byte
 	segs := map[string][]byte{}
