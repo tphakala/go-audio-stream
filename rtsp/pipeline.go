@@ -230,7 +230,8 @@ type reception struct {
 	// monotonic reading, so a wall-clock step does not change the reported delay.
 	lastSRAt time.Time
 	// clock is the RTP-to-NTP correspondence from that report, nil without a usable
-	// one. The pointed-to value is immutable.
+	// one and once the sender's clock has stepped back. The pointed-to value is
+	// immutable.
 	clock *audiostream.SenderClock
 }
 
@@ -1025,13 +1026,18 @@ func (tr *track) resetDepacketizer(onSSRCChange bool) {
 
 // publishReception copies the reader-owned rtp.Stream counters into the state the
 // keepalive timer builds Receiver Reports from, so the timer never touches the
-// reader-owned Stream. ssrc is the source of the packet just observed. When it is
-// not the source rr describes, everything known about that one is dropped.
-func (tr *track) publishReception(ssrc uint32) {
+// reader-owned Stream. h belongs to the packet just observed. When its source is
+// not the source rr describes, everything known about that one is dropped. After a step
+// back of the sender's clock only the old clock is: the Sender Report it came from is
+// still the one a Receiver Report answers.
+func (tr *track) publishReception(h rtp.Header, step bool, now time.Time) {
 	st := tr.stream.Stats()
 	tr.rrMu.Lock()
-	if tr.rr.ssrc != ssrc {
-		tr.rr = reception{ssrc: ssrc}
+	if tr.rr.ssrc != h.SSRC {
+		tr.rr = reception{ssrc: h.SSRC}
+	}
+	if step && !mediatime.SameClock(tr.rr.clock, h.Timestamp, now) {
+		tr.rr.clock = nil
 	}
 	tr.rr.media = true
 	tr.rr.highestSeq, tr.rr.lost = st.ExtendedHighestSeq, cumulativeLost(st.SeqGaps)

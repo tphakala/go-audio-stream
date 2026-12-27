@@ -542,6 +542,11 @@ func (c *Client) Stats() audiostream.Stats {
 	c.mu.Unlock()
 	m := make(map[int]audiostream.TrackStats, len(tracks))
 	for _, tr := range tracks {
+		// Read before ssrcResets: a source change is counted before its clock can
+		// appear here, so a snapshot never pairs the new clock with the old count.
+		// Nil without a usable Sender Report since the track's last SSRC change or
+		// clock step.
+		clock := tr.reception().clock
 		ts := audiostream.TrackStats{
 			Packets:        tr.packets.Load(),
 			PayloadBytes:   tr.payloadBytes.Load(),
@@ -557,12 +562,11 @@ func (c *Client) Stats() audiostream.Stats {
 		if nanos := tr.lastFrameUnixNano.Load(); nanos != 0 {
 			ts.LastFrameAt = time.Unix(0, nanos)
 		}
-		// nil before the first Sender Report and after each SSRC reset, so the
-		// nil check is load-bearing. Loading before the CapturedAt stamp below
-		// keeps CapturedAt at least every surfaced ReceivedAt, so the report age
+		// It was read before the CapturedAt stamp below, so CapturedAt is at least
+		// every surfaced ReceivedAt and the report age
 		// CapturedAt.Sub(SenderClock.ReceivedAt) is non-negative.
-		if sc := tr.reception().clock; sc != nil {
-			ts.SenderClock = *sc // value copy: the snapshot never aliases internal state.
+		if clock != nil {
+			ts.SenderClock = *clock // value copy: the snapshot never aliases internal state.
 		}
 		m[tr.id] = ts
 	}

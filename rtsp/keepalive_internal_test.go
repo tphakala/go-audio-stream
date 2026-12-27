@@ -305,3 +305,38 @@ func TestNextMessageFinishesPartialWrite(t *testing.T) {
 		})
 	}
 }
+
+// A step back of the sender's clock drops the old clock's mapping and nothing else: a
+// Receiver Report still answers the last Sender Report, and a mapping of the new clock
+// that came ahead of its first packet stays.
+func TestClockStepDropsOnlyOldClock(t *testing.T) {
+	t.Parallel()
+	const ssrc = 0xAAAA
+	tr := &track{kind: deliverRaw, clockRate: 8000, sdpPayloadType: payloadTypeUnknown, stream: rtp.Stream{ClockRate: 8000}}
+	c := &Client{tracks: []*track{tr}}
+	at := time.Now()
+	receive := func(seq uint16, ts uint32) {
+		c.process(tr, rtp.Packet{Header: rtp.Header{PayloadType: 96, SequenceNumber: seq, Timestamp: ts, SSRC: ssrc}, Payload: []byte{1}}, at)
+	}
+	report := func(ts uint32) {
+		sr := rtp.SenderReport{SSRC: ssrc, NTPTimestamp: ssrc << 16, RTPTimestamp: ts}
+		c.handleRTCP(tr, sr.Marshal(), at)
+	}
+	valid := func() bool { return c.Stats().Tracks[0].SenderClock.Valid }
+
+	receive(1, 9_000_000)
+	report(9_000_000)
+	receive(2, 5_000_000)
+	if valid() {
+		t.Error("SenderClock of the old clock is still valid after the step")
+	}
+	want := rtp.ReportBlock{SSRC: ssrc, HighestSequence: 2, LastSR: ssrc, DelaySinceLastSR: 2 << 16}
+	if got := tr.buildReceiverReport(1, at.Add(2*time.Second)).Blocks[0]; got != want {
+		t.Errorf("report %+v after the step, want %+v", got, want)
+	}
+	report(1_000_000)
+	receive(3, 1_000_000)
+	if !valid() {
+		t.Error("SenderClock of the new clock is gone after its first packet")
+	}
+}

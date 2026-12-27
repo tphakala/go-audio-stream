@@ -3,7 +3,8 @@
 // PTSFromSamples computes presentation times: an RTP timestamp (a sample count
 // at the media clock rate) and a running PCM sample count map to one the same
 // way, through one split-seconds helper. PTS does it for a timestamp on a
-// timeline that does not begin at 0.
+// timeline that does not begin at 0. SameClock tells whether a timestamp fits a
+// Sender Report.
 package mediatime
 
 import (
