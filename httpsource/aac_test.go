@@ -281,6 +281,7 @@ func TestAACProbeConfirmsLargeFirstFrame(t *testing.T) {
 		{"false header, body ends inside its frame", append(falseHeader(5000), stream[:1535]...)},
 		{"false header, large real frames", append(falseHeader(2100), largeFrames[700:]...)},
 		{"false header that ends before the next real one", append(falseHeader(3000), hugeFrames[400:]...)},
+		{"rest of a cut frame, large real frames", largeFrames[507:]},
 		{"large frame", append(bytes.Clone(large), stream[:307]...)},
 		{"one whole frame", large},
 	} {
