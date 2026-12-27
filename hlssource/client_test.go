@@ -228,6 +228,12 @@ func TestTablesAfterLoss(t *testing.T) {
 	nextPAT[5] &^= 1 // current_next_indicator
 	nextPMT[5] &^= 1
 	longPMT := func(streamType byte) []byte { return psiPackets(0x1000, buildPMTSection(0x0100, streamType, 300)) }
+	// The start of a frame on the old audio PID, whose end would be that of the first frame
+	// of es1, comes ahead of the tables. The counter of es1 begins at 0.
+	start := func(cc uint8) []byte {
+		return tsPacket(0x0100, true, &cc, buildPES(append(adtsHeader(20+57), make([]byte, 13)...)))
+	}
+	split := tsPESPackets(0x0100, buildPES(es1))
 	segs := map[string][]byte{
 		"/first.ts":   buildTSSegment(es0, 0x1000, 0x0100),
 		"/bare.ts":    tsPESPackets(0x0100, buildPES(es1)),
@@ -241,6 +247,11 @@ func TestTablesAfterLoss(t *testing.T) {
 		// The counter begins again at 0 with each PES, which is a break.
 		"/break.ts": slices.Concat(tsPESPackets(0x0100, buildPES(es1)), tsPESPackets(0x0100, buildPES(es1)),
 			buildPMT(0x1000, 0x0100, streamTypeMP3a), tsPESPackets(0x0100, buildPES(es1))),
+		"/repeated.ts":  append(start(0), buildTSSegment(es1, 0x1001, 0x0101)...),
+		"/continued.ts": append(start(15), buildTSSegment(es1, 0x1001, 0x0101)...),
+		"/off.ts":       slices.Concat(start(0), buildPAT(0x1000), buildPMT(0x1000, 0x0100, 0x1B)),
+		"/split.ts": slices.Concat(split[:tsPacketLen], buildPAT(0x1000), buildPMT(0x1000, 0x0100, streamTypeAAC),
+			split[tsPacketLen:]),
 		// A PMT of two packets, of which the second one is lost, and the end of another one.
 		"/cut.ts":  append(tsPESPackets(0x0100, buildPES(es1)), longPMT(streamTypeAAC)[:tsPacketLen]...),
 		"/tail.ts": append(longPMT(streamTypeMP3a)[tsPacketLen:], tsPESPackets(0x0100, buildPES(es1))...),
@@ -264,6 +275,10 @@ func TestTablesAfterLoss(t *testing.T) {
 		{"discontinuity on a gap segment", 1, []segSpec{markedGap, gap, bare}, before, ErrStreamEnded},
 		{"discontinuity one segment ago", 1, []segSpec{markedTables, bare}, slices.Concat(both, after), ErrStreamEnded},
 		{"new PIDs", 1, []segSpec{gap, seg("moved")}, both, ErrStreamEnded},
+		{"new PIDs behind old audio, same counter", 1, []segSpec{gap, seg("repeated")}, both, ErrStreamEnded},
+		{"new PIDs behind old audio, next counter", 1, []segSpec{gap, seg("continued")}, both, ErrStreamEnded},
+		{"same PIDs behind audio", 1, []segSpec{gap, seg("split")}, both, ErrStreamEnded},
+		{"no audio behind old audio, then the old PID again", 1, []segSpec{gap, seg("off"), seg("tables")}, both, ErrStreamEnded},
 		{"PMT with video only", 1, []segSpec{gap, seg("video")}, before, ErrStreamEnded},
 		{"PMT with MP3 only", 1, []segSpec{gap, seg("mp3")}, before, ErrUnsupportedCodec},
 		{"PMT with MP3 only, nothing lost", 1, []segSpec{seg("mp3")}, both, ErrStreamEnded},

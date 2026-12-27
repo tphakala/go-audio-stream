@@ -144,7 +144,7 @@ func (d *tsDemux) handlePacket(pkt []byte, onAU onAUFunc) error {
 		}
 	case d.havePMT && pid == d.pmtPID:
 		if sec, ok := psiSection(&d.pmtSec, payload, pusi); ok {
-			if err := d.parsePMT(sec); err != nil {
+			if err := d.parsePMT(sec, onAU); err != nil {
 				return err
 			}
 		}
@@ -316,7 +316,7 @@ func (d *tsDemux) parsePAT(sec []byte) {
 // audio stream leaves haveAudio false, which the caller treats as a segment with
 // no audio. Once the PID is known, a PMT without AAC audio changes nothing, because the
 // CRC is not checked and it can be a damaged one. After lost segments it does count.
-func (d *tsDemux) parsePMT(sec []byte) error {
+func (d *tsDemux) parsePMT(sec []byte, onAU onAUFunc) error {
 	body, ok := psiBody(sec, 0x02)
 	if !ok {
 		return nil
@@ -339,17 +339,32 @@ func (d *tsDemux) parsePMT(sec []byte) error {
 		i += 5 + esil
 		switch streamType {
 		case streamTypeAAC:
-			d.audioPID = pid
+			d.setAudioPID(pid, onAU)
 			d.haveAudio = true
 			return nil
 		case streamTypeMP3a, streamTypeMP3b, streamTypeLATM:
 			sawOtherAudio = true
 		}
 	}
-	if !d.haveAudio && sawOtherAudio {
+	if d.haveAudio {
+		return nil
+	}
+	d.setAudioPID(0, onAU)
+	if sawOtherAudio {
 		return fmt.Errorf("%w: the only audio stream is not AAC-in-ADTS", ErrUnsupportedCodec)
 	}
 	return nil
+}
+
+// setAudioPID makes pid the audio PID, 0 for none. When that changes it, what the framer
+// holds and the last continuity_counter belong to the old one and are done with.
+func (d *tsDemux) setAudioPID(pid uint16, onAU onAUFunc) {
+	if pid == d.audioPID {
+		return
+	}
+	d.resetContinuity(onAU)
+	d.haveCC = false
+	d.audioPID = pid
 }
 
 // tsResync returns the offset of the first byte from which 0x47 recurs at the
