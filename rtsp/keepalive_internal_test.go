@@ -386,3 +386,32 @@ func TestFailedWritesLogOncePerRun(t *testing.T) {
 		wantWarnings("shutdown", 3)
 	})
 }
+
+// A snapshot never shows the clock of a new source with the reset count from before it.
+// Source n reports the RTP timestamp n, so the count can only be ahead of the timestamp.
+func TestStatsNewClockHasNewResetCount(t *testing.T) {
+	t.Parallel()
+	tr := &track{kind: deliverRaw, clockRate: 8000, sdpPayloadType: payloadTypeUnknown}
+	c := &Client{tracks: []*track{tr}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for n := range uint32(100_000) {
+			receiveFrom(t, c, tr, n, 1)
+			sr := rtp.SenderReport{SSRC: n, NTPTimestamp: 1 << 32, RTPTimestamp: n}
+			c.handleRTCP(tr, sr.Marshal(), time.Now())
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		if s := c.Stats().Tracks[0]; uint64(s.SenderClock.RTPTime) > s.SSRCResets {
+			t.Errorf("clock of source %d with %d SSRC resets", s.SenderClock.RTPTime, s.SSRCResets)
+			break
+		}
+	}
+	<-done
+}

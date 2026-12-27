@@ -431,3 +431,31 @@ func TestClockStepClearsSenderClock(t *testing.T) {
 		})
 	}
 }
+
+// A snapshot never shows the clock of a new source with the reset count from before it.
+// Source n reports the RTP timestamp n, so the count can only be ahead of the timestamp.
+func TestStatsNewClockHasNewResetCount(t *testing.T) {
+	c := newRTCPClient(8000, 0, false)
+	c.cfg.PayloadType = 96
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		now := time.Now()
+		for n := range uint32(100_000) {
+			c.processRTP(rtp.Packet{Header: rtp.Header{PayloadType: 96, SequenceNumber: 1, SSRC: n}, Payload: []byte{1}}, now)
+			c.handleRTCP(buildSR(n, ntpAt(1), n, 1, 1), now)
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		if s := c.Stats().Tracks[0]; uint64(s.SenderClock.RTPTime) > s.SSRCResets {
+			t.Errorf("clock of source %d with %d SSRC resets", s.SenderClock.RTPTime, s.SSRCResets)
+			break
+		}
+	}
+	<-done
+}
