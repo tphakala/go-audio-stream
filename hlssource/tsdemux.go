@@ -34,6 +34,7 @@ type tsDemux struct {
 	havePMT   bool // pmtPID has been learned from the PAT
 	audioPID  uint16
 	haveAudio bool // audioPID has been learned from the PMT
+	oldAudio  bool // audioPID is from before lost segments, so the next PMT replaces it
 
 	// PSI section reassembly buffers, one per table PID. A section can span TS
 	// packets, so bytes accumulate until table_id + section_length are complete.
@@ -48,9 +49,10 @@ type tsDemux struct {
 	pesHdrSkip  int
 	pesDropping bool
 
-	framer *adtsframe.Stream
-	asc    []byte
-	readAt time.Time // when the segment being demuxed was read
+	framer  *adtsframe.Stream
+	asc     []byte
+	ascSure bool      // a header confirmed the frame that asc is from
+	readAt  time.Time // when the segment being demuxed was read
 	// accumGaps carries the framer discard count across continuity-domain resets,
 	// which clear the framer, so gapCount reports a running total for Stats.
 	accumGaps uint64
@@ -226,24 +228,24 @@ func (d *tsDemux) feed(es []byte, onAU onAUFunc) {
 }
 
 // drain delivers every whole access unit the framer can yield, capturing the
-// AudioSpecificConfig from the first one.
+// AudioSpecificConfig from the first one. A frame that no header confirms can be a false
+// one, so the first confirmed one behind it replaces its configuration.
 func (d *tsDemux) drain(onAU onAUFunc) {
 	for {
 		au, dur, ok := d.framer.NextFrame()
 		if !ok {
 			return
 		}
-		if d.asc == nil {
-			d.asc = d.framer.Header().AudioSpecificConfig()
+		if sure := d.framer.Confirmed(); d.asc == nil || sure && !d.ascSure {
+			d.asc, d.ascSure = d.framer.Header().AudioSpecificConfig(), sure
 		}
 		onAU(au, dur, d.framer.ReceivedAt())
 	}
 }
 
 // end flushes the framer where its byte stream ends: at the end of a VOD playlist
-// and before every reset. It delivers a last access unit that has no following header
-// to confirm it, and those whole ones behind a header whose own frame is not complete
-// that can be told from payload. Close does not flush.
+// and before every reset. See SetEOF for the frames that this releases. Close does not
+// flush.
 func (d *tsDemux) end(onAU onAUFunc) {
 	d.framer.SetEOF()
 	d.drain(onAU)
@@ -264,21 +266,27 @@ func (d *tsDemux) resetContinuity(onAU onAUFunc) {
 	d.pesDropping = false
 }
 
+// resetLoss is resetContinuity for lost segments. The rest of a table that began before
+// them is lost too, and a change of the mux can be, so the next PMT counts alone.
+func (d *tsDemux) resetLoss(onAU onAUFunc) {
+	d.resetContinuity(onAU)
+	d.patSec, d.pmtSec = d.patSec[:0], d.pmtSec[:0]
+	d.oldAudio = true
+}
+
 // resetDomain resets the continuity domain across an EXT-X-DISCONTINUITY: on top
-// of the framer reset it drops the acquired PSI and PES state, and the audio-PID
-// continuity_counter expectation, so a discontinuity's independent timeline and
-// mux are re-learned.
+// of the framer reset it drops the acquired PSI state, so a discontinuity's
+// independent timeline and mux are re-learned.
 func (d *tsDemux) resetDomain(onAU onAUFunc) {
 	d.resetContinuity(onAU)
 	d.patSec = nil
 	d.pmtSec = nil
 	d.havePMT = false
 	d.haveAudio = false
-	d.haveCC = false
 }
 
-// audioSpecificConfig returns the AAC AudioSpecificConfig resolved from the first
-// delivered frame, or nil when no frame has been delivered yet.
+// audioSpecificConfig returns the AAC AudioSpecificConfig that drain has resolved so far,
+// or nil when no frame has been delivered yet.
 func (d *tsDemux) audioSpecificConfig() []byte { return d.asc }
 
 // gapCount is the running framer discard count across every continuity domain,
@@ -304,9 +312,10 @@ func (d *tsDemux) parsePAT(sec []byte) {
 }
 
 // parsePMT finds the AAC audio elementary PID in a complete PMT section. A PMT
-// whose only audio stream is a non-AAC type is ErrUnsupportedCodec; a PMT with no
+// whose only audio stream is a non-AAC type is ErrUnsupportedCodec, and one with no
 // audio stream leaves haveAudio false, which the caller treats as a segment with
-// no audio.
+// no audio. Once the PID is known, a PMT without AAC audio changes nothing, because the
+// CRC is not checked and it can be a damaged one. After lost segments it does count.
 func (d *tsDemux) parsePMT(sec []byte) error {
 	body, ok := psiBody(sec, 0x02)
 	if !ok {
@@ -320,6 +329,9 @@ func (d *tsDemux) parsePMT(sec []byte) error {
 	pil := int(body[2]&0x0F)<<8 | int(body[3])
 	i := 4 + pil
 	sawOtherAudio := false
+	if d.oldAudio {
+		d.haveAudio, d.oldAudio = false, false
+	}
 	for i+5 <= len(body) {
 		streamType := body[i]
 		pid := uint16(body[i+1]&0x1F)<<8 | uint16(body[i+2])
@@ -441,9 +453,11 @@ func psiSection(buf *[]byte, payload []byte, pusi bool) ([]byte, bool) {
 // psiBody validates a section's table_id and returns the bytes between the
 // 5-byte section header (table_id, section_length, table_id_extension, version,
 // section_number, last_section_number) and the trailing 4-byte CRC. ok is false
-// when the table_id does not match or the section is too short to hold a body.
+// when the table_id does not match, the section is too short to hold a body, or its
+// current_next_indicator is 0, which announces a table that is not in force yet.
 func psiBody(sec []byte, tableID byte) ([]byte, bool) {
-	if len(sec) < 12 || sec[0] != tableID { // 3 prefix + 5 header + 4 CRC minimum
+	// 3 prefix + 5 header + 4 CRC minimum
+	if len(sec) < 12 || sec[0] != tableID || sec[5]&0x01 == 0 {
 		return nil, false
 	}
 	sectionLen := int(sec[1]&0x0F)<<8 | int(sec[2])

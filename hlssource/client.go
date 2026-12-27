@@ -76,10 +76,8 @@ type Client struct {
 	// pendingMediaGap is the declared duration of skipped EXT-X-GAP segments,
 	// attached to the next delivered frame like pendingSeqGap.
 	pendingMediaGap time.Duration
-	// pendingDisc carries a continuity break (a live-window drop, an explicit
-	// EXT-X-DISCONTINUITY, or a skipped EXT-X-GAP) to the next real segment, so
-	// the reset is not lost when the break lands on a gap segment the reader does
-	// not demux. A real segment consumes and clears it.
+	// pendingDisc carries an EXT-X-DISCONTINUITY on a gap segment, which the reader
+	// does not demux, to the next real segment. That one consumes and clears it.
 	pendingDisc bool
 
 	// baseCtx is the base context for every streaming request, divorced from the
@@ -136,11 +134,11 @@ type onAUFunc func(au []byte, dur time.Duration, readAt time.Time)
 // MPEG-TS demuxer (tsDemux) and the fMP4/CMAF demuxer (fmp4Demux) satisfy it. A
 // call to demux processes one whole segment, which was read at readAt, delivering
 // each AAC access unit to onAU in order; discontinuity requests a continuity-domain
-// reset before the segment (a no-op for the self-contained fMP4 fragments), and
-// resetDomain does that reset on its own, flushing any buffered trailing frame.
-// resetContinuity flushes it too, but keeps what is known about the mux. end
-// flushes that frame at true stream end, or when this demuxer is retired
-// mid-stream on an initialization-segment change. audioSpecificConfig
+// reset before the segment (a no-op for the self-contained fMP4 fragments).
+// resetContinuity flushes any buffered trailing frame, but keeps what is known about
+// the mux. resetLoss does so for lost segments. end flushes that frame at true stream
+// end, or when this demuxer is retired mid-stream on an initialization-segment
+// change. audioSpecificConfig
 // returns the resolved AAC configuration once known, by reference: it is the
 // demuxer's own slice, so a caller that hands it outside the package copies it
 // first. gapCount is the running count of lost or unparsable audio for THIS
@@ -148,8 +146,8 @@ type onAUFunc func(au []byte, dur time.Duration, readAt time.Time)
 // final count (see syncMalformed).
 type segmentDemuxer interface {
 	demux(seg []byte, readAt time.Time, discontinuity bool, onAU onAUFunc) error
-	resetDomain(onAU onAUFunc)
 	resetContinuity(onAU onAUFunc)
+	resetLoss(onAU onAUFunc)
 	end(onAU onAUFunc)
 	audioSpecificConfig() []byte
 	gapCount() uint64
@@ -235,15 +233,9 @@ func (c *Client) openHandshake(ctx context.Context) error {
 	}
 	seg, ok := firstPlayable(media)
 	if !ok {
-		// fetchMediaPlaylist has already validated the body's structure, so a
-		// missing playable segment here is never a malformed playlist. For a LIVE
-		// playlist (no EXT-X-ENDLIST) it is a well-formed playlist whose present
-		// segments are all EXT-X-GAP, or one with no segments yet; RFC 8216 permits
-		// that and a later reload can bring playable segments, so surface the
-		// retryable ErrNoPlayableSegment. A VOD playlist (EXT-X-ENDLIST) is final:
-		// no reload will ever add a playable segment, so returning a retryable cause
-		// would spin a supervisor forever against a dead playlist. Keep the
-		// permanent-shaped ErrMalformedPlaylist for that terminal case.
+		// A live playlist can have no segments yet, or only EXT-X-GAP ones, and a later
+		// reload can bring a playable one, so its cause is retryable. A VOD playlist is
+		// final: a retryable cause would have a supervisor retry it forever.
 		if media.endList {
 			return fmt.Errorf("%w: VOD playlist has no playable segment", ErrMalformedPlaylist)
 		}
@@ -277,13 +269,8 @@ func (c *Client) openHandshake(ctx context.Context) error {
 	if asc == nil {
 		return fmt.Errorf("%w: first segment carried no AAC access unit", ErrMalformedSegment)
 	}
-	// audioSpecificConfig returns the demuxer's own slice by reference, so both of
-	// these take a copy. c.codec is the one that makes it load-bearing: Format
-	// hands it to arbitrary callers, including from inside OnFrame, and an alias
-	// would let any of them reach into the running demuxer's resolved
-	// configuration. c.asc is the change-comparison snapshot; its copy is
-	// defensive at the segmentDemuxer boundary rather than against any current
-	// implementation, since neither demuxer mutates its ASC after resolving it.
+	// Copies, because asc is the demuxer's own slice and Format hands c.codec to
+	// arbitrary callers. c.asc is the snapshot that reinitFMP4 compares with.
 	c.codec = audiostream.CodecAAC{AudioSpecificConfig: bytes.Clone(asc)}
 	c.asc = bytes.Clone(asc)
 	c.demux = d
@@ -668,12 +655,12 @@ func (c *Client) processNewSegments() bool {
 		}
 		if !delivered && seg.seq > c.lastSeq+1 {
 			// The live window advanced past the next expected segment: the
-			// intervening segments were dropped. Signal the loss and mark a
-			// continuity break for the resumed stream.
+			// intervening segments were dropped. Signal the loss. One of them can
+			// have carried an EXT-X-DISCONTINUITY; if this segment brings tables,
+			// they replace the old ones.
 			missed := seg.seq - c.lastSeq - 1
-			c.breakDomain()
+			c.breakContinuity()
 			c.pendingSeqGap += missed
-			c.pendingDisc = true
 			if c.cfg.Logger != nil {
 				c.cfg.Logger.Warn("hlssource: fell behind the live window", "missed_segments", missed)
 			}
@@ -683,10 +670,9 @@ func (c *Client) processNewSegments() bool {
 			c.initiateShutdown(err)
 			return delivered
 		}
-		// A gap segment is not demuxed, so it cannot consume the discontinuity;
-		// carry it (and force one, since a gap breaks audio continuity) to the
-		// next real segment. A real segment resets the demux domain and clears it.
-		c.pendingDisc = seg.gap
+		// A gap segment is not demuxed, so it cannot consume the discontinuity:
+		// carry it to the next real segment.
+		c.pendingDisc = seg.gap && disc
 		c.lastSeq = seg.seq
 		delivered = true
 		if c.closed() {
@@ -696,12 +682,13 @@ func (c *Client) processNewSegments() bool {
 	return delivered
 }
 
-// breakDomain ends the demuxer's continuity domain just before a loss is recorded.
-// The demuxer may still hold a frame back, waiting for a header to confirm it, and
-// that frame comes from before the loss: flushed later, it would carry the loss and
-// be timed after it.
-func (c *Client) breakDomain() {
-	c.demux.resetDomain(c.deliverAU)
+// breakContinuity resets the demuxer just before a loss is recorded, but keeps the
+// tables: only an EXT-X-DISCONTINUITY may change them (RFC 8216 section 4.3.2.3), and a
+// server can leave them out of later segments. The demuxer may still hold a frame back,
+// waiting for a header to confirm it, and that frame comes from before the loss: flushed
+// later, it would carry the loss and be timed after it.
+func (c *Client) breakContinuity() {
+	c.demux.resetLoss(c.deliverAU)
 	c.syncMalformed()
 }
 
@@ -712,7 +699,7 @@ func (c *Client) breakDomain() {
 // and as that duration in MediaGap.
 func (c *Client) processSegment(seg mediaSegment, disc bool) error {
 	if seg.gap {
-		c.breakDomain()
+		c.breakContinuity()
 		c.mediaPTS = addSaturating(c.mediaPTS, seg.duration)
 		c.pendingMediaGap = addSaturating(c.pendingMediaGap, seg.duration)
 		c.pendingSeqGap++

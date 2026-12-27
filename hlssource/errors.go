@@ -68,13 +68,15 @@ var (
 	// than decode on with a stale one.
 	ErrUnsupportedPlaylist = errors.New("hlssource: unsupported playlist")
 	// ErrMalformedSegment reports a segment whose container structure could not be
-	// parsed: for MPEG-TS, no 0x47 sync, no PAT or PMT, no audio PID, or no ADTS
-	// access unit in the elementary stream; for fMP4, no audio track, a missing
-	// AudioSpecificConfig, or a malformed ISO BMFF box.
+	// parsed: for MPEG-TS, no 0x47 sync, or, in the first segment, no PAT or PMT, no
+	// audio PID, or no ADTS access unit in the elementary stream; for fMP4, no audio
+	// track, a missing AudioSpecificConfig, or a malformed ISO BMFF box.
 	ErrMalformedSegment = errors.New("hlssource: malformed segment")
 	// ErrUnsupportedCodec reports a segment whose audio is not AAC (the only audio
-	// this source demuxes today): an MP3, LATM, or other stream_type in an MPEG-TS
-	// PMT, or an encrypted or non-AAC sample entry in an fMP4 track.
+	// this source demuxes today): an MP3 or LATM stream_type in an MPEG-TS
+	// PMT, or an encrypted or non-AAC sample entry in an fMP4 track. Once a PMT has
+	// named AAC audio, one that does not is ignored until segments are lost or an
+	// EXT-X-DISCONTINUITY comes.
 	ErrUnsupportedCodec = errors.New("hlssource: unsupported audio codec")
 	// ErrPlaylistTooLarge reports a playlist body exceeding Config.MaxPlaylistBytes.
 	ErrPlaylistTooLarge = errors.New("hlssource: playlist exceeds size limit")
