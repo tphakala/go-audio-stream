@@ -18,10 +18,10 @@ import (
 	"github.com/tphakala/go-audio-stream/internal/mediatime"
 )
 
-// readBufSize is the reader's per-read buffer size. The
-// widest sample-frame this source accepts (2*maxChannels bytes) divides it, so
-// a single read never straddles a frame by more than a partial one, and the
-// per-read byte-swap scratch of the same size always fits a full delivery.
+// readBufSize is the reader's per-read buffer size. The widest sample-frame this
+// source accepts (2*maxChannels bytes) divides it, so a single read never
+// straddles a frame by more than a partial one, and the per-read byte-swap
+// scratch of the same size always fits a full delivery.
 const readBufSize = 4096
 
 // Client is a single HTTP progressive audio source. It opens one GET, resolves

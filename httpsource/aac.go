@@ -13,14 +13,15 @@ import (
 // header's lookahead fit without repeated growth; a typical frame is far smaller.
 const adtsMaxFrameLen = 8191
 
-// bodyBufSize sizes the buffered body so that probeADTS can peek any whole frame and the
-// header behind it.
-const bodyBufSize = adtsMaxFrameLen + adts.MinHeaderLen
+// bodyBufSize is the size of the buffered body. probeADTS peeks up to a whole frame and
+// the header behind it, 8198 bytes. It is a multiple of readBufSize, or a full buffer
+// would come out as whole reads and a rest of a few bytes, each its own PCM frame.
+const bodyBufSize = 3 * readBufSize
 
 // adtsProbeLen is how many leading body bytes probeADTS peeks to resolve the first
 // frame's AudioSpecificConfig during Open. It comfortably spans a typical frame plus
 // a following header for the consistency check. Only when the body begins with a
-// rare larger frame does probeADTS peek further, up to bodyBufSize.
+// rare larger frame does probeADTS peek further.
 const adtsProbeLen = 2048
 
 // maxID3v2SkipBytes bounds how much of a leading ID3v2 tag Open consumes to reach
@@ -115,17 +116,13 @@ func (c *Client) probeADTS() (adts.Header, error) {
 	if err := c.skipLeadingID3(); err != nil {
 		return adts.Header{}, err
 	}
-	n := adtsProbeLen
-	if sz := c.br.Size(); n > sz {
-		n = sz
-	}
 	// A short read returns fewer bytes with a non-nil error; scan whatever the
 	// prefix held rather than failing on a stream shorter than the probe window.
 	// A prefix that ended because the open phase stalled, the caller cancelled, or the
 	// transport failed is a transient open-phase failure, whatever it holds: the
 	// request is dead, so even a confirmed frame would open a stream that ends at once
 	// (issue #92). A clean short read leaves perr as an EOF the classifier ignores.
-	head, perr := c.br.Peek(n)
+	head, perr := c.br.Peek(adtsProbeLen)
 	if oe := c.classifyOpenRead(perr); oe != nil {
 		return adts.Header{}, oe
 	}
@@ -149,13 +146,9 @@ func (c *Client) probeADTS() (adts.Header, error) {
 				first = h
 			}
 		}
-		if end+adts.MinHeaderLen <= len(head) {
-			if adtsframe.Consistent(head[end:], h) {
-				return h, nil
-			}
-			continue // a following header is present but inconsistent: a false sync
+		if end+adts.MinHeaderLen <= len(head) && adtsframe.Consistent(head[end:], h) {
+			return h, nil
 		}
-		// Unconfirmable: keep scanning for a confirmable one.
 	}
 	if first.FrameLen > 0 {
 		return first, nil

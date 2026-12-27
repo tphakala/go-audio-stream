@@ -61,11 +61,11 @@ func ahead(a, b uint16) int {
 // more than MaxReorderWindow ahead of the release point first force-releases
 // the oldest buffered slots (advancing the release point past the gap and
 // counting the skipped sequence numbers as forced loss) until it fits, then
-// buffers. When that leaves nothing buffered, it is released at once with the
-// release point behind it, so a packet that it overtook is late. A stray number far
-// ahead can cost about 100 packets in this way when 28 or more are lost right after
-// it. A packet before the release point (already released or too late) is dropped
-// and counted as late; it is not emitted.
+// buffers. If nothing is buffered by then, the packet is released at once and the
+// release point moves past it, so any packet it overtook counts as late. A stray
+// number far ahead can therefore cost about 100 packets, when 28 or more are lost
+// right after it. A packet before the release point (already released or too late)
+// is dropped and counted as late; it is not emitted.
 //
 // A packet more than 100 behind the last one before the release point is kept until
 // the next Push, because the sender may have started its sequence numbers over. When
@@ -102,7 +102,7 @@ func (r *Reorderer) Push(seq uint16, payload []byte, out []Released) []Released 
 	}
 
 	if d >= MaxReorderWindow {
-		for ahead(seq, r.nextSeq) >= MaxReorderWindow {
+		for r.buffered > 0 && ahead(seq, r.nextSeq) >= MaxReorderWindow {
 			idx := r.nextSeq % MaxReorderWindow
 			if r.slots[idx].present {
 				out = append(out, Released{Seq: r.slots[idx].seq, Payload: r.slots[idx].payload})

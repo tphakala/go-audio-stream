@@ -215,12 +215,13 @@ func (s *Stream) place(ts uint32, late bool) (at uint64, step bool) {
 	if late {
 		return uint64(max(pos, 0)), false
 	}
-	if d < -limit {
+	step = d < -limit
+	if step {
 		pos = prev.pos + s.spacing
 	} else if jumped && pos-s.since > limit {
 		jumped = false // the sender keeps to its new clock
 	}
-	if d < -limit || d > limit {
+	if step || d > limit {
 		// A second jump right after the first one means that the first stamp was
 		// probably bad too. The sender does not return to a bad stamp, so left stays.
 		if !jumped || prev.pos > s.since {
@@ -234,7 +235,7 @@ func (s *Stream) place(ts uint32, late bool) (at uint64, step bool) {
 		s.spacing = d
 	}
 	s.last, s.jumped = stamp{ts, pos}, jumped
-	return uint64(max(pos, 0)), d < -limit
+	return uint64(max(pos, 0)), step
 }
 
 // returns reports whether a stamp is to be measured from left instead of last. d and

@@ -189,9 +189,9 @@ type Client struct {
 	// until the first accepted packet identifies that source; they are read by
 	// handleRTCP. srClock holds the most recent RTP-to-wall-clock correspondence
 	// (nil until a usable Sender Report arrives): it has TWO writers, the RTP reader
-	// (clears it on an SSRC change or clock step) and, on the separate-socket path, the RTCP
-	// goroutine (publishes it in handleRTCP), and is read by Stats on any external
-	// goroutine, so it stays an atomic.Pointer for Stats to read lock-free.
+	// (clears it on an SSRC change or clock step) and, on the separate-socket path,
+	// the RTCP goroutine (publishes it in handleRTCP), and is read by Stats on any
+	// external goroutine, so it stays an atomic.Pointer for Stats to read lock-free.
 	//
 	// rtcpMu serializes handleRTCP's read-match-publish against processRTP's
 	// SSRC-reset identity swap, so a delayed Sender Report for the old source cannot
@@ -653,8 +653,7 @@ func (c *Client) processRTP(pkt rtp.Packet, now time.Time) {
 	// for the old source that races an SSRC reset either publishes before the swap
 	// (and is then cleared by srClock.Store(nil) inside the same critical section)
 	// or is evaluated after it against the new mediaSSRC, never leaving a stale
-	// mapping. The lock is taken only here and on a clock step, never on the
-	// steady-state media path, so the zero-alloc delivery path is unaffected.
+	// mapping.
 	if up.SSRCReset || !c.tsBaseSet {
 		c.tsBase = up.Timestamp
 		c.tsBaseSet = true
