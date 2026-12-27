@@ -28,7 +28,8 @@ type Stream struct {
 	buf []byte
 	off int
 	// synced is set once a frame has been confirmed by a following valid header.
-	// A synced stream trusts a frame with no lookahead left (the stream tail).
+	// A synced stream trusts a frame with no lookahead left (the stream tail) or with
+	// a tag behind it.
 	synced bool
 	// ended is set at end of stream: the final frame is then delivered without a
 	// following header to confirm it, and a header whose frame is not whole no longer
@@ -126,13 +127,15 @@ func (s *Stream) NextFrame() (data []byte, dur time.Duration, ok bool) {
 			continue
 		}
 		if len(rem) >= h.FrameLen+adts.MinHeaderLen {
-			if !Consistent(rem[h.FrameLen:], h) {
+			next := rem[h.FrameLen:]
+			if Consistent(next, h) {
+				s.synced = true
+			} else if !s.synced || !isTag(next) {
 				// A false sync: the bytes at the next-frame offset are not a
 				// consistent ADTS header. Advance one byte and rescan.
 				s.discard(1)
 				continue
 			}
-			s.synced = true
 		} else if !s.synced && !s.ended {
 			// The first sync cannot be confirmed yet and more bytes may arrive.
 			return nil, 0, false
@@ -269,6 +272,13 @@ func scanADTS(rem []byte) (int, adts.Header, bool) {
 func Consistent(next []byte, h adts.Header) bool {
 	n, err := adts.Parse(next)
 	return err == nil && sameConfig(n, h)
+}
+
+// isTag reports whether next, the bytes behind a frame, begins with a tag (ID3v1,
+// ID3v2 or APE). Anything else there can as well mean that the frame lost bytes. next
+// must hold at least adts.MinHeaderLen bytes.
+func isTag(next []byte) bool {
+	return string(next[:3]) == "TAG" || string(next[:3]) == "ID3" || string(next[:6]) == "APETAG"
 }
 
 // sameConfig reports whether a and b carry the same codec configuration.
