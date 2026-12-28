@@ -16,7 +16,8 @@ const (
 	MaxSubFrames = 64
 	// MaxMuxSlotBytes is the largest single access unit, in bytes, the
 	// PayloadLengthInfo byte-sum may declare. A larger value yields
-	// ErrPayloadOverflow before any buffering.
+	// ErrPayloadOverflow. An element split over several packets is capped at the
+	// same size, about what a single packet can hold.
 	MaxMuxSlotBytes = 64 * 1024
 	// MaxStreamMuxConfigBytes caps the out-of-band StreamMuxConfig parse:
 	// parseStreamMuxConfig truncates its input to this many bytes before
@@ -43,7 +44,8 @@ var (
 	// ErrUnsupportedMux is returned when the StreamMuxConfig uses a shape
 	// this package does not support: audioMuxVersion != 0,
 	// allStreamsSameTimeFraming != 1, numProgram != 0, numLayer != 0,
-	// frameLengthType != 0, or numSubFrames+1 > MaxSubFrames.
+	// frameLengthType != 0, or numSubFrames+1 > MaxSubFrames. Also when the first
+	// payload after a loss holds more than MaxMuxElements elements.
 	ErrUnsupportedMux = errors.New("latm: unsupported mux configuration")
 	// ErrUnsupportedASC is returned when the AudioSpecificConfig uses an
 	// audio object type this package's length parse does not cover.
@@ -55,7 +57,8 @@ var (
 	// length group, or payload byte count is complete.
 	ErrTruncated = errors.New("latm: truncated AudioMuxElement")
 	// ErrPayloadOverflow is returned when a MuxSlotLengthBytes value exceeds
-	// MaxMuxSlotBytes or the payload data present.
+	// MaxMuxSlotBytes or the payload data present, or a split element exceeds
+	// MaxMuxSlotBytes.
 	ErrPayloadOverflow = errors.New("latm: payload length exceeds available data")
 )
 
@@ -82,12 +85,12 @@ type Config struct {
 // AU is one depacketized access unit: the AAC bytes and how long they last.
 // Each unit carries its own length because a payload can change the config
 // between two of them. In out-of-band mode (Config.MuxConfigPresent == false) Data
-// aliases the input payload passed to Depacketize. In in-band mode Data
-// aliases the Depacketizer's internal buffer instead: the in-band payload
-// bytes are bit-misaligned in the AudioMuxElement, so they are repacked
-// MSB-first into that buffer and cannot alias the input directly. Either
-// way, Data is valid only until the next Depacketize or Reset call; copy to
-// retain.
+// aliases the input payload passed to Depacketize, or an internal buffer when the
+// element came in several packets. In in-band mode Data always aliases an internal
+// buffer: the in-band payload bytes are bit-misaligned in the AudioMuxElement, so
+// they are repacked MSB-first into it and cannot alias the input directly. Either
+// way, Data is valid only until the next Depacketize, DropPartial or Reset call;
+// copy to retain.
 type AU struct {
 	// Data is the raw AAC access-unit bytes, ready for an AAC decoder such as
 	// github.com/tphakala/go-aac.
@@ -102,8 +105,8 @@ type AU struct {
 
 // Depacketizer turns MP4A-LATM RTP payloads into AAC access units. It retains
 // the StreamMuxConfig (out-of-band from New, or in-band across packets when
-// useSameStreamMux is set), so one Depacketizer serves one RTP stream and is
-// not safe for concurrent use.
+// useSameStreamMux is set) and the packets of an element that is not complete
+// yet, so one Depacketizer serves one RTP stream and is not safe for concurrent use.
 type Depacketizer struct {
 	cfg        Config
 	smc        streamMuxConfig
@@ -114,6 +117,10 @@ type Depacketizer struct {
 	inBandData []byte // reused scratch for in-band AU bytes repacked MSB-first from the bit-misaligned payload
 	ascBuf     []byte // reused scratch backing for the in-band ASC, double-buffered with asc so a mid-parse failure cannot corrupt the retained config
 	aus        []AU   // reused scratch across calls
+
+	frag      []byte // the packets so far of the element being put together, empty when there is none
+	fragTime  uint32 // the RTP timestamp they share
+	afterLoss bool   // the next payload can be the end of an element that began in a lost one
 }
 
 // New validates cfg and returns a Depacketizer. For the out-of-band mode it
@@ -125,7 +132,8 @@ type Depacketizer struct {
 // those bytes so a first packet that reuses the config still decodes. A
 // malformed seed in the in-band mode is ignored, not fatal.
 func New(cfg Config) (*Depacketizer, error) {
-	d := &Depacketizer{cfg: cfg}
+	// A session can be joined in the middle of an element.
+	d := &Depacketizer{cfg: cfg, afterLoss: true}
 	if cfg.MuxConfigPresent {
 		// RFC 3016 permits an SDP config= (a StreamMuxConfig) alongside
 		// cpresent=1 as an initial in-band StreamMuxConfig. Seed the retained
@@ -182,8 +190,10 @@ func (d *Depacketizer) setConfig(smc streamMuxConfig, config []byte) {
 
 // AudioSpecificConfig returns the AAC AudioSpecificConfig extracted from the
 // StreamMuxConfig (out-of-band at New, from an in-band config= seed at New, or
-// from the first in-band packet), or nil before any config has been seen. The
-// returned slice is owned by the Depacketizer; copy to retain across calls.
+// from the first in-band packet), or nil before any config has been seen. It can
+// come from an element that is not complete yet, so it belongs to a unit only after
+// Depacketize has returned one. The returned slice is owned by the Depacketizer; copy
+// to retain across calls.
 func (d *Depacketizer) AudioSpecificConfig() []byte {
 	if !d.haveSMC {
 		return nil
@@ -191,12 +201,14 @@ func (d *Depacketizer) AudioSpecificConfig() []byte {
 	return d.asc
 }
 
-// Reset discards any retained in-band StreamMuxConfig learned from the stream,
-// so a following packet must re-carry the config. The caller invokes it on an
-// SSRC change. It does not clear an out-of-band config supplied at New, and it
-// re-establishes an in-band config= seed (see applySeed) so a stream that only
-// ever sends useSameStreamMux=1 keeps decoding across SSRC changes.
+// Reset discards the packets of an incomplete element, like DropPartial, and any
+// retained in-band StreamMuxConfig learned from the stream, so a following packet
+// must re-carry the config. The caller invokes it on an SSRC change. It does not
+// clear an out-of-band config supplied at New, and it re-establishes an in-band
+// config= seed (see applySeed) so a stream that only ever sends useSameStreamMux=1
+// keeps decoding across SSRC changes.
 func (d *Depacketizer) Reset() {
+	d.DropPartial()
 	if !d.cfg.MuxConfigPresent {
 		return
 	}
@@ -215,4 +227,12 @@ func (d *Depacketizer) Reset() {
 	// useSameStreamMux=1 keeps decoding after an SSRC change. Without a seed
 	// this is a no-op and the next packet must re-carry the config as before.
 	d.applySeed()
+}
+
+// DropPartial discards the packets of an incomplete element but keeps the
+// StreamMuxConfig. The caller invokes it ahead of every packet that does not directly
+// follow the one before it: packets are missing, this one is repeated or late, or the
+// sequence numbers start over. See Depacketize for how the next payload is read.
+func (d *Depacketizer) DropPartial() {
+	d.frag, d.afterLoss = d.frag[:0], true
 }

@@ -28,6 +28,20 @@ func wantAUs(t *testing.T, aus []AU, want ...AU) {
 	}
 }
 
+// newV3 returns an out-of-band Depacketizer for the v3 config that has seen the end of an
+// element, so it knows that a payload begins with one.
+func newV3(t *testing.T) *Depacketizer {
+	t.Helper()
+	d, err := New(Config{StreamMuxConfig: v3})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := d.Depacketize(v3Payload, true, 0); err != nil {
+		t.Fatalf("Depacketize: %v", err)
+	}
+	return d
+}
+
 func TestOutOfBandTwoElements(t *testing.T) {
 	t.Parallel()
 	d, err := New(Config{MuxConfigPresent: false, StreamMuxConfig: v3})
@@ -77,10 +91,7 @@ func TestOutOfBandTrailingPaddingDropped(t *testing.T) {
 
 func TestOutOfBandZeroLengthElementIsParsedNotPadding(t *testing.T) {
 	t.Parallel()
-	d, err := New(Config{MuxConfigPresent: false, StreamMuxConfig: v3})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	d := newV3(t)
 	// A second element whose first subframe is zero-length but whose remainder is
 	// not all-zero must be parsed, locking the padding discriminator's boundary:
 	// subframe0 len 0 (empty AU), subframe1 len 2 (AA BB).
@@ -94,10 +105,7 @@ func TestOutOfBandZeroLengthElementIsParsedNotPadding(t *testing.T) {
 
 func TestOutOfBandTrailingMalformedDeliversLeading(t *testing.T) {
 	t.Parallel()
-	d, err := New(Config{MuxConfigPresent: false, StreamMuxConfig: v3})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	d := newV3(t)
 	// A second element declaring a 5-byte first subframe with only 2 bytes present
 	// overflows; the complete leading element is still delivered (nil error).
 	payload := append(bytes.Clone(v3Payload), 0x05, 0x11, 0x22)
@@ -108,38 +116,47 @@ func TestOutOfBandTrailingMalformedDeliversLeading(t *testing.T) {
 	wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55))
 }
 
-func TestOutOfBandElementCap(t *testing.T) {
+func TestElementCap(t *testing.T) {
 	t.Parallel()
 	// v3 has numSubFrames 1, so each minimal element {0x01,0xAA, 0x01,0xBB} yields
 	// two access units. Both cases return nil error: at the cap every element is
 	// delivered; over the cap the leading MaxMuxElements are delivered and the rest
 	// dropped (the consumer treats a non-nil error as no usable access units, so
 	// the cap must not use one).
-	cases := []struct {
-		name     string
-		elements int
-		wantAUs  int
-	}{
-		{"exactly at cap", MaxMuxElements, MaxMuxElements * 2},
-		{"over cap drops the excess", MaxMuxElements + 1, MaxMuxElements * 2},
+	outOfBand := []byte{0x01, 0xAA, 0x01, 0xBB}
+	w := &bitWriter{}
+	w.write(1, 1) // useSameStreamMux
+	for _, b := range outOfBand {
+		w.write(uint64(b), 8)
 	}
-	for _, tc := range cases {
+	w.byteAlign()
+	for _, tc := range []struct {
+		name     string
+		inBand   bool
+		element  []byte
+		elements int
+	}{
+		{"exactly at cap", false, outOfBand, MaxMuxElements},
+		{"over cap drops the excess", false, outOfBand, MaxMuxElements + 1},
+		{"in-band, exactly at cap", true, w.bytes(), MaxMuxElements},
+		{"in-band, over cap drops the excess", true, w.bytes(), MaxMuxElements + 1},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			d, err := New(Config{MuxConfigPresent: false, StreamMuxConfig: v3})
+			d, err := New(Config{MuxConfigPresent: tc.inBand, StreamMuxConfig: v3})
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
-			payload := make([]byte, 0, 4*tc.elements)
-			for range tc.elements {
-				payload = append(payload, 0x01, 0xAA, 0x01, 0xBB)
+			// A first payload ends the stricter check that New begins with.
+			if _, err := d.Depacketize(tc.element, true, 0); err != nil {
+				t.Fatalf("Depacketize: %v", err)
 			}
-			aus, err := d.Depacketize(payload, true, 0)
+			aus, err := d.Depacketize(bytes.Repeat(tc.element, tc.elements), true, 0)
 			if err != nil {
 				t.Fatalf("Depacketize: want nil, got %v", err)
 			}
-			if len(aus) != tc.wantAUs {
-				t.Fatalf("AU count = %d, want %d", len(aus), tc.wantAUs)
+			if len(aus) != MaxMuxElements*2 {
+				t.Fatalf("AU count = %d, want %d", len(aus), MaxMuxElements*2)
 			}
 		})
 	}

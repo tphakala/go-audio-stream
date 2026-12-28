@@ -234,8 +234,7 @@ func TestInBandLATMWithSDPConfig(t *testing.T) {
 }
 
 // TestInBandConfigSurvivesGapEndToEnd drives a real RTP sequence gap through
-// Client.process and asserts an in-band LATM track keeps decoding. LATM does not
-// fragment across packets, so a gap leaves no reassembly state; the gap path
+// Client.process and asserts an in-band LATM track keeps decoding: the gap path
 // calls resetDepacketizer(false), which must NOT drop the retained
 // StreamMuxConfig. The direct-call regression exercises resetDepacketizer(false)
 // on the track; this exercises the whole reader -> process -> deliver path,

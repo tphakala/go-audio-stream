@@ -232,9 +232,10 @@ func (d *Depacketizer) continueFragment(data []byte, fragOffset, rtpTime uint32)
 	return d.frames, nil
 }
 
-// Reset discards any partial fragment reassembly state. The caller invokes it on
-// an RTP sequence discontinuity (SeqGap > 0) and on an SSRC change, so a lost
-// fragment cannot be spliced onto the next frame.
+// Reset discards any partial fragment reassembly state. The caller invokes it ahead
+// of every packet that does not directly follow the one before it (after a loss, or
+// when it is repeated or late), and on an SSRC change, so such a fragment cannot be
+// spliced onto the wrong frame.
 func (d *Depacketizer) Reset() {
 	d.fragActive = false
 	d.frag = d.frag[:0]

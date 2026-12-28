@@ -125,15 +125,15 @@ func TestDescribeLATMInBandASCUnknownAtDescribe(t *testing.T) {
 }
 
 // latmOutOfBandMalformedSDP declares an out-of-band MP4A-LATM track (cpresent=0)
-// whose config= is valid hex but an unsupported StreamMuxConfig: 400050 has
-// audioObjectType 5, which latm.New rejects. It exercises resolveLATMASC's error
+// whose config= is valid hex but an unsupported StreamMuxConfig: 40017620 has
+// audioObjectType 23 (AAC-LD), which latm.New rejects. It exercises resolveLATMASC's error
 // branch.
 const latmOutOfBandMalformedSDP = "v=0\r\n" +
 	"o=- 0 0 IN IP4 127.0.0.1\r\n" +
 	"s=Stream\r\n" +
 	"m=audio 0 RTP/AVP 96\r\n" +
 	"a=rtpmap:96 MP4A-LATM/44100/2\r\n" +
-	"a=fmtp:96 cpresent=0;object=2;config=400050\r\n" +
+	"a=fmtp:96 cpresent=0;object=2;config=40017620\r\n" +
 	"a=control:audio\r\n"
 
 // TestDescribeLATMOutOfBandMalformedConfigASCNil covers resolveLATMASC's error

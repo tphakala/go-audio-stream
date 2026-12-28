@@ -145,7 +145,8 @@ func (c *Client) drainReleased(tr *track, released []rtp.Released, now time.Time
 // It reads RTCP datagrams and hands each to handleRTCP with a freshly stamped
 // receive time, which records the latest Sender Report and the sender-clock
 // mapping into the track's reception state. The RTP receive goroutine writes that
-// state too, so both do it under rrMu.
+// state too, so both do it under rrMu. The reports of a discard track are drained
+// and dropped, exactly as the TCP discard path leaves them.
 //
 // RTCP is advisory, so this goroutine never funnels shutdown: a read error is
 // almost always the socket closing at teardown, and a transient RTCP hiccup
@@ -172,66 +173,56 @@ func (c *Client) runRTCPReceiver(tr *track, m *mediaSockets) {
 			tr.sourceFiltered.Add(1)
 			continue
 		}
-		c.handleRTCP(tr, buf[:n], time.Now())
+		if !tr.discard {
+			c.handleRTCP(tr, buf[:n], time.Now())
+		}
 	}
 }
 
-// runDiscardReceiver drains one socket of a discard track, counting and
-// dropping without depacketizing. On the RTP socket (isRTCP false) it counts
-// wireBytes for every datagram and, applying handleInterleaved's discard shape
-// check (a full RTP header and version 2), counts a packet, so discard-track
-// counts stay consistent between TCP and UDP; the media-liveness stamps advance
-// too, matching the TCP discard branch. On the RTCP socket (isRTCP true) it
-// drains and attributes nothing, matching the TCP discard path. Play starts two
-// per discard track, one per socket, so a socket close unblocks each. It stops
-// once shutdown arms the immediate deadline. The RTP socket (isRTCP false) arms
-// the ReadIdle watchdog and funnels a read error through classifyMediaReadErr,
-// matching runRTPReceiver, so a session of only discard tracks still detects a
-// dead peer and a genuine socket error is not swallowed; the RTCP socket
-// (isRTCP true) is advisory, so it neither arms the watchdog nor funnels: a read
-// error just ends the goroutine.
+// runDiscardReceiver drains the RTP socket of a discard track, counting and
+// dropping without depacketizing. It counts wireBytes for every datagram and,
+// applying handleInterleaved's discard shape check (a full RTP header and version
+// 2), counts a packet, so discard-track counts stay consistent between TCP and UDP;
+// the media-liveness stamps advance too, matching the TCP discard branch. It stops
+// once shutdown arms the immediate deadline. A read error goes through
+// classifyMediaReadErr, matching runRTPReceiver, so a genuine socket error is not
+// swallowed.
 //
-// peerIP is the negotiated media source for this socket (m.rtpPeer.IP or
-// m.rtcpPeer.IP). A datagram from any other host is dropped before accounting,
-// so an off-path attacker cannot inflate even a discard track's counters.
-func (c *Client) runDiscardReceiver(tr *track, conn *net.UDPConn, peerIP net.IP, isRTCP bool) {
+// watched arms the ReadIdle watchdog. Play sets it for a session of only discard
+// tracks, which has nothing else to detect a dead peer; next to a delivered track, a
+// quiet discarded one must not end the session.
+//
+// A datagram from any other host than the negotiated media source is dropped before
+// accounting, so an off-path attacker cannot inflate even a discard track's counters.
+func (c *Client) runDiscardReceiver(tr *track, m *mediaSockets, watched bool) {
 	defer c.udpWG.Done()
 	defer c.recoverReceiver()
 
 	buf := make([]byte, maxDatagramSize)
-	var wait *idle.Clock // nil on the RTCP socket, which is not watched
-	if !isRTCP {
+	var wait *idle.Clock // nil when not watched
+	if watched {
 		wait = new(idle.Clock)
 		wait.Start()
 	}
 	for {
-		if !c.armMediaReadDeadline(conn, wait) {
+		if !c.armMediaReadDeadline(m.rtpConn, wait) {
 			return // shutdown has begun.
 		}
-		n, addr, err := conn.ReadFromUDP(buf)
+		n, addr, err := m.rtpConn.ReadFromUDP(buf)
 		if err != nil {
-			if !isRTCP {
-				// The RTP socket mirrors runRTPReceiver: a watchdog timeout while
-				// playing funnels ErrReadTimeout and any other non-shutdown error
-				// funnels ErrConnectionClosed. RTCP is advisory, so it returns
-				// silently.
-				c.classifyMediaReadErr(err)
-			}
+			c.classifyMediaReadErr(err)
 			return
 		}
-		if !fromPeer(addr, peerIP) {
+		if !fromPeer(addr, m.rtpPeer.IP) {
 			// Not from the negotiated peer; drop before wire or packet accounting,
 			// counting it as filtered so even a discard track's foreign drops are
 			// observable.
 			tr.sourceFiltered.Add(1)
 			continue
 		}
-		if isRTCP {
-			// A discard track's RTCP is not media, is attributed to nothing, and
-			// is not processed, exactly as the TCP discard path leaves it.
-			continue
+		if wait != nil {
+			wait.Waiting()
 		}
-		wait.Waiting()
 		tr.lastFrameUnixNano.Store(time.Now().UnixNano())
 		tr.wireBytes.Add(uint64(n))
 		// Shape-gated so a peer cannot inflate the packet count with garbage on
@@ -260,11 +251,10 @@ func fromPeer(addr *net.UDPAddr, peerIP net.IP) bool {
 // under deadlineMu so it can never race past a shutdown, mirroring the control
 // connection's armReadDeadline. It reports whether the caller should proceed
 // with the read: false once shutdown has begun, when it installs an immediate
-// deadline so a parked read returns at once. When wait is not nil (any RTP socket,
-// including a discard track's) and the session is playing with ReadIdle > 0, it
-// arms the read-idle watchdog ReadIdle after wait began; the RTCP sockets pass
-// nil, since RTCP is sparse and a watchdog there would fire on a healthy
-// stream.
+// deadline so a parked read returns at once. When wait is not nil and the session is
+// playing with ReadIdle > 0, it arms the read-idle watchdog ReadIdle after wait began.
+// A socket that is not watched passes nil: RTCP is sparse, and a discarded track is
+// not missed, so a watchdog there would fire on a healthy stream.
 //
 // The receiver restarts wait only for a datagram from the negotiated peer, so a
 // foreign one that it drops cannot hold a dead session open.

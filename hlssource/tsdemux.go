@@ -278,9 +278,7 @@ func (d *tsDemux) resetLoss(onAU onAUFunc) {
 // of the framer reset it drops the acquired PSI state, so a discontinuity's
 // independent timeline and mux are re-learned.
 func (d *tsDemux) resetDomain(onAU onAUFunc) {
-	d.resetContinuity(onAU)
-	d.patSec = nil
-	d.pmtSec = nil
+	d.resetLoss(onAU)
 	d.havePMT = false
 	d.haveAudio = false
 }
@@ -304,6 +302,9 @@ func (d *tsDemux) parsePAT(sec []byte) {
 		prog := uint16(body[i])<<8 | uint16(body[i+1])
 		pid := uint16(body[i+2]&0x1F)<<8 | uint16(body[i+3])
 		if prog != 0 { // program 0 is the network PID, not a program map
+			if pid != d.pmtPID {
+				d.pmtSec = d.pmtSec[:0] // a half-read PMT does not go on under the new PID
+			}
 			d.pmtPID = pid
 			d.havePMT = true
 			return

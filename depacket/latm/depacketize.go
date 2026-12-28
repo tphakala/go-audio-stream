@@ -1,6 +1,9 @@
 package latm
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // readMuxSlot reads one PayloadLengthInfo / PayloadMux pair starting at
 // payload[offset]: MuxSlotLengthBytes as a byte sum (each 0xFF byte adds
@@ -40,19 +43,33 @@ func (d *Depacketizer) checkSubFrames() error {
 	return nil
 }
 
-// Depacketize processes one RTP payload and returns the access units it carries,
-// in order. A payload holds one AudioMuxElement in the common case (one access
-// unit for the single-subframe case, numSubFrames+1 for a multi-subframe one), but
-// RFC 3016 permits more than one AudioMuxElement per payload, and every element is
-// now consumed rather than the first alone with the rest silently dropped. The
-// access units follow each other without a break, across elements too. A wholly
-// zero trailing remainder is treated as byte-alignment or RTP padding and dropped.
-// A malformed leading (first) element returns a sentinel error with no access
-// units; a malformed trailing element delivers the complete leading elements and
-// stops. More than MaxMuxElements elements delivers the leading MaxMuxElements and
-// drops the rest (a bound against a crafted payload; legitimate traffic never
-// packs that many). Any error is a sentinel and never a panic, and a non-nil error
-// always means no access units were produced.
+// Depacketize processes one RTP payload and returns the access units it completes, in
+// order. A payload holds one AudioMuxElement in the common case (one access unit for the
+// single-subframe case, numSubFrames+1 for a multi-subframe one), but every element of a
+// payload is consumed. The access units follow each other without a break, across elements
+// too. A wholly zero trailing remainder is treated as byte-alignment or RTP padding and
+// dropped.
+//
+// An element can be split over several packets, which share one rtpTime, and marker is set
+// on the last of them (RFC 6416 sections 6.2 and 6.3). A payload without the marker that
+// would fail is therefore held, and Depacketize returns (nil, nil) until the marker, where
+// an error in the element shows. Whole elements are returned at once also without the
+// marker, so a sender that never sets it is served as long as it does not split. What is
+// held is dropped when rtpTime changes. That is an error only if the new payload has to be
+// held too, so a sender whose payloads all fail does not fail in silence. It is always one
+// when an element would exceed MaxMuxSlotBytes, which drops it as well.
+//
+// A malformed leading (first) element returns a sentinel error with no access units; a
+// malformed trailing element delivers the complete leading elements and stops. More than
+// MaxMuxElements elements delivers the leading MaxMuxElements and drops the rest (a bound
+// against a crafted payload; legitimate traffic never packs that many). Neither holds for
+// the first element after New, Reset, DropPartial or an element that was too large, once a
+// config is known: the payload can then be the end of a split element whose beginning is
+// missing, and nothing in it says so.
+// So it counts only if whole elements use it up and none of their access units is empty.
+// Roughly 1 in 100 such ends still does by chance, and the packets behind it are then read as
+// new elements. Any error is a sentinel and never a panic, and a non-nil error always means
+// no access units were produced.
 //
 // A limitation of consuming several elements in one call: an inline config change
 // mid-payload (a second in-band element with useSameStreamMux==0 carrying a
@@ -61,18 +78,79 @@ func (d *Depacketizer) checkSubFrames() error {
 // returns sees only the last element's config. A config change mid-RTP-packet is
 // pathological and this keeps the callback contract simple.
 //
-// marker and rtpTime are accepted for signature parity with the AAC depacketizer;
-// LATM does not fragment across packets, so they are unused by the transform (the
-// caller owns the clock).
-//
 // This package covers both out-of-band (Config.MuxConfigPresent == false,
 // payload starts directly at PayloadLengthInfo, byte-aligned) and in-band
 // (Config.MuxConfigPresent == true, payload starts at useSameStreamMux, not
 // byte-aligned).
 func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) ([]AU, error) {
-	_ = marker  // LATM does not fragment across packets; unused by the transform.
-	_ = rtpTime // the caller owns the clock.
+	if len(payload) == 0 && !marker {
+		return nil, ErrTruncated
+	}
+	unfinished := len(d.frag) > 0 && rtpTime != d.fragTime
+	if unfinished {
+		// The rest of the element never came. This packet begins a new one.
+		d.frag, d.afterLoss = d.frag[:0], false
+	}
+	if len(d.frag) > 0 {
+		if err := d.hold(payload); err != nil || !marker {
+			return nil, err
+		}
+		payload, d.frag = d.frag, d.frag[:0]
+	}
+	aus, err := d.elements(payload)
+	if err == nil || marker {
+		d.afterLoss = false
+		return aus, err
+	}
+	// The rest of the element follows, up to the marker. Whatever the error is, that rest
+	// must not be read as new elements.
+	d.fragTime = rtpTime
+	if herr := d.hold(payload); herr != nil {
+		return nil, herr
+	}
+	if unfinished {
+		return nil, err // the second one in a row without an end
+	}
+	return nil, nil
+}
 
+// hold keeps payload behind the packets of its element that came before. An element that is
+// too large is dropped, and what follows is read as after a loss, because it can be the rest.
+func (d *Depacketizer) hold(payload []byte) error {
+	if len(d.frag)+len(payload) > MaxMuxSlotBytes {
+		d.DropPartial()
+		return ErrPayloadOverflow
+	}
+	d.frag = append(d.frag, payload...)
+	return nil
+}
+
+// elements returns the access units of the elements in payload, under the rules of
+// Depacketize for a malformed one.
+func (d *Depacketizer) elements(payload []byte) ([]AU, error) {
+	if d.afterLoss && d.haveSMC {
+		// On a copy, so that the end of an element cannot leave a false config behind.
+		// Without a config there is none to protect, and the one in this payload may be the
+		// only one the sender ever sends.
+		try := Depacketizer{cfg: d.cfg, smc: d.smc, haveSMC: true}
+		aus, err := try.parse(payload)
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(aus, func(au AU) bool { return len(au.Data) == 0 }) {
+			return nil, ErrTruncated
+		}
+	}
+	aus, err := d.parse(payload)
+	if len(aus) > 0 {
+		return aus, nil // better for a real-time stream than dropping what is whole
+	}
+	return nil, err
+}
+
+// parse returns the access units of the whole elements payload begins with, and why it
+// stopped if that was not at the end of payload.
+func (d *Depacketizer) parse(payload []byte) ([]AU, error) {
 	if d.cfg.MuxConfigPresent {
 		return d.depacketizeInBand(payload)
 	}
@@ -94,25 +172,13 @@ func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) 
 	offset := 0
 	for elem := 0; ; elem++ {
 		if elem >= MaxMuxElements {
-			// The leading elements are valid audio; deliver them and stop rather
-			// than dropping the whole packet or looping unbounded on a crafted one.
-			// Return nil, not an error: the consumer treats a non-nil error as "no
-			// usable access units", and the trailing-malformed path already returns
-			// nil for the same deliver-leading reason, so the cap matches it.
-			return d.aus, nil
+			return d.aus, ErrUnsupportedMux // do not loop unbounded on a crafted payload
 		}
 		auMark := len(d.aus)
 		for range d.smc.numSubFrames + 1 {
 			data, next, rerr := readMuxSlot(payload, offset)
 			if rerr != nil {
-				if elem == 0 {
-					return nil, rerr
-				}
-				// A malformed trailing element: roll back its partial access units
-				// and deliver the complete leading elements (better for a real-time
-				// stream than dropping everything already parsed).
-				d.aus = d.aus[:auMark]
-				return d.aus, nil
+				return d.aus[:auMark], rerr
 			}
 			offset = next
 			d.aus = append(d.aus, AU{Data: data, Samples: d.samples, SampleRate: d.sampleRate})
@@ -153,7 +219,7 @@ func allZero(b []byte) bool {
 // of d.inBandData: the bytes are not aligned to the input's byte boundaries
 // and cannot alias it directly, and every AU returned from one call must
 // stay simultaneously valid, so each subframe is appended onto the shared
-// buffer rather than overwriting the previous one.
+// buffer rather than overwriting the previous one. It returns what parse returns.
 func (d *Depacketizer) depacketizeInBand(payload []byte) ([]AU, error) {
 	br := &bitReader{buf: payload}
 
@@ -165,21 +231,11 @@ func (d *Depacketizer) depacketizeInBand(payload []byte) ([]AU, error) {
 	d.inBandData = d.inBandData[:0]
 	for elem := 0; ; elem++ {
 		if elem >= MaxMuxElements {
-			// Deliver the leading elements and stop; nil error for the same reason
-			// as the out-of-band cap and the trailing-malformed path (the consumer
-			// treats err != nil as no usable access units).
-			return d.aus, nil
+			return d.aus, ErrUnsupportedMux
 		}
 		auMark := len(d.aus)
 		if err := d.depacketizeInBandElement(br); err != nil {
-			if elem == 0 {
-				return nil, err
-			}
-			// A malformed trailing element: roll back its partial access units
-			// (d.inBandData scratch need not shrink; it is reset next call and the
-			// abandoned bytes are unreferenced) and deliver the leading elements.
-			d.aus = d.aus[:auMark]
-			return d.aus, nil
+			return d.aus[:auMark], err
 		}
 
 		if br.pos >= len(payload)*8 {

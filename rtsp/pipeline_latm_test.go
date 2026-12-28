@@ -2,6 +2,8 @@ package rtsp
 
 import (
 	"bytes"
+	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -300,6 +302,28 @@ func TestDeliverLATMOnCodecUpdateFiresBeforeFirstFrame(t *testing.T) {
 	}
 }
 
+// A config that arrives with the first part of a split element is reported with the unit
+// that uses it, and not at all when the rest of the element never comes.
+func TestDeliverLATMOnCodecUpdateSplitElement(t *testing.T) {
+	t.Parallel()
+	tr := newInBandLATMTrack(t)
+	var rec codecUpdateRecording
+	send := func(payload []byte, marker bool, ts uint32) {
+		tr.deliverLATM(rtp.Packet{Header: rtp.Header{Timestamp: ts, Marker: marker}, Payload: payload},
+			rtp.Update{Timestamp: uint64(ts)}, time.Unix(1, 0), rec.onFrame, rec.onCodecUpdate)
+	}
+	send(latmV4[:7], false, 0)
+	if len(rec.events) != 0 {
+		t.Fatalf("events = %v ahead of the unit, want none", rec.events)
+	}
+	tr.resetDepacketizer(false) // the second part is lost
+	send(latmV4[:7], false, 1024)
+	send(latmV4[7:], true, 1024)
+	if want := []string{latmEventUpdate, latmEventFrame}; !slices.Equal(rec.events, want) {
+		t.Errorf("events = %v, want %v", rec.events, want)
+	}
+}
+
 // TestDeliverLATMOnCodecUpdateCarriesTrackID locks in that deliverLATM stamps
 // the resolved update with the track's own id. The other LATM tests build
 // id-0 tracks, so a TrackID accidentally wired to a constant would pass them
@@ -476,8 +500,7 @@ func TestResetDepacketizerLATMOutOfBandNeverRefires(t *testing.T) {
 
 // TestResetDepacketizerInBandConfigSurvivesGap is the regression test for the
 // gap-vs-SSRC bug: a sequence gap must NOT drop an in-band LATM track's retained
-// StreamMuxConfig. LATM does not fragment across packets, so a gap leaves no
-// reassembly state to corrupt; a sender that transmits the config once
+// StreamMuxConfig, only a half-received element. A sender that transmits the config once
 // (useSameStreamMux 0, V4) and thereafter reuses it (useSameStreamMux 1, V5)
 // must keep decoding after a lost packet. Before the fix resetDepacketizer reset
 // the LATM depacketizer on every gap, so the V5 packet went permanently
@@ -540,10 +563,8 @@ func TestResetDepacketizerInBandConfigClearedOnSSRCChange(t *testing.T) {
 	}
 }
 
-// TestDeliverLATMSeqGapCarriesAfterMalformed is the LATM half of issue #103.
-// LATM never buffers a fragment across packets (see resetDepacketizer's comment
-// and depacket/latm), so the only path that completes no AU is the malformed
-// one: a loss on a malformed packet must retain its gap and drain it onto the
+// TestDeliverLATMSeqGapCarriesAfterMalformed is the LATM half of issue #103: a loss
+// on a malformed packet must retain its gap and drain it onto the
 // next good frame instead of vanishing. A plain gap in between must not wipe it.
 func TestDeliverLATMSeqGapCarriesAfterMalformed(t *testing.T) {
 	t.Parallel()
@@ -724,5 +745,126 @@ func TestResetDepacketizerInBandSeedSurvivesSSRCChange(t *testing.T) {
 		if e == latmEventUpdate {
 			t.Fatalf("OnCodecUpdate fired for a seeded in-band track across an SSRC reset: events = %v", rec.events)
 		}
+	}
+}
+
+// An access unit split over two packets keeps its place in the stream: it carries the loss
+// from ahead of its first packet and the timestamp both share. When the first packet is
+// lost, the second counts as malformed and the time of the unit as missing.
+func TestLATMSplitElement(t *testing.T) {
+	t.Parallel()
+	const ticks, au = 1024, 21333333 * time.Nanosecond // at 48 kHz
+	tr := trackFromMedia(t, latmMedia("48000/2", "400023203fc0"))
+	var got []audiostream.Frame
+	c := &Client{cfg: Config{OnFrame: func(f audiostream.Frame) { got = append(got, copyFrame(&f)) }}}
+	want := bytes.Repeat([]byte{0xA5, 0x5A, 0xC3}, 500)
+	element := slices.Concat(bytes.Repeat([]byte{255}, 5), []byte{1500 - 5*255}, want)
+
+	// Every element is two packets. lose names the ones that do not arrive.
+	seq := uint16(0)
+	send := func(unit uint32, lose ...int) {
+		got = got[:0]
+		for i, payload := range [][]byte{element[:1000], element[1000:]} {
+			seq++
+			if !slices.Contains(lose, i) {
+				c.process(tr, rtp.Packet{
+					Header:  rtp.Header{Version: 2, Marker: i == 1, PayloadType: 97, SequenceNumber: seq, Timestamp: unit * ticks, SSRC: 1},
+					Payload: payload,
+				}, time.Unix(1, 0))
+			}
+		}
+	}
+	unit := uint32(0)
+	for ; unit < 60; unit++ { // more than the second after which the gaps are measured
+		send(unit)
+		if len(got) != 1 || !bytes.Equal(got[0].Data, want) {
+			t.Fatalf("unit %d: delivered %d frames, want the unit whole", unit, len(got))
+		}
+	}
+	for _, lose := range []int{0, 1} {
+		send(unit, lose)
+		if len(got) != 0 {
+			t.Fatalf("packet %d lost: delivered %d frames, want 0", lose, len(got))
+		}
+		send(unit + 1)
+		if len(got) != 1 || !bytes.Equal(got[0].Data, want) {
+			t.Fatalf("after packet %d was lost: delivered %d frames, want the unit whole", lose, len(got))
+		}
+		f := got[0]
+		if f.SeqGap != 1 || f.MediaGap.Round(time.Microsecond) != au.Round(time.Microsecond) || f.PTS != tr.ptsOf(uint64(unit+1)*ticks) {
+			t.Errorf("after packet %d was lost: SeqGap = %d, MediaGap = %v, PTS = %v, want 1, %v, %v", lose, f.SeqGap, f.MediaGap, f.PTS, au, tr.ptsOf(uint64(unit+1)*ticks))
+		}
+		unit += 2
+	}
+	if n := tr.malformed.Load(); n != 1 {
+		t.Errorf("malformed = %d, want 1, for the packet whose first half was lost", n)
+	}
+}
+
+// Over TCP a repeated or late packet gets as far as the depacketizer. It is not the
+// next part of a unit split over two packets, so nothing false is put together with it.
+func TestSplitUnitRepeatedPacket(t *testing.T) {
+	t.Parallel()
+	unit := func(n int) []byte {
+		b := make([]byte, 1500)
+		_, _ = rand.NewChaCha8([32]byte{byte(n)}).Read(b)
+		return b
+	}
+	element := func(n int) []byte {
+		return slices.Concat(bytes.Repeat([]byte{255}, 5), []byte{1500 - 5*255}, unit(n))
+	}
+	flacTrack := func() *track {
+		tr := newFLACTrack()
+		tr.sdpPayloadType = 97
+		return tr
+	}
+	latmTrack := func() *track { return trackFromMedia(t, latmMedia("48000/2", "400023203fc0")) }
+	inOrder := func(n int) uint16 { return uint16(n) }
+	for _, tc := range []struct {
+		name      string
+		track     *track
+		packet    func(int) []byte
+		seq       func(int) uint16
+		order     []int // of arrival; unit n is in the packets 2n and 2n+1
+		want      []int // the units delivered
+		malformed uint64
+	}{
+		{"FLAC, first one repeated", flacTrack(), unit, inOrder, []int{0, 0, 1, 2, 3}, []int{0, 1}, 0},
+		{"first one repeated", latmTrack(), element, inOrder, []int{0, 0, 1, 2, 3}, []int{0, 1}, 0},
+		{"last one repeated", latmTrack(), element, inOrder, []int{0, 1, 1, 2, 3}, []int{0, 1}, 1},
+		{"late behind its own unit", latmTrack(), element, inOrder, []int{0, 1, 3, 2, 4, 5}, []int{0, 2}, 1},
+		{"late within the next unit", latmTrack(), element, inOrder, []int{0, 2, 1, 3, 4, 5}, []int{2}, 2},
+		{"sequence numbers start over a little behind", latmTrack(), element,
+			func(n int) uint16 {
+				if n >= 4 {
+					return uint16(n)
+				}
+				return uint16(n) + 50
+			}, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, []int{0, 1, 2, 3, 4}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var got, want [][]byte
+			c := &Client{cfg: Config{OnFrame: func(f audiostream.Frame) { got = append(got, bytes.Clone(f.Data)) }}}
+			for _, n := range tc.order {
+				half := tc.packet(n / 2)[:1000]
+				if n%2 == 1 {
+					half = tc.packet(n / 2)[1000:]
+				}
+				c.process(tc.track, rtp.Packet{
+					Header:  rtp.Header{Version: 2, Marker: n%2 == 1, PayloadType: 97, SequenceNumber: tc.seq(n), Timestamp: uint32(n/2) * 1024, SSRC: 1},
+					Payload: half,
+				}, time.Unix(1, 0))
+			}
+			for _, n := range tc.want {
+				want = append(want, unit(n))
+			}
+			if !slices.EqualFunc(got, want, bytes.Equal) {
+				t.Errorf("delivered %d frames, want the %d units that arrived whole", len(got), len(want))
+			}
+			if n := tc.track.malformed.Load(); n != tc.malformed {
+				t.Errorf("malformed = %d, want %d", n, tc.malformed)
+			}
+		})
 	}
 }

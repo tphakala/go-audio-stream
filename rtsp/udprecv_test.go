@@ -129,14 +129,11 @@ func (h *recvHarness) start() {
 	go h.c.runRTPReceiver(h.tr, h.m)
 }
 
-// startDiscardRTP records the goroutine baseline and launches the discard
-// receiver on the RTP socket (isRTCP false), the way Play does for a discard
-// track. The sender h.send dials the RTP socket, so h.sendRTP feeds this
-// receiver.
-func (h *recvHarness) startDiscardRTP() {
+// startTracks launches the receivers of every track, the way Play does.
+func (h *recvHarness) startTracks() {
 	h.baseline = runtime.NumGoroutine()
-	h.c.udpWG.Add(1)
-	go h.c.runDiscardReceiver(h.tr, h.m.rtpConn, h.m.rtpPeer.IP, false)
+	h.c.udpWG.Add(2 * len(h.c.tracks))
+	h.c.startUDPReceivers(h.c.tracks)
 }
 
 // startRTCP records the goroutine baseline and launches the RTCP receiver, the
@@ -525,12 +522,8 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 			const readIdle = 400 * time.Millisecond
 			h := newRecvHarness(t, harnessOpts{readIdle: readIdle, playing: true})
 			start := time.Now()
-			if tc.discard {
-				h.tr.discard = true
-				h.startDiscardRTP()
-			} else {
-				h.start()
-			}
+			h.tr.discard = tc.discard
+			h.startTracks()
 
 			// Traffic for two and a half windows, each datagram restarting the wait. A
 			// twentieth of the window between them leaves a loaded machine room to
@@ -605,7 +598,7 @@ func TestUDPRecvSourceAddressFilter(t *testing.T) {
 func TestUDPDiscardReceiverSourceAddressFilterCounts(t *testing.T) {
 	h := newRecvHarness(t, harnessOpts{peerIP: net.IPv4(192, 0, 2, 1)})
 	h.tr.discard = true
-	h.startDiscardRTP()
+	h.startTracks()
 
 	h.sendRTP(buildTestRTP(96, 1, 1, 0xABCDEF01, []byte{1, 2, 3, 4}))
 	waitCounter(t, h.tr.sourceFiltered.Load, 1, "sourceFiltered")
@@ -630,16 +623,25 @@ func TestUDPRTCPReceiverSourceAddressFilterCounts(t *testing.T) {
 	h.stop()
 }
 
+// A Sender Report that arrives on the RTCP socket reaches the reception state of the
+// track.
+func TestUDPSenderReport(t *testing.T) {
+	const ssrc = 0xABCDEF01
+	h := newRecvHarness(t, harnessOpts{})
+	h.startRTCP()
+	h.sendRTCP(senderReportFrom(ssrc))
+	waitCounter(t, func() uint64 { return uint64(h.tr.reception().ssrc) }, ssrc, "SSRC of the report")
+	h.stop()
+}
+
 // A discard track's RTP receiver counts wireBytes for every datagram from the
 // peer but counts a packet only for a shape-valid one (a full RTP header and
 // version 2), matching the TCP discard branch. Nothing is depacketized, so no
 // frame is delivered.
 func TestUDPDiscardReceiverCountsWireAndShape(t *testing.T) {
 	h := newRecvHarness(t, harnessOpts{})
-	// The receiver ignores tr.discard, but set it so the track faithfully models
-	// a discard track over UDP.
 	h.tr.discard = true
-	h.startDiscardRTP()
+	h.startTracks()
 
 	// Shape-valid: version 2 and a full header, so it counts as a packet.
 	valid := buildTestRTP(96, 1, 1, 0xABCDEF01, []byte{1, 2, 3, 4})
@@ -669,20 +671,69 @@ func TestUDPDiscardReceiverCountsWireAndShape(t *testing.T) {
 	h.stop()
 }
 
-// A discard track's RTP socket arms the ReadIdle watchdog: with the session
-// playing and the peer gone silent, the receiver funnels ErrReadTimeout and
-// exits without leaking, instead of hanging forever as it did before the
-// watchdog was armed on the discard RTP path.
+// A session of discarded tracks only is watched like any other: with the peer silent, it
+// ends with ErrReadTimeout.
 func TestUDPDiscardReceiverRTPWatchdogTimeout(t *testing.T) {
 	h := newRecvHarness(t, harnessOpts{readIdle: 60 * time.Millisecond, playing: true})
 	h.tr.discard = true
-	h.startDiscardRTP()
+	h.startTracks()
 
-	// No datagrams: the read-idle deadline on the discard RTP socket must fire
-	// and funnel a timeout, exactly as the active RTP receiver does.
 	h.c.udpWG.Wait()
 	if err := h.c.termError(); !errors.Is(err, audiostream.ErrReadTimeout) {
 		t.Errorf("termErr = %v, want ErrReadTimeout", err)
 	}
 	h.cleanup()
+}
+
+// A delivered track that goes quiet ends the session, whatever another track receives. A
+// discarded one that goes quiet does not, as long as there is a delivered one.
+func TestUDPQuietTrack(t *testing.T) {
+	const readIdle = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name    string
+		discard bool
+	}{{"next to a discarded one", true}, {"next to a delivered one", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRecvHarness(t, harnessOpts{readIdle: readIdle, playing: true})
+			other := newRecvHarness(t, harnessOpts{})
+			other.tr.id, other.tr.discard = 1, tc.discard
+			h.c.tracks = append(h.c.tracks, other.tr)
+			h.c.media[1] = other.m
+			release := make(chan struct{})
+			h.c.cfg.OnFrame = func(f audiostream.Frame) {
+				if f.TrackID == 0 {
+					<-release
+				}
+			}
+			packet := buildTestRTP(96, 1, 1, 0xABCD, []byte{1})
+			if tc.discard {
+				h.sendRTP(packet)
+			}
+			h.startTracks()
+			if tc.discard {
+				// The time in the callback does not count as silence, also on a slow
+				// machine, so only the discarded track could end the session here.
+				time.Sleep(3 * readIdle)
+				if err := h.c.termError(); err != nil {
+					t.Errorf("termErr = %v while only the discarded track is quiet, want none", err)
+				}
+			}
+			close(release)
+
+			for deadline := time.Now().Add(10 * time.Second); h.c.termError() == nil; time.Sleep(readIdle / 20) {
+				if time.Now().After(deadline) {
+					h.stop()
+					t.Fatal("the session goes on although a delivered track is quiet")
+				}
+				_, _ = other.send.Write(packet) // fails once the session has ended
+			}
+			h.c.udpWG.Wait()
+			if err := h.c.termError(); !errors.Is(err, audiostream.ErrReadTimeout) {
+				t.Errorf("termErr = %v, want ErrReadTimeout", err)
+			}
+			h.cleanup()
+			_ = other.send.Close()
+			_ = other.remote.Close()
+		})
+	}
 }

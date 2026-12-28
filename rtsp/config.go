@@ -68,15 +68,16 @@ type Config struct {
 	Timeout time.Duration
 	// ReadIdle is the watchdog window: once playing, no interleaved frame on any
 	// channel within ReadIdle ends Wait with audiostream.ErrReadTimeout. Over UDP
-	// each track that was set up, a discarded one included, has a window of its
-	// own: no datagram from the negotiated peer on its RTP socket ends the
-	// session, whatever the other tracks and the RTCP sockets receive. Zero or
-	// negative disables it. Such a frame or datagram counts even if this client
-	// then drops it: the watchdog answers "is the peer still sending", not "is the
-	// audio still usable". Time spent inside a callback does not count as silence,
-	// and a step of the system clock does not matter. In TCP mode, where the media
-	// shares the control connection, the time spent answering a request from the
-	// server does not count either, but the request itself is no sign of life.
+	// each track that was set up has a window of its own: no datagram from the
+	// negotiated peer on its RTP socket ends the session, whatever the other tracks
+	// and the RTCP sockets receive. A track set up with SetupOptions.Discard has one
+	// only when every track is discarded. Zero or negative disables it. Such a frame
+	// or datagram counts even if this client then drops it: the watchdog answers "is
+	// the peer still sending", not "is the audio still usable". Time spent inside a
+	// callback does not count as silence, and a step of the system clock does not
+	// matter. In TCP mode, where the media shares the control connection, the time
+	// spent answering a request from the server does not count either, but the request
+	// itself is no sign of life.
 	ReadIdle time.Duration
 	// TLSConfig is used for rtsps. Nil means verified TLS with the URL host as
 	// the server name, unless InsecureTLS is set. A non-nil config is cloned;
@@ -122,8 +123,8 @@ type Config struct {
 	// MPEG4-GENERIC AAC, in-band LATM with a config= in the SDP). After an SSRC
 	// change, an in-band MP4A-LATM track whose SDP had no usable config=
 	// reports its config again even if it is unchanged. The config is compared
-	// once per RTP packet, so of several configs in one packet only the last can be
-	// reported, before all of the packet's frames.
+	// once per RTP packet that completes an access unit, so of several configs in
+	// one packet only the last can be reported, before all of the packet's frames.
 	//
 	// Ordering guarantee: for a given track, OnCodecUpdate fires BEFORE the
 	// OnFrame call for the first access unit decoded under the newly

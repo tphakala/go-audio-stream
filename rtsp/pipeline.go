@@ -117,12 +117,15 @@ type track struct {
 	// resetDepacketizer touch it, both on the delivery goroutine, so it needs
 	// no lock. See resetDepacketizer for what an SSRC change does to it.
 	latmASC []byte
+	// nextSeq is the sequence number that directly follows the last packet processed,
+	// whether or not that one was late. Reader-owned.
+	nextSeq uint16
 	// pendingGap is the count of lost RTP packets not yet reported through a
 	// Frame.SeqGap. Every delivery path folds up.Gap into it before
 	// depacketizing and drains it onto the next delivered frame (the FIRST
 	// access unit a packet completes, for AAC/LATM; the one frame, for the
 	// single-frame codecs). So a loss immediately before a packet that delivers
-	// no frame (a buffering AAC fragment, or a malformed packet in any codec)
+	// no frame (a buffering fragment, or a malformed packet in any codec)
 	// still surfaces on the next delivered frame instead of vanishing from the
 	// per-frame signal. TrackStats.SeqGaps was already correct; only
 	// Frame.SeqGap was wrong. Reader-owned: only the deliver* methods and
@@ -592,17 +595,19 @@ func (tr *track) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 // per access unit, exactly like deliverAAC: RTPTime is the packet timestamp for
 // every AU, PTS advances by the length of the AUs before it, and SeqGap is
 // drained (from tr.pendingGap) onto the first AU only. A malformed packet
-// counts as malformed and yields no frame, retaining the pending gap for the
-// next delivered frame. Unlike AAC, LATM never buffers a fragment across
-// packets, so the only path that completes no AU is the malformed one.
+// counts as malformed and yields no frame, and a packet of a split element ahead
+// of its last one yields none either; both retain the pending gap for the next
+// delivered frame. A split element that lost a packet normally counts as malformed
+// once, at its last packet. If that is the lost one nothing does: the loss is in
+// SeqGaps.
 //
 // Unlike the other codecs, it also carries the OnCodecUpdate integration
 // point: onCodecUpdate is called from HERE, between Depacketize and the AU
 // delivery loop below, which is what gives Config.OnCodecUpdate its ordering
 // guarantee (it precedes the OnFrame call for the first AU decoded under the
-// newly resolved config). The resolution runs on every packet, in-band or
-// out-of-band, but only fires the callback when the depacketizer's ASC is
-// now non-nil and differs from the tr.latmASC snapshot; configureLATM seeds
+// newly resolved config). The resolution runs on every packet that completes an
+// AU, in-band or out-of-band, but only fires the callback when the depacketizer's
+// ASC is now non-nil and differs from the tr.latmASC snapshot; configureLATM seeds
 // that snapshot from a config= in the SDP, so nothing fires while the
 // depacketizer stays on that config.
 // onCodecUpdate may be nil (deliver()'s generic dispatch passes nil, since it
@@ -615,6 +620,10 @@ func (tr *track) deliverLATM(pkt rtp.Packet, up rtp.Update, now time.Time,
 	if err != nil {
 		// The pending gap is retained for the next delivered frame.
 		tr.malformed.Add(1)
+		return
+	}
+	if len(aus) == 0 {
+		// A part of a split element. A config in it counts only once a unit uses it.
 		return
 	}
 
@@ -951,18 +960,16 @@ func (tr *track) ptsOf(ts uint64) time.Duration {
 }
 
 // resetDepacketizer clears codec reassembly state. Every codec that reassembles a
-// coded unit across packets (AAC, FLAC, MP3) has its reassembly state cleared on a
-// gap or a restart of the sequence numbers, and on an SSRC change (regardless of
-// onSSRCChange), so a lost fragment cannot corrupt the next access unit or frame:
-// each fragments a unit across packets, so a hole leaves partial state that must be
-// dropped.
-// LATM does not fragment across packets, so it carries no cross-packet fragment
-// state, only a retained StreamMuxConfig. That config must SURVIVE a gap and be
-// reset only on an SSRC change (onSSRCChange true), where a new source may use a
-// different config. Clearing it on a gap would silence an in-band sender that
-// transmits the config once and thereafter sets useSameStreamMux (RFC 3016
-// permits this): a single lost packet would leave every later packet
-// ErrNoConfig for the rest of the session.
+// coded unit across packets (AAC, FLAC, MP3, LATM) has its reassembly state cleared for a
+// packet that does not directly follow the one before it, and on an SSRC change
+// (regardless of onSSRCChange), so a lost, repeated or late fragment is not put together
+// with the wrong ones.
+// LATM also retains a StreamMuxConfig. That config must SURVIVE a gap, which therefore
+// calls DropPartial, and be reset only on an SSRC change (onSSRCChange true), where a new
+// source may use a different config. Clearing it on a gap would silence an in-band sender
+// that transmits the config once and thereafter sets useSameStreamMux (RFC 3016 permits
+// this): a single lost packet would leave every later packet ErrNoConfig for the rest of
+// the session.
 //
 // The nil checks are here and not in deliverAAC/deliverLATM, which
 // dereference tr.aac/tr.latm directly, because the two are asking different
@@ -1016,11 +1023,15 @@ func (tr *track) resetDepacketizer(onSSRCChange bool) {
 		// mid stream and the state re-converges on its own.
 		tr.g726.Reset()
 	}
-	if onSSRCChange && tr.latm != nil {
+	switch {
+	case tr.latm == nil:
+	case onSSRCChange:
 		tr.latm.Reset()
 		if tr.latm.AudioSpecificConfig() == nil {
 			tr.latmASC = nil
 		}
+	default:
+		tr.latm.DropPartial()
 	}
 }
 

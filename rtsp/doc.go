@@ -77,9 +77,11 @@
 // meantime is not reported later. It is always 0 for tracks delivered raw. Over
 // TCP a repeated packet, or one at most 100 late, is delivered too, with a
 // MediaGap of 0 and without counting its length, so a consumer that plays it is
-// ahead of the sender by that much. A sender that stalls and then sends the
-// backlog under one late timestamp is reported as a gap, although no media is
-// missing: when the backlog arrives, it looks exactly like one.
+// ahead of the sender by that much. Also over TCP, the parts of a unit split over
+// several packets are put together only when they arrive one directly after the
+// other. A sender that stalls and then sends the backlog under one late timestamp is
+// reported as a gap, although no media is missing: when the backlog arrives, it
+// looks exactly like one.
 //
 // Several details are deliberately coarse for now, and each says so where it is
 // implemented: Receiver Reports carry no jitter or fraction-lost estimate, and
