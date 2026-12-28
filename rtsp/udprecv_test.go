@@ -534,7 +534,7 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 				time.Sleep(readIdle / 2)
 				firstAt = h.tr.lastFrameUnixNano.Load()
 				sent := time.Now()
-				_, _ = h.send.Write(tc.datagram) // the Reorderer drops this one as late, where there is one
+				_, _ = h.send.Write(tc.datagram) // late for the Reorderer, if it gets there
 				h.c.udpWG.Wait()
 				lasted = time.Since(sent)
 				h.cleanup()
