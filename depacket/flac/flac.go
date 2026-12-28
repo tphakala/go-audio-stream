@@ -29,9 +29,9 @@ var (
 	// ErrFrameOverflow is returned when a fragmented frame's accumulated size
 	// would exceed MaxFrameSize. The partial reassembly is discarded.
 	ErrFrameOverflow = errors.New("flac: fragment reassembly overflow")
-	// ErrNoFrameStart is returned when a payload has to begin a frame, because none is
-	// being reassembled, but does not start with the frame sync code. It is the rest of
-	// a frame whose beginning is missing.
+	// ErrNoFrameStart is returned when what has to be the beginning of a frame does not
+	// start with the frame sync code. It is the rest of a frame whose beginning is
+	// missing.
 	ErrNoFrameStart = errors.New("flac: payload does not start with a frame")
 )
 
@@ -83,11 +83,12 @@ func New() *Depacketizer {
 //
 // An empty payload returns ErrEmptyPayload; a fragmented frame whose accumulated
 // size would exceed MaxFrameSize returns ErrFrameOverflow; a payload that has to
-// begin a frame but does not returns ErrNoFrameStart, and so does every later
-// fragment of that frame. On any error the partial reassembly is discarded so the
-// next packet starts clean. The library does not decode the FLAC bitstream: framing
-// is delimited by the marker bit and the shared timestamp, and a sequence gap
-// remains the caller's to guard by calling Reset on a discontinuity.
+// begin a frame but does not returns ErrNoFrameStart, and so do the later fragments
+// of that frame, apart from one in about 32768 that looks like the start of a frame
+// by chance. On any error the partial reassembly is discarded so the next packet
+// starts clean. The library does not decode the FLAC bitstream: framing is delimited
+// by the marker bit and the shared timestamp, and a sequence gap remains the
+// caller's to guard by calling Reset on a discontinuity.
 func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) ([]byte, error) {
 	if len(payload) == 0 {
 		if d.fragActive {
@@ -138,6 +139,12 @@ func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) 
 		return nil, ErrFrameOverflow
 	}
 	d.frag = append(d.frag, payload...)
+	if !beginsFrame(d.frag, marker) {
+		// The first fragment was a single byte, and this one does not go on with the
+		// second half of the sync code.
+		d.Reset()
+		return nil, ErrNoFrameStart
+	}
 	if !marker {
 		return nil, nil // still buffering.
 	}

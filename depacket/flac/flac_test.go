@@ -201,8 +201,24 @@ func TestPayloadWithoutFrameStart(t *testing.T) {
 	}
 }
 
-// Depacketize must never panic on arbitrary input and must never return a
-// non-sentinel error.
+// The first fragment can be a single byte, which holds half the sync code. The other half is
+// checked when it comes.
+func TestSyncCodeSplitAfterFirstByte(t *testing.T) {
+	d := New()
+	if got, err := d.Depacketize([]byte{0xFF}, false, ts); got != nil || err != nil {
+		t.Fatalf("first byte: got %x, %v, want nil, nil", got, err)
+	}
+	if got, err := d.Depacketize([]byte{0x12, 0x34}, true, ts); got != nil || !errors.Is(err, ErrNoFrameStart) {
+		t.Errorf("not the rest of a sync code: got %x, %v, want ErrNoFrameStart", got, err)
+	}
+	next := []byte{0xFF, 0xF8, 0x01}
+	if got, err := d.Depacketize(next, true, ts); err != nil || !bytes.Equal(got, next) {
+		t.Errorf("next frame: got %x, %v, want %x", got, err, next)
+	}
+}
+
+// Depacketize must never panic on arbitrary input, must never return a
+// non-sentinel error, and returns no frame that does not begin with the sync code.
 func FuzzDepacketize(f *testing.F) {
 	f.Add([]byte{0xFF, 0xF8, 0x01}, true, uint32(1))
 	f.Add([]byte{}, false, uint32(0))
@@ -213,7 +229,10 @@ func FuzzDepacketize(f *testing.F) {
 		// Feed the same payload a few times with alternating markers to exercise
 		// the reassembly state machine.
 		for i := range 4 {
-			_, err := d.Depacketize(payload, marker || i == 3, rtpTime)
+			frame, err := d.Depacketize(payload, marker || i == 3, rtpTime)
+			if len(frame) > 0 && (len(frame) < 2 || frame[0] != 0xFF || frame[1]&^1 != 0xF8) {
+				t.Fatalf("frame %x does not begin with the sync code", frame)
+			}
 			if err != nil && !errors.Is(err, ErrEmptyPayload) && !errors.Is(err, ErrFrameOverflow) && !errors.Is(err, ErrNoFrameStart) {
 				t.Fatalf("unexpected error value: %v", err)
 			}
