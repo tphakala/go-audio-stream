@@ -257,9 +257,9 @@ func (d *Depacketizer) depacketizeInBand(payload []byte) ([]AU, error) {
 // its access units to d.aus (backed by d.inBandData). It reads the leading
 // useSameStreamMux bit and, when 0, the inline StreamMuxConfig (retained);
 // useSameStreamMux==1 requires a previously retained config. It skips the other
-// data behind the last access unit and leaves br byte-aligned at the element's end. On any error it returns the sentinel and
-// leaves the partial appends for the caller to roll back; br is left wherever
-// the failure occurred.
+// data behind the last access unit and leaves br byte-aligned at the element's end.
+// On any error it returns the sentinel and leaves the partial appends for the caller
+// to roll back; br is left wherever the failure occurred.
 func (d *Depacketizer) depacketizeInBandElement(br *bitReader) error {
 	useSameStreamMux, ok := br.read(1)
 	if !ok {

@@ -510,8 +510,9 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 
 	// Everything the peer sends counts, whether or not it is usable audio. The session is
 	// left to end, and it must not do so sooner than ReadIdle after the last datagram. A
-	// machine that stalls can only make that later, or end the session ahead of a datagram,
-	// which says nothing. Then another session has to show it.
+	// machine that stalls can only make that later, or have the first datagram read behind
+	// the pause or a datagram not at all, which says nothing. Then another session has to
+	// show it.
 	for _, tc := range []struct {
 		name     string
 		datagram []byte
@@ -538,11 +539,11 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 				h.c.udpWG.Wait()
 				lasted = time.Since(sent)
 				h.cleanup()
-				if h.tr.wireBytes.Load() == 2*uint64(len(tc.datagram)) {
+				if firstAt != 0 && h.tr.wireBytes.Load() == 2*uint64(len(tc.datagram)) {
 					break
 				}
 				if attempt == 5 {
-					t.Fatal("no session of 5 counted both datagrams")
+					t.Fatal("no session of 5 counted both datagrams, the first one ahead of the pause")
 				}
 			}
 			if err := h.c.termError(); !errors.Is(err, audiostream.ErrReadTimeout) {
