@@ -146,9 +146,8 @@ func TestMediaGap(t *testing.T) {
 	}
 }
 
-// A FLAC frame rarely fits one packet. When the first fragment is lost, the rest of
-// the frame is delivered without a header. That must not stop measuring, and the
-// span of the damaged frame counts as missing before the next one.
+// A FLAC frame rarely fits one packet. When the first fragment is lost, the rest of the
+// frame is malformed, and the next frame reports the loss and the span of the whole frame.
 func TestMediaGapFragmentedFLAC(t *testing.T) {
 	t.Parallel()
 	const frameTicks, fragments = 4096, 3
@@ -161,8 +160,7 @@ func TestMediaGapFragmentedFLAC(t *testing.T) {
 	if err := c.resolveFormat(); err != nil {
 		t.Fatalf("resolveFormat: %v", err)
 	}
-	frame := func(i int, lost ...int) time.Duration {
-		t.Helper()
+	send := func(i int, lost ...int) {
 		got = got[:0]
 		for f := range fragments {
 			if slices.Contains(lost, f) {
@@ -177,24 +175,32 @@ func TestMediaGapFragmentedFLAC(t *testing.T) {
 				Payload: payload,
 			}, time.Unix(1, 0))
 		}
+	}
+	frame := func(i, seqGap int) time.Duration {
+		t.Helper()
+		send(i)
 		if len(got) != 1 {
 			t.Fatalf("frame %d: delivered %d frames, want 1", i, len(got))
+		}
+		if got[0].SeqGap != seqGap {
+			t.Errorf("frame %d: SeqGap = %d, want %d", i, got[0].SeqGap, seqGap)
 		}
 		return got[0].MediaGap
 	}
 	for i := range 20 {
-		if gap := frame(i); gap != 0 {
+		if gap := frame(i, 0); gap != 0 {
 			t.Fatalf("frame %d: MediaGap = %v, want 0", i, gap)
 		}
 	}
-	if gap := frame(20, 0); gap != 0 {
-		t.Errorf("damaged frame: MediaGap = %v, want 0", gap)
+	send(20, 0)
+	if n := c.malformed.Load(); len(got) != 0 || n != fragments-1 {
+		t.Errorf("frame without its first fragment: delivered %d frames, malformed = %d, want 0 and %d", len(got), n, fragments-1)
 	}
-	if gap := frame(21); gap != frameTime {
-		t.Errorf("after the damaged frame: MediaGap = %v, want %v", gap, frameTime)
+	if gap := frame(21, 1); gap != frameTime {
+		t.Errorf("after that frame: MediaGap = %v, want %v", gap, frameTime)
 	}
 	// Frame 22 is lost whole.
-	if gap := frame(23); gap != frameTime {
+	if gap := frame(23, fragments); gap != frameTime {
 		t.Errorf("after a lost frame: MediaGap = %v, want %v", gap, frameTime)
 	}
 }

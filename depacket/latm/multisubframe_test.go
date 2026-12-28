@@ -291,3 +291,55 @@ func TestMultiSubframeTruncated(t *testing.T) {
 		}
 	})
 }
+
+// The other data that a config announces comes once per element, behind its last access
+// unit and ahead of the byte alignment. None of it is delivered, and the next element
+// begins after it.
+func TestOtherData(t *testing.T) {
+	t.Parallel()
+	const otherBits = 300
+	// v3 with otherDataPresent and that length, which takes two bytes: 1*256 + 44.
+	writeConfig := func(w *bitWriter) {
+		w.write(0x41002420, 32)
+		w.write(0x3FF01160>>2, 30)
+	}
+	writeRest := func(w *bitWriter) {
+		for _, b := range v3Payload {
+			w.write(uint64(b), 8)
+		}
+		for range otherBits {
+			w.write(1, 1)
+		}
+		w.byteAlign()
+	}
+	config, outOfBand, inBand := &bitWriter{}, &bitWriter{}, &bitWriter{}
+	writeConfig(config)
+	writeRest(outOfBand)
+	writeRest(outOfBand)
+	inBand.write(0, 1) // useSameStreamMux
+	writeConfig(inBand)
+	writeRest(inBand)
+	sameMux(inBand)
+	writeRest(inBand)
+	for _, tc := range []struct {
+		name    string
+		cfg     Config
+		payload []byte
+	}{
+		{"out-of-band", Config{StreamMuxConfig: config.bytes()}, outOfBand.bytes()},
+		{"in-band", Config{MuxConfigPresent: true}, inBand.bytes()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, err := New(tc.cfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			aus, err := d.Depacketize(tc.payload, true, 0)
+			if err != nil {
+				t.Fatalf("Depacketize: %v", err)
+			}
+			wantAUs(t, aus, v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55), v3AU(0x11, 0x22), v3AU(0x33, 0x44, 0x55))
+		})
+	}
+}

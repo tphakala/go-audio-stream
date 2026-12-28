@@ -115,12 +115,13 @@ func TestPacketizeReusesDst(t *testing.T) {
 // feeding the fragments (with their markers) to the depacketizer in order
 // reconstructs the original frame.
 func TestRoundTripThroughDepacketizer(t *testing.T) {
-	for _, frameLen := range []int{1, 4, 5, 100, 1500, 4097} {
+	for _, frameLen := range []int{2, 4, 5, 100, 1500, 4097} {
 		for _, mtu := range []int{1, 7, 1400, 65535} {
 			frame := make([]byte, frameLen)
 			for i := range frame {
 				frame[i] = byte(i*7 + 1)
 			}
+			frame[0], frame[1] = 0xFF, 0xF8
 			frags, err := packetflac.Packetize(nil, frame, mtu)
 			if err != nil {
 				t.Fatalf("Packetize(len=%d, mtu=%d): %v", frameLen, mtu, err)

@@ -4,7 +4,7 @@
 // AudioMuxElement split over several packets (RFC 6416 section 6.3). The StreamMuxConfig has to use
 // audioMuxVersion 0, as the known senders do, with one program and one layer of AAC or
 // HE-AAC; New and Depacketize reject any other with ErrUnsupportedMux or
-// ErrUnsupportedASC.
+// ErrUnsupportedASC. Other data in an element is skipped.
 //
 // The package produces access units (raw AAC bytes) with the length of each in
 // samples, plus the AudioSpecificConfig extracted from the StreamMuxConfig. It

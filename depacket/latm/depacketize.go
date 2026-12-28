@@ -183,6 +183,10 @@ func (d *Depacketizer) parse(payload []byte) ([]AU, error) {
 			offset = next
 			d.aus = append(d.aus, AU{Data: data, Samples: d.samples, SampleRate: d.sampleRate})
 		}
+		offset += (d.smc.otherDataBits + 7) / 8 // the element ends at a whole byte
+		if offset > len(payload) {
+			return d.aus[:auMark], ErrTruncated
+		}
 
 		if offset >= len(payload) {
 			break // payload exhausted: the common single-element exit
@@ -219,7 +223,8 @@ func allZero(b []byte) bool {
 // of d.inBandData: the bytes are not aligned to the input's byte boundaries
 // and cannot alias it directly, and every AU returned from one call must
 // stay simultaneously valid, so each subframe is appended onto the shared
-// buffer rather than overwriting the previous one. It returns what parse returns.
+// buffer rather than overwriting the previous one. The other data behind the
+// last one is skipped. It returns what parse returns.
 func (d *Depacketizer) depacketizeInBand(payload []byte) ([]AU, error) {
 	br := &bitReader{buf: payload}
 
@@ -251,10 +256,10 @@ func (d *Depacketizer) depacketizeInBand(payload []byte) ([]AU, error) {
 // depacketizeInBandElement parses one in-band AudioMuxElement from br, appending
 // its access units to d.aus (backed by d.inBandData). It reads the leading
 // useSameStreamMux bit and, when 0, the inline StreamMuxConfig (retained);
-// useSameStreamMux==1 requires a previously retained config. It leaves br
-// byte-aligned at the element's end. On any error it returns the sentinel and
-// leaves the partial appends for the caller to roll back; br is left wherever
-// the failure occurred.
+// useSameStreamMux==1 requires a previously retained config. It skips the other
+// data behind the last access unit and leaves br byte-aligned at the element's end.
+// On any error it returns the sentinel and leaves the partial appends for the caller
+// to roll back; br is left wherever the failure occurred.
 func (d *Depacketizer) depacketizeInBandElement(br *bitReader) error {
 	useSameStreamMux, ok := br.read(1)
 	if !ok {
@@ -305,6 +310,10 @@ func (d *Depacketizer) depacketizeInBandElement(br *bitReader) error {
 		br.pos += length * 8
 
 		d.aus = append(d.aus, AU{Data: data, Samples: d.samples, SampleRate: d.sampleRate})
+	}
+	br.pos += d.smc.otherDataBits
+	if br.pos > len(br.buf)*8 {
+		return ErrTruncated
 	}
 	br.byteAlign()
 

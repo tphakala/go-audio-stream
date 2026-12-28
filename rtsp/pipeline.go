@@ -804,7 +804,8 @@ func (tr *track) deliverG726(pkt rtp.Packet, up rtp.Update, now time.Time, onFra
 // fragment (which completes no frame) or a malformed packet (which yields no
 // frame) still surfaces on the next delivered frame. A packet that only continues
 // a fragmented frame completes nothing and retains the pending gap; a malformed
-// payload (empty, or a reassembly overflow) is counted once and yields no frame.
+// payload (empty, a reassembly overflow, or a fragment of a frame whose first one is
+// missing) is counted once and yields no frame.
 // FLAC carries no cross-packet decoder state beyond the reassembly buffer, which
 // resetDepacketizer clears on a gap or an SSRC change exactly as it does for AAC,
 // so a lost fragment cannot be spliced onto the next frame.

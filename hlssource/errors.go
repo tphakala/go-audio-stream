@@ -46,9 +46,9 @@ var (
 	// EXT-X-GAP when the media is temporarily unavailable, and a later reload can
 	// bring playable segments, so this is an open-phase transient rather than a
 	// permanent defect. It is kept distinct from ErrMalformedPlaylist (a
-	// structurally broken body) precisely so a consumer can treat malformed bodies
-	// as permanent in its own Config.Retryable without abandoning a recoverable
-	// all-gap live stream. A VOD playlist (EXT-X-ENDLIST) with no playable segment
+	// structurally broken body) so that a consumer that treats malformed bodies as
+	// permanent in its own Config.Retryable does not abandon a recoverable all-gap
+	// live stream. A VOD playlist (EXT-X-ENDLIST) with no playable segment
 	// is terminal, not transient, and reports ErrMalformedPlaylist instead: no
 	// reload will ever add a segment, so it must not be retried forever.
 	ErrNoPlayableSegment = errors.New("hlssource: playlist has no playable segment")
@@ -75,8 +75,9 @@ var (
 	// ErrUnsupportedCodec reports a segment whose audio is not AAC (the only audio
 	// this source demuxes today): an MP3 or LATM stream_type in an MPEG-TS
 	// PMT, or an encrypted or non-AAC sample entry in an fMP4 track. Once a PMT has
-	// named AAC audio, one that does not is ignored until segments are lost or an
-	// EXT-X-DISCONTINUITY comes.
+	// named AAC audio, one that names MP3 or LATM instead counts if it is the second one
+	// in a row without an access unit in between. After lost segments or an
+	// EXT-X-DISCONTINUITY a single one counts, until a PMT names AAC again.
 	ErrUnsupportedCodec = errors.New("hlssource: unsupported audio codec")
 	// ErrPlaylistTooLarge reports a playlist body exceeding Config.MaxPlaylistBytes.
 	ErrPlaylistTooLarge = errors.New("hlssource: playlist exceeds size limit")
@@ -87,14 +88,19 @@ var (
 // Permanent causes and supervisor retry policy.
 //
 // ErrUnsupportedPlaylist, ErrUnsupportedCodec and ErrPlaylistTooLarge report
-// conditions a retry cannot fix: an encrypted, container-switching, or over-cap
-// playlist, or non-AAC audio, is exactly as unsatisfiable on the next attempt.
+// conditions that the next attempt normally finds again: an encrypted,
+// container-switching, or over-cap playlist, or non-AAC audio. On a live stream they
+// can still be temporary, because the playlist changes: an insert that is encrypted or
+// has other audio, a change of container or configuration, a playlist over the cap that
+// the origin trims later, or a damaged PMT where a single one counts (see
+// ErrUnsupportedCodec).
 //
 // ErrMalformedPlaylist signals a structurally broken body (a missing #EXTM3U
 // header, no target duration, an unparseable EXTINF, and the like), and also a
 // completed VOD playlist (EXT-X-ENDLIST) that carries no playable segment, which
-// no reload can ever fix. Either case is terminal, so a consumer MAY classify it
-// as permanent in its own Config.Retryable. The
+// no reload can ever fix. The body of a live playlist can be broken for a moment only,
+// such as when it is read while the origin rewrites it, so a consumer that classifies
+// this error as permanent in its own Config.Retryable gives up on that too. The
 // well-formed live playlist whose segments are all currently EXT-X-GAP ("no
 // playable segment") is reported as the distinct ErrNoPlayableSegment, which RFC
 // 8216 permits and a later reload can recover, so it must stay retryable: it is
@@ -109,13 +115,13 @@ var (
 // audiostream.ErrRedirect), so a Client wrapped in a supervisor under the default
 // policy reconnects forever on a permanently broken origin, one capped-backoff
 // attempt after another, rather than settling into StateFailed. A consumer that
-// supervises this source and wants a permanent failure to be terminal should
-// supply its own supervisor Config.Retryable
-// returning false for the three permanent causes above, composed with the
-// default's root sentinels. The policy is left to the consumer rather than pushed
-// into supervisor on purpose: supervisor depends only on the root audiostream
-// package, not on any concrete source, so it cannot import these sentinels
-// without inverting that dependency.
+// supervises this source and wants a permanent failure to be terminal should supply
+// its own supervisor Config.Retryable returning false for ErrUnsupportedPlaylist,
+// ErrUnsupportedCodec and ErrPlaylistTooLarge, composed with the default's root
+// sentinels. On a live stream it then gives up on a temporary one too. The policy is
+// left to the consumer rather than pushed into supervisor on purpose: supervisor
+// depends only on the root audiostream package, not on any concrete source, so it
+// cannot import these sentinels without inverting that dependency.
 
 // StatusError reports a non-success HTTP status. It matches errors.Is against
 // ErrBadStatus; use errors.As to recover the Code and Status.

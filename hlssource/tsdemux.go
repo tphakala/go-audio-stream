@@ -35,6 +35,9 @@ type tsDemux struct {
 	audioPID  uint16
 	haveAudio bool // audioPID has been learned from the PMT
 	oldAudio  bool // audioPID is from before lost segments, so the next PMT replaces it
+	// otherAudio is set by a PMT that names other audio instead of AAC, until an access
+	// unit or another PMT comes.
+	otherAudio bool
 
 	// PSI section reassembly buffers, one per table PID. A section can span TS
 	// packets, so bytes accumulate until table_id + section_length are complete.
@@ -229,7 +232,8 @@ func (d *tsDemux) feed(es []byte, onAU onAUFunc) {
 
 // drain delivers every whole access unit the framer can yield, capturing the
 // AudioSpecificConfig from the first one. A frame that no header confirms can be a false
-// one, so the first confirmed one behind it replaces its configuration.
+// one, so the first confirmed one behind it replaces its configuration. An access unit
+// also shows that a PMT which named other audio was wrong.
 func (d *tsDemux) drain(onAU onAUFunc) {
 	for {
 		au, dur, ok := d.framer.NextFrame()
@@ -239,6 +243,7 @@ func (d *tsDemux) drain(onAU onAUFunc) {
 		if sure := d.framer.Confirmed(); d.asc == nil || sure && !d.ascSure {
 			d.asc, d.ascSure = d.framer.Header().AudioSpecificConfig(), sure
 		}
+		d.otherAudio = false
 		onAU(au, dur, d.framer.ReceivedAt())
 	}
 }
@@ -315,8 +320,9 @@ func (d *tsDemux) parsePAT(sec []byte) {
 // parsePMT finds the AAC audio elementary PID in a complete PMT section. A PMT
 // whose only audio stream is a non-AAC type is ErrUnsupportedCodec, and one with no
 // audio stream leaves haveAudio false, which the caller treats as a segment with
-// no audio. Once the PID is known, a PMT without AAC audio changes nothing, because the
-// CRC is not checked and it can be a damaged one. After lost segments it does count.
+// no audio. Once the PID is known, a PMT without AAC audio can be a damaged one, so by
+// itself it changes nothing. The second one in a row that names other audio does count
+// if no access unit came in between, and so does the first PMT after lost segments.
 func (d *tsDemux) parsePMT(sec []byte, onAU onAUFunc) error {
 	body, ok := psiBody(sec, 0x02)
 	if !ok {
@@ -341,13 +347,14 @@ func (d *tsDemux) parsePMT(sec []byte, onAU onAUFunc) error {
 		switch streamType {
 		case streamTypeAAC:
 			d.setAudioPID(pid, onAU)
-			d.haveAudio = true
+			d.haveAudio, d.otherAudio = true, false
 			return nil
 		case streamTypeMP3a, streamTypeMP3b, streamTypeLATM:
 			sawOtherAudio = true
 		}
 	}
-	if d.haveAudio {
+	if d.haveAudio && (!sawOtherAudio || !d.otherAudio) {
+		d.otherAudio = sawOtherAudio
 		return nil
 	}
 	d.setAudioPID(0, onAU)

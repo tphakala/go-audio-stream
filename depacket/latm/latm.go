@@ -44,8 +44,9 @@ var (
 	// ErrUnsupportedMux is returned when the StreamMuxConfig uses a shape
 	// this package does not support: audioMuxVersion != 0,
 	// allStreamsSameTimeFraming != 1, numProgram != 0, numLayer != 0,
-	// frameLengthType != 0, or numSubFrames+1 > MaxSubFrames. Also when the first
-	// payload after a loss holds more than MaxMuxElements elements.
+	// frameLengthType != 0, numSubFrames+1 > MaxSubFrames, or more than
+	// MaxMuxSlotBytes of other data. Also when the first payload after a loss holds
+	// more than MaxMuxElements elements.
 	ErrUnsupportedMux = errors.New("latm: unsupported mux configuration")
 	// ErrUnsupportedASC is returned when the AudioSpecificConfig uses an
 	// audio object type this package's length parse does not cover.
@@ -54,7 +55,7 @@ var (
 	// useSameStreamMux before any StreamMuxConfig has been received.
 	ErrNoConfig = errors.New("latm: useSameStreamMux with no prior config")
 	// ErrTruncated is returned when the payload ends before a declared field,
-	// length group, or payload byte count is complete.
+	// length group, payload byte count, or the other data is complete.
 	ErrTruncated = errors.New("latm: truncated AudioMuxElement")
 	// ErrPayloadOverflow is returned when a MuxSlotLengthBytes value exceeds
 	// MaxMuxSlotBytes or the payload data present, or a split element exceeds

@@ -808,6 +808,7 @@ func TestSplitUnitRepeatedPacket(t *testing.T) {
 	unit := func(n int) []byte {
 		b := make([]byte, 1500)
 		_, _ = rand.NewChaCha8([32]byte{byte(n)}).Read(b)
+		b[0], b[1] = 0xFF, 0xF8 // a FLAC frame begins with these
 		return b
 	}
 	element := func(n int) []byte {

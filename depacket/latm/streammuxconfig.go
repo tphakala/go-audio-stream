@@ -132,7 +132,8 @@ func appendBits(dst, buf []byte, start, n int) []byte {
 // retained, since this package requires them fixed at 0, 1, 0, 0, and 0
 // respectively.
 type streamMuxConfig struct {
-	numSubFrames int
+	numSubFrames  int
+	otherDataBits int // bits behind the payloads of each AudioMuxElement
 }
 
 // parseStreamMuxConfig parses an out-of-band StreamMuxConfig (the SDP
@@ -244,18 +245,16 @@ func parseStreamMuxConfigBits(r *bitReader, ascDst []byte, outOfBand bool) (smc 
 	if !ok {
 		return streamMuxConfig{}, nil, ErrTruncated
 	}
-	if otherDataPresent == 1 {
-		for {
-			esc, ok := r.read(1)
-			if !ok {
-				return streamMuxConfig{}, nil, ErrTruncated
-			}
-			if _, ok := r.read(8); !ok { // otherDataLenTmp, not retained.
-				return streamMuxConfig{}, nil, ErrTruncated
-			}
-			if esc == 0 {
-				break
-			}
+	otherDataBits := 0
+	for more := otherDataPresent; more == 1; {
+		v, ok := r.read(9) // otherDataLenEsc, otherDataLenTmp
+		if !ok {
+			return streamMuxConfig{}, nil, ErrTruncated
+		}
+		more = v >> 8
+		otherDataBits = otherDataBits<<8 | int(v&0xFF)
+		if otherDataBits > MaxMuxSlotBytes*8 { // no element holds that much
+			return streamMuxConfig{}, nil, fmt.Errorf("%w: %d bits of other data exceed cap", ErrUnsupportedMux, otherDataBits)
 		}
 	}
 
@@ -269,7 +268,7 @@ func parseStreamMuxConfigBits(r *bitReader, ascDst []byte, outOfBand bool) (smc 
 		}
 	}
 
-	return streamMuxConfig{numSubFrames: int(numSubFrames)}, asc, nil
+	return streamMuxConfig{numSubFrames: int(numSubFrames), otherDataBits: otherDataBits}, asc, nil
 }
 
 // skipASC moves past an AudioSpecificConfig that starts at r's current bit
@@ -278,10 +277,11 @@ func parseStreamMuxConfigBits(r *bitReader, ascDst []byte, outOfBand bool) (smc 
 // rate of the extension and the type of the core codec then follow the channels
 // (ISO/IEC 14496-3, AudioSpecificConfig).
 // This minimal parse reads only the plain GA fields that AAC-LC and its GA
-// siblings carry, whose extensionFlag is 0; an ASC that sets extensionFlag
-// (additional GASpecificConfig bits this parse does not consume) is rejected with
-// ErrUnsupportedASC rather than mis-parsed, matching the audioObjectType
-// rejection. What the config says about the frame length is read by internal/asc.
+// siblings carry, whose extensionFlag is 0, and the layerNr of type 6; an ASC that
+// sets extensionFlag (additional GASpecificConfig bits this parse does not consume)
+// is rejected with ErrUnsupportedASC rather than mis-parsed, matching the
+// audioObjectType rejection. What the config says about the frame length is read by
+// internal/asc.
 func skipASC(r *bitReader) error {
 	aot, err := readObjectType(r)
 	if err != nil {
@@ -336,6 +336,11 @@ func skipASC(r *bitReader) error {
 	if !ok {
 		return ErrTruncated
 	}
+	if aot == aotScalable {
+		if _, ok := r.read(3); !ok { // layerNr.
+			return ErrTruncated
+		}
+	}
 	if extensionFlag == 1 {
 		// ISO 14496-3: extensionFlag == 1 means additional GASpecificConfig
 		// bits follow (for the AAC-scalable / ER object types, or the AOT-22
@@ -354,6 +359,7 @@ const (
 	syncExtensionSBR = 0x2b7 // 11 bits
 	syncExtensionPS  = 0x548 // 11 bits
 	aotSBR           = 5
+	aotScalable      = 6 // AAC Scalable
 	aotPS            = 29
 )
 
