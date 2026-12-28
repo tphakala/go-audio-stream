@@ -302,6 +302,28 @@ func TestDeliverLATMOnCodecUpdateFiresBeforeFirstFrame(t *testing.T) {
 	}
 }
 
+// A config that arrives with the first part of a split element is reported with the unit
+// that uses it, and not at all when the rest of the element never comes.
+func TestDeliverLATMOnCodecUpdateSplitElement(t *testing.T) {
+	t.Parallel()
+	tr := newInBandLATMTrack(t)
+	var rec codecUpdateRecording
+	send := func(payload []byte, marker bool, ts uint32) {
+		tr.deliverLATM(rtp.Packet{Header: rtp.Header{Timestamp: ts, Marker: marker}, Payload: payload},
+			rtp.Update{Timestamp: uint64(ts)}, time.Unix(1, 0), rec.onFrame, rec.onCodecUpdate)
+	}
+	send(latmV4[:7], false, 0)
+	if len(rec.events) != 0 {
+		t.Fatalf("events = %v ahead of the unit, want none", rec.events)
+	}
+	tr.resetDepacketizer(false) // the second part is lost
+	send(latmV4[:7], false, 1024)
+	send(latmV4[7:], true, 1024)
+	if want := []string{latmEventUpdate, latmEventFrame}; !slices.Equal(rec.events, want) {
+		t.Errorf("events = %v, want %v", rec.events, want)
+	}
+}
+
 // TestDeliverLATMOnCodecUpdateCarriesTrackID locks in that deliverLATM stamps
 // the resolved update with the track's own id. The other LATM tests build
 // id-0 tracks, so a TrackID accidentally wired to a constant would pass them

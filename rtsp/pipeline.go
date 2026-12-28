@@ -605,9 +605,9 @@ func (tr *track) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time, onFram
 // point: onCodecUpdate is called from HERE, between Depacketize and the AU
 // delivery loop below, which is what gives Config.OnCodecUpdate its ordering
 // guarantee (it precedes the OnFrame call for the first AU decoded under the
-// newly resolved config). The resolution runs on every packet, in-band or
-// out-of-band, but only fires the callback when the depacketizer's ASC is
-// now non-nil and differs from the tr.latmASC snapshot; configureLATM seeds
+// newly resolved config). The resolution runs on every packet that completes an
+// AU, in-band or out-of-band, but only fires the callback when the depacketizer's
+// ASC is now non-nil and differs from the tr.latmASC snapshot; configureLATM seeds
 // that snapshot from a config= in the SDP, so nothing fires while the
 // depacketizer stays on that config.
 // onCodecUpdate may be nil (deliver()'s generic dispatch passes nil, since it
@@ -620,6 +620,10 @@ func (tr *track) deliverLATM(pkt rtp.Packet, up rtp.Update, now time.Time,
 	if err != nil {
 		// The pending gap is retained for the next delivered frame.
 		tr.malformed.Add(1)
+		return
+	}
+	if len(aus) == 0 {
+		// A part of a split element. A config in it counts only once a unit uses it.
 		return
 	}
 

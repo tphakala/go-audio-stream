@@ -190,8 +190,10 @@ func (d *Depacketizer) setConfig(smc streamMuxConfig, config []byte) {
 
 // AudioSpecificConfig returns the AAC AudioSpecificConfig extracted from the
 // StreamMuxConfig (out-of-band at New, from an in-band config= seed at New, or
-// from the first in-band packet), or nil before any config has been seen. The
-// returned slice is owned by the Depacketizer; copy to retain across calls.
+// from the first in-band packet), or nil before any config has been seen. It can
+// come from an element that is not complete yet, so it belongs to a unit only after
+// Depacketize has returned one. The returned slice is owned by the Depacketizer; copy
+// to retain across calls.
 func (d *Depacketizer) AudioSpecificConfig() []byte {
 	if !d.haveSMC {
 		return nil

@@ -123,8 +123,8 @@ type Config struct {
 	// MPEG4-GENERIC AAC, in-band LATM with a config= in the SDP). After an SSRC
 	// change, an in-band MP4A-LATM track whose SDP had no usable config=
 	// reports its config again even if it is unchanged. The config is compared
-	// once per RTP packet, so of several configs in one packet only the last can be
-	// reported, before all of the packet's frames.
+	// once per RTP packet that completes an access unit, so of several configs in
+	// one packet only the last can be reported, before all of the packet's frames.
 	//
 	// Ordering guarantee: for a given track, OnCodecUpdate fires BEFORE the
 	// OnFrame call for the first access unit decoded under the newly
