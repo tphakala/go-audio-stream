@@ -227,42 +227,52 @@ func TestTablesAfterLoss(t *testing.T) {
 	nextPAT, nextPMT := buildPATSection(0x1001), buildPMTSection(0x0100, 0x1B, 0)
 	nextPAT[5] &^= 1 // current_next_indicator
 	nextPMT[5] &^= 1
-	longPMT := func(streamType byte) []byte { return psiPackets(0x1000, buildPMTSection(0x0100, streamType, 300)) }
+	longPMT := func(pid uint16, streamType byte) []byte {
+		return psiPackets(pid, buildPMTSection(0x0100, streamType, 300))
+	}
 	// The start of a frame on the old audio PID, whose end would be that of the first frame
 	// of es1, comes ahead of the tables. The counter of es1 begins at 0.
 	start := func(cc uint8) []byte {
 		return tsPacket(0x0100, true, &cc, buildPES(append(adtsHeader(20+57), make([]byte, 13)...)))
 	}
-	split := tsPESPackets(0x0100, buildPES(es1))
+	audio := tsPESPackets(0x0100, buildPES(es1))
 	segs := map[string][]byte{
 		"/first.ts":   buildTSSegment(es0, 0x1000, 0x0100),
-		"/bare.ts":    tsPESPackets(0x0100, buildPES(es1)),
+		"/bare.ts":    audio,
 		"/tables.ts":  buildTSSegment(es1, 0x1000, 0x0100),
 		"/moved.ts":   buildTSSegment(es1, 0x1001, 0x0101),
 		"/mp3.ts":     buildTSSegmentType(es1, 0x1000, 0x0100, streamTypeMP3a),
 		"/video.ts":   buildTSSegmentType(es1, 0x1000, 0x0100, 0x1B),
-		"/nextpmt.ts": slices.Concat(psiPackets(0x1000, nextPMT), tsPESPackets(0x0100, buildPES(es1))),
+		"/nextpmt.ts": slices.Concat(psiPackets(0x1000, nextPMT), audio),
 		"/nextpat.ts": slices.Concat(psiPackets(patPID, nextPAT), buildPMT(0x1000, 0x0101, streamTypeAAC),
 			tsPESPackets(0x0101, buildPES(es1))),
 		// The counter begins again at 0 with each PES, which is a break.
-		"/break.ts": slices.Concat(tsPESPackets(0x0100, buildPES(es1)), tsPESPackets(0x0100, buildPES(es1)),
-			buildPMT(0x1000, 0x0100, streamTypeMP3a), tsPESPackets(0x0100, buildPES(es1))),
+		"/break.ts": slices.Concat(audio, audio,
+			buildPMT(0x1000, 0x0100, streamTypeMP3a), audio),
 		"/repeated.ts":  append(start(0), buildTSSegment(es1, 0x1001, 0x0101)...),
 		"/continued.ts": append(start(15), buildTSSegment(es1, 0x1001, 0x0101)...),
 		"/off.ts":       slices.Concat(start(0), buildPAT(0x1000), buildPMT(0x1000, 0x0100, 0x1B)),
-		"/split.ts": slices.Concat(split[:tsPacketLen], buildPAT(0x1000), buildPMT(0x1000, 0x0100, streamTypeAAC),
-			split[tsPacketLen:]),
+		"/split.ts": slices.Concat(audio[:tsPacketLen], buildPAT(0x1000), buildPMT(0x1000, 0x0100, streamTypeAAC),
+			audio[tsPacketLen:]),
 		// A PMT of two packets, of which the second one is lost, and the end of another one.
-		"/cut.ts":  append(tsPESPackets(0x0100, buildPES(es1)), longPMT(streamTypeAAC)[:tsPacketLen]...),
-		"/tail.ts": append(longPMT(streamTypeMP3a)[tsPacketLen:], tsPESPackets(0x0100, buildPES(es1))...),
+		"/cut.ts":     slices.Concat(audio, longPMT(0x1000, streamTypeAAC)[:tsPacketLen]),
+		"/tail.ts":    append(longPMT(0x1000, streamTypeMP3a)[tsPacketLen:], audio...),
+		"/pattail.ts": slices.Concat(buildPAT(0x1000), longPMT(0x1000, streamTypeMP3a)[tsPacketLen:], audio),
+		// The PAT names another PID between the two packets of a PMT. What follows there is
+		// the end of a PMT too, but not of that one.
+		"/repat.ts": slices.Concat(longPMT(0x1000, streamTypeMP3a)[:tsPacketLen], buildPAT(0x1001),
+			longPMT(0x1001, streamTypeMP3a)[tsPacketLen:], audio),
+		// The same PAT again changes nothing.
+		"/samepat.ts": slices.Concat(longPMT(0x1000, streamTypeMP3a)[:tsPacketLen], buildPAT(0x1000),
+			longPMT(0x1000, streamTypeMP3a)[tsPacketLen:], audio),
 		"/splice.ts": slices.Concat(tsAudioPacketsCC(0x0100, buildPES(es1), -1, 0),
-			buildPMT(0x1000, 0x0100, streamTypeMP3a), tsPESPackets(0x0100, buildPES(es1))),
+			buildPMT(0x1000, 0x0100, streamTypeMP3a), audio),
 	}
 	seg := func(name string) segSpec { return segSpec{uri: name + ".ts", duration: 1} }
 	gap, bare := seg("gap"), seg("bare")
 	gap.gap = true
-	markedGap, markedTables := gap, seg("tables")
-	markedGap.discontinuity, markedTables.discontinuity = true, true
+	markedGap, markedTables, markedTail := gap, seg("tables"), seg("pattail")
+	markedGap.discontinuity, markedTables.discontinuity, markedTail.discontinuity = true, true, true
 	for _, tc := range []struct {
 		name string
 		seq  uint64 // of the first segment after the reload; 1 follows the first segment
@@ -286,6 +296,9 @@ func TestTablesAfterLoss(t *testing.T) {
 		{"PMT with MP3 only, behind a break", 1, []segSpec{seg("break")}, slices.Concat(both, after, after), ErrStreamEnded},
 		{"PMT with MP3 only, behind a marked splice", 1, []segSpec{seg("splice")}, slices.Concat(both, after), ErrStreamEnded},
 		{"PMT cut by a gap", 1, []segSpec{seg("cut"), gap, seg("tail")}, slices.Concat(both, after), ErrStreamEnded},
+		{"PMT cut by a discontinuity", 1, []segSpec{seg("cut"), markedTail}, both, ErrStreamEnded},
+		{"PMT cut by a PAT that moves it", 1, []segSpec{gap, seg("repat")}, both, ErrStreamEnded},
+		{"PMT around the same PAT again", 1, []segSpec{gap, seg("samepat")}, before, ErrUnsupportedCodec},
 		{"PMT not in force yet", 1, []segSpec{gap, seg("nextpmt")}, both, ErrStreamEnded},
 		{"PAT not in force yet", 1, []segSpec{seg("nextpat")}, both, ErrStreamEnded},
 	} {
