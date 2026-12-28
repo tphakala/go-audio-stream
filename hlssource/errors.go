@@ -88,8 +88,11 @@ var (
 // Permanent causes and supervisor retry policy.
 //
 // ErrUnsupportedPlaylist, ErrUnsupportedCodec and ErrPlaylistTooLarge report
-// conditions a retry cannot fix: an encrypted, container-switching, or over-cap
-// playlist, or non-AAC audio, is exactly as unsatisfiable on the next attempt.
+// conditions that the next attempt normally finds again: an encrypted,
+// container-switching, or over-cap playlist, or non-AAC audio. On a live stream the
+// first two can still be temporary, because what causes them can leave the playlist:
+// an insert that is encrypted or has other audio, a change of container or
+// configuration, or a damaged PMT where a single one counts (see ErrUnsupportedCodec).
 //
 // ErrMalformedPlaylist signals a structurally broken body (a missing #EXTM3U
 // header, no target duration, an unparseable EXTINF, and the like), and also a
@@ -110,13 +113,13 @@ var (
 // audiostream.ErrRedirect), so a Client wrapped in a supervisor under the default
 // policy reconnects forever on a permanently broken origin, one capped-backoff
 // attempt after another, rather than settling into StateFailed. A consumer that
-// supervises this source and wants a permanent failure to be terminal should
-// supply its own supervisor Config.Retryable
-// returning false for the three permanent causes above, composed with the
-// default's root sentinels. The policy is left to the consumer rather than pushed
-// into supervisor on purpose: supervisor depends only on the root audiostream
-// package, not on any concrete source, so it cannot import these sentinels
-// without inverting that dependency.
+// supervises this source and wants a permanent failure to be terminal should supply
+// its own supervisor Config.Retryable returning false for ErrUnsupportedPlaylist,
+// ErrUnsupportedCodec and ErrPlaylistTooLarge, composed with the default's root
+// sentinels. On a live stream it then gives up on a temporary one too. The policy is
+// left to the consumer rather than pushed into supervisor on purpose: supervisor
+// depends only on the root audiostream package, not on any concrete source, so it
+// cannot import these sentinels without inverting that dependency.
 
 // StatusError reports a non-success HTTP status. It matches errors.Is against
 // ErrBadStatus; use errors.As to recover the Code and Status.

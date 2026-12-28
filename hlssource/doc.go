@@ -47,7 +47,7 @@
 // all (video-only) fails Open with ErrMalformedSegment. Later on such an MPEG-TS
 // segment delivers nothing and is no error, so a stream that turns to video only, or to
 // audio that is not AAC, MP3 or LATM, stays silent. One that turns to MP3 or LATM ends
-// with ErrUnsupportedCodec.
+// with ErrUnsupportedCodec, whose comment says which PMT counts.
 //
 // Changing initialization segment. A live fMP4 playlist that scrolls in a new
 // EXT-X-MAP keeps playing: the replacement init segment is fetched, the demuxer

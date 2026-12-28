@@ -902,7 +902,7 @@ func (c *Client) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 // completed frame to OnFrame as one compressed frame. A packet completes exactly
 // one frame (an unfragmented packet or a frame's final fragment), or none (a
 // buffering non-final fragment). A malformed payload (empty, a reassembly
-// overflow, or the rest of a frame whose first fragment is missing) is counted once
+// overflow, or a fragment of a frame whose first one is missing) is counted once
 // and skipped, keeping the reader running, matching the AAC and single-frame paths.
 //
 // The pending gap is folded in at the top and drained onto the delivered frame,
