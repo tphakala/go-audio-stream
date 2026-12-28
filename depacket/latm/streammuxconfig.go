@@ -155,7 +155,7 @@ func parseStreamMuxConfig(buf []byte) (smc streamMuxConfig, asc []byte, err erro
 // after the leading useSameStreamMux bit, reading directly from the RTP
 // payload buffer. It supports exactly the shape this package targets:
 // audioMuxVersion 0, allStreamsSameTimeFraming 1, one program, one layer,
-// frameLengthType 0, and a GA-family AudioSpecificConfig; any other shape
+// frameLengthType 0, and an AudioSpecificConfig that skipASC reads; any other shape
 // returns ErrUnsupportedMux or ErrUnsupportedASC. It returns ErrTruncated
 // when r's buffer ends before a declared field is complete.
 //
@@ -274,24 +274,33 @@ func parseStreamMuxConfigBits(r *bitReader, ascDst []byte, outOfBand bool) (smc 
 
 // skipASC moves past an AudioSpecificConfig that starts at r's current bit
 // position, for the GA object types this package supports (1, 2, 3, 4, 6,
-// 7). audioObjectType and samplingFrequencyIndex read their respective
-// escape codes (31 and 15). This minimal parse reads only the plain GA fields
-// that AAC-LC and its GA siblings carry, whose extensionFlag is 0; an ASC that
-// sets extensionFlag (additional GASpecificConfig bits this parse does not
-// consume) is rejected with ErrUnsupportedASC rather than mis-parsed, matching
-// the audioObjectType rejection. What the config says about the frame length is
-// read by internal/asc.
+// 7). HE-AAC may announce itself ahead of them with type 5, or 29 with PS; the
+// rate of the extension and the type of the core codec then follow the channels
+// (ISO/IEC 14496-3, AudioSpecificConfig).
+// This minimal parse reads only the plain GA fields that AAC-LC and its GA
+// siblings carry, whose extensionFlag is 0; an ASC that sets extensionFlag
+// (additional GASpecificConfig bits this parse does not consume) is rejected with
+// ErrUnsupportedASC rather than mis-parsed, matching the audioObjectType
+// rejection. What the config says about the frame length is read by internal/asc.
 func skipASC(r *bitReader) error {
-	aot, ok := r.read(5)
+	aot, err := readObjectType(r)
+	if err != nil {
+		return err
+	}
+	if err := skipSamplingFrequency(r); err != nil {
+		return err
+	}
+	channelConfiguration, ok := r.read(4)
 	if !ok {
 		return ErrTruncated
 	}
-	if aot == 31 {
-		escAOT, ok := r.read(6)
-		if !ok {
-			return ErrTruncated
+	if aot == aotSBR || aot == aotPS {
+		if err := skipSamplingFrequency(r); err != nil { // of the extension
+			return err
 		}
-		aot = 32 + escAOT
+		if aot, err = readObjectType(r); err != nil {
+			return err
+		}
 	}
 	switch aot {
 	case 1, 2, 3, 4, 6, 7:
@@ -299,27 +308,12 @@ func skipASC(r *bitReader) error {
 	default:
 		return fmt.Errorf("%w: audioObjectType %d", ErrUnsupportedASC, aot)
 	}
-
-	sfi, ok := r.read(4)
-	if !ok {
-		return ErrTruncated
-	}
-	if sfi == 15 {
-		if _, ok := r.read(24); !ok { // explicit samplingFrequency.
-			return ErrTruncated
-		}
-	}
-
-	channelConfiguration, ok := r.read(4)
-	if !ok {
-		return ErrTruncated
-	}
 	if channelConfiguration == 0 {
 		// ISO 14496-3: channelConfiguration == 0 means the channel layout is
 		// carried in a program_config_element() that GASpecificConfig parses
 		// immediately after extensionFlag. This minimal parse does not decode
 		// the PCE, so reading on would interpret its bits as frameLengthType
-		// and the following mux fields. Reject it, matching the AOT 5/29 and
+		// and the following mux fields. Reject it, matching the object type and
 		// extensionFlag rejections.
 		return fmt.Errorf("%w: channelConfiguration 0 (program_config_element)", ErrUnsupportedASC)
 	}
@@ -347,8 +341,7 @@ func skipASC(r *bitReader) error {
 		// bits follow (for the AAC-scalable / ER object types, or the AOT-22
 		// extension) that this minimal parse does not consume. Reading on would
 		// leave the extracted ASC short and misalign the following
-		// frameLengthType read, so reject it outright, matching the AOT 5/29
-		// rejection philosophy above.
+		// frameLengthType read, so reject it outright, as above.
 		return fmt.Errorf("%w: extensionFlag set", ErrUnsupportedASC)
 	}
 
@@ -361,7 +354,34 @@ const (
 	syncExtensionSBR = 0x2b7 // 11 bits
 	syncExtensionPS  = 0x548 // 11 bits
 	aotSBR           = 5
+	aotPS            = 29
 )
+
+// readObjectType reads an audioObjectType with its escape code.
+func readObjectType(r *bitReader) (uint64, error) {
+	aot, ok := r.read(5)
+	if ok && aot == 31 {
+		aot, ok = r.read(6)
+		aot += 32
+	}
+	if !ok {
+		return 0, ErrTruncated
+	}
+	return aot, nil
+}
+
+// skipSamplingFrequency moves past a samplingFrequencyIndex and the explicit rate that
+// follows its escape code.
+func skipSamplingFrequency(r *bitReader) error {
+	sfi, ok := r.read(4)
+	if ok && sfi == 15 {
+		_, ok = r.read(24)
+	}
+	if !ok {
+		return ErrTruncated
+	}
+	return nil
+}
 
 // skipSyncExtension moves past the sync extension after an ASC, if there is one. It
 // returns ErrTruncated when r ends within it, and ErrUnsupportedASC when it is for
@@ -384,14 +404,8 @@ func skipSyncExtension(r *bitReader) error {
 	if sbrPresentFlag == 0 {
 		return nil
 	}
-	sfi, ok := r.read(4)
-	if !ok {
-		return ErrTruncated
-	}
-	if sfi == 15 {
-		if _, ok := r.read(24); !ok { // explicit extensionSamplingFrequency.
-			return ErrTruncated
-		}
+	if err := skipSamplingFrequency(r); err != nil {
+		return err
 	}
 	if r.skip(11, syncExtensionPS) {
 		if _, ok := r.read(1); !ok { // psPresentFlag.

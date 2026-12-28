@@ -18,10 +18,9 @@ var v1 = []byte{0x40, 0x00, 0x24, 0x20, 0x3F, 0xC0}
 // 17 80 5D C0 10.
 var v1ExplicitRate = []byte{0x40, 0x00, 0x2F, 0x00, 0xBB, 0x80, 0x20, 0x3F, 0xC0}
 
-// v1UnsupportedAOT is a StreamMuxConfig whose audioObjectType is 5 (SBR
-// explicit signaling / SBC in this package's shorthand), which skipASC
-// rejects before reading any further ASC fields.
-var v1UnsupportedAOT = []byte{0x40, 0x00, 0x50}
+// v1UnsupportedAOT is a StreamMuxConfig whose audioObjectType is 23 (AAC-LD),
+// which skipASC rejects.
+var v1UnsupportedAOT = []byte{0x40, 0x01, 0x76, 0x20}
 
 // v1ExtensionFlag is v1 with the ASC extensionFlag bit set to 1 instead of 0.
 // In v1 that bit is bit 30 of the config (the last bit of the 16-bit ASC): the
@@ -201,6 +200,15 @@ var ascOnlyConfigs = []struct {
 	{"ends within a later field", "400024103f", "", ErrTruncated},
 	{"ends within the sync extension", "40002620adcb", "", ErrTruncated},
 	{"other data follows", "400024104f", "", ErrUnsupportedMux},
+	{"HE-AAC", "400056231000", "2b118800", nil},
+	{"HE-AAC v2", "4001d6131000", "eb098800", nil},
+	{"HE-AAC, complete", "40005623101fe0", "2b118800", nil},
+	{"HE-AAC, explicit SBR rate", "4000562f00bb8010", "2b17805dc00800", nil},
+	{"SBR on AAC-LD", "40005623b8", "", ErrUnsupportedASC},
+	{"HE-AAC ends ahead of the core type", "40005623", "", ErrTruncated},
+	{"AAC-ELD, an escaped object type", "4001f1cc80", "", ErrUnsupportedASC},
+	{"ends within an explicit rate", "40002f00", "", ErrTruncated},
+	{"HE-AAC ends within the SBR rate", "4000562f00bb", "", ErrTruncated},
 }
 
 func unhex(tb testing.TB, s string) []byte {
