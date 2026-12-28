@@ -19,8 +19,9 @@ func auBytes(seed uint64, n int) []byte {
 }
 
 // element is one AudioMuxElement with a single access unit. A header of nil makes an
-// out-of-band one, else it writes what comes ahead of the PayloadLengthInfo.
-func element(header func(*bitWriter), au []byte) []byte {
+// out-of-band one, else it writes what comes ahead of the PayloadLengthInfo. other is the
+// other data.
+func element(header func(*bitWriter), au []byte, other ...byte) []byte {
 	w := &bitWriter{}
 	if header != nil {
 		header(w)
@@ -30,7 +31,7 @@ func element(header func(*bitWriter), au []byte) []byte {
 		w.write(255, 8)
 	}
 	w.write(uint64(n), 8)
-	for _, b := range au {
+	for _, b := range slices.Concat(au, other) {
 		w.write(uint64(b), 8)
 	}
 	w.byteAlign()
@@ -90,6 +91,15 @@ func TestSplitElement(t *testing.T) {
 	unsupported := split(append(buildInBandResendBadFrameLengthType(), a...), 1000, 1, nil)
 	seeded := Config{MuxConfigPresent: true, StreamMuxConfig: v1}
 	same := packet{payload: v5, marker: true, time: 3, want: []byte{0xAA, 0xBB, 0xCC}}
+	// With 16 bits of other data, which read as an element of their own: whole, cut within
+	// the other data, without the end of it, and whole after a loss.
+	v1Other := []byte{0x40, 0x00, 0x24, 0x20, 0x3F, 0xE1, 0x00}
+	otherData := func(header func(*bitWriter)) []packet {
+		el := element(header, a, 1, 0xAA)
+		whole := packet{payload: el, marker: true, want: a}
+		return slices.Concat([]packet{whole}, split(el, len(el)-2, 1, a),
+			[]packet{{payload: el[:len(el)-2], marker: true, time: 2, bad: true}, lost(whole)})
+	}
 	two, three, next := split(elA, 1000, 1, a), split(elA, 600, 1, a), split(elB, 1000, 2, b)
 
 	for _, tc := range []struct {
@@ -126,6 +136,8 @@ func TestSplitElement(t *testing.T) {
 		{"in-band, end of the element with the only config lost", inBand,
 			[]packet{split(element(writeV1HeaderInBand, a), 1000, 1, nil)[0], lost(same)}},
 		{"in-band, config not supported", seeded, []packet{same, unsupported[0], bad(unsupported[1]), same}},
+		{"other data", Config{StreamMuxConfig: v1Other}, otherData(nil)},
+		{"in-band, other data", Config{MuxConfigPresent: true, StreamMuxConfig: v1Other}, otherData(sameMux)},
 
 		// No sender known does without the marker, but one that does keeps its audio.
 		{"no marker", oob, []packet{unmarked(1), unmarked(2), lost(unmarked(4)), unmarked(5)}},

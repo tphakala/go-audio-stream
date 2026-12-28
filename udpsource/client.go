@@ -901,9 +901,9 @@ func (c *Client) deliverAAC(pkt rtp.Packet, up rtp.Update, now time.Time) {
 // deliverFLAC reassembles a FLAC frame across RTP packets and hands each
 // completed frame to OnFrame as one compressed frame. A packet completes exactly
 // one frame (an unfragmented packet or a frame's final fragment), or none (a
-// buffering non-final fragment). A malformed payload (empty, or a reassembly
-// overflow) is counted once and skipped, keeping the reader running, matching the
-// AAC and single-frame paths.
+// buffering non-final fragment). A malformed payload (empty, a reassembly
+// overflow, or the rest of a frame whose first fragment is missing) is counted once
+// and skipped, keeping the reader running, matching the AAC and single-frame paths.
 //
 // The pending gap is folded in at the top and drained onto the delivered frame,
 // so a loss immediately before a buffering fragment (which delivers no frame)

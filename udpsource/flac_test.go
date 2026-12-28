@@ -77,8 +77,8 @@ func TestDeliverFLACTimestampMismatchRecovers(t *testing.T) {
 	n := 0
 	var got audiostream.Frame
 	c := &Client{kind: kindFLAC, flac: flac.New(), cfg: Config{ClockRate: 48000, OnFrame: func(f audiostream.Frame) { got = f; n++ }}}
-	c.deliverRTP(rtp.Packet{Header: rtp.Header{Timestamp: 100, Marker: false}, Payload: []byte{0x0A, 0x0A}}, rtp.Update{Timestamp: 100}, time.Unix(1, 0)) // frame A start
-	c.deliverRTP(rtp.Packet{Header: rtp.Header{Timestamp: 200, Marker: false}, Payload: []byte{0x0B, 0x0B}}, rtp.Update{Timestamp: 200}, time.Unix(1, 0)) // mismatch -> starts frame B
+	c.deliverRTP(rtp.Packet{Header: rtp.Header{Timestamp: 100, Marker: false}, Payload: []byte{0xFF, 0xF8, 0x0A}}, rtp.Update{Timestamp: 100}, time.Unix(1, 0)) // frame A start
+	c.deliverRTP(rtp.Packet{Header: rtp.Header{Timestamp: 200, Marker: false}, Payload: []byte{0xFF, 0xF8, 0x0B}}, rtp.Update{Timestamp: 200}, time.Unix(1, 0)) // mismatch -> starts frame B
 	if n != 0 || c.malformed.Load() != 0 {
 		t.Fatalf("n=%d malformed=%d, want 0 and 0 (recovered discontinuity)", n, c.malformed.Load())
 	}
@@ -86,7 +86,7 @@ func TestDeliverFLACTimestampMismatchRecovers(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("delivered %d frames, want 1", n)
 	}
-	if want := []byte{0x0B, 0x0B, 0x0C}; !bytes.Equal(got.Data, want) {
+	if want := []byte{0xFF, 0xF8, 0x0B, 0x0C}; !bytes.Equal(got.Data, want) {
 		t.Errorf("Data = % x, want % x", got.Data, want)
 	}
 }
@@ -96,7 +96,7 @@ func TestDeliverFLACTimestampMismatchRecovers(t *testing.T) {
 func TestDeliverFLACNilOnFrameDrains(t *testing.T) {
 	c := &Client{kind: kindFLAC, flac: flac.New(), cfg: Config{ClockRate: 48000}} // nil OnFrame
 	// A buffering fragment carrying a gap retains it (no frame completed).
-	c.deliverRTP(rtp.Packet{Header: rtp.Header{Marker: false}, Payload: []byte{0x01}}, rtp.Update{Gap: 3}, time.Unix(1, 0))
+	c.deliverRTP(rtp.Packet{Header: rtp.Header{Marker: false}, Payload: []byte{0xFF, 0xF8}}, rtp.Update{Gap: 3}, time.Unix(1, 0))
 	if c.pendingGap != 3 {
 		t.Fatalf("pendingGap = %d after a buffering fragment, want 3 (retained)", c.pendingGap)
 	}
@@ -113,14 +113,14 @@ func TestFLACResetReassemblyDropsPartial(t *testing.T) {
 	n := 0
 	var got audiostream.Frame
 	c := &Client{kind: kindFLAC, flac: flac.New(), cfg: Config{ClockRate: 48000, OnFrame: func(f audiostream.Frame) { got = f; n++ }}}
-	c.deliverRTP(rtp.Packet{Header: rtp.Header{Marker: false}, Payload: []byte{0x01, 0x02}}, rtp.Update{}, time.Unix(1, 0)) // buffering
-	c.resetReassembly()                                                                                                     // reader drops partial on a discontinuity
-	tail := []byte{0xEE, 0xFF}
-	c.deliverRTP(rtp.Packet{Header: rtp.Header{Marker: true}, Payload: tail}, rtp.Update{Gap: 1}, time.Unix(1, 0))
+	c.deliverRTP(rtp.Packet{Header: rtp.Header{Marker: false}, Payload: []byte{0xFF, 0xF8, 0x02}}, rtp.Update{}, time.Unix(1, 0)) // buffering
+	c.resetReassembly()                                                                                                           // reader drops partial on a discontinuity
+	next := []byte{0xFF, 0xF8, 0xEE}
+	c.deliverRTP(rtp.Packet{Header: rtp.Header{Marker: true}, Payload: next}, rtp.Update{Gap: 1}, time.Unix(1, 0))
 	if n != 1 {
 		t.Fatalf("delivered %d frames, want 1", n)
 	}
-	if !bytes.Equal(got.Data, tail) {
-		t.Errorf("Data = % x, want % x (partial reassembly not dropped)", got.Data, tail)
+	if !bytes.Equal(got.Data, next) {
+		t.Errorf("Data = % x, want % x (partial reassembly not dropped)", got.Data, next)
 	}
 }

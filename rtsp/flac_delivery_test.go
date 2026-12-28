@@ -79,18 +79,18 @@ func TestDeliverFLACGapDropsPartialReassembly(t *testing.T) {
 	t.Parallel()
 	tr := newFLACTrack()
 	// Buffer a fragment, then simulate the reader's gap handling.
-	tr.deliver(rtp.Packet{Header: rtp.Header{Marker: false}, Payload: []byte{0x01, 0x02}}, rtp.Update{}, time.Unix(1, 0), func(audiostream.Frame) {})
+	tr.deliver(rtp.Packet{Header: rtp.Header{Marker: false}, Payload: []byte{0xFF, 0xF8, 0x02}}, rtp.Update{}, time.Unix(1, 0), func(audiostream.Frame) {})
 	tr.resetDepacketizer(false) // a plain gap resets FLAC, exactly like AAC
 
-	tail := []byte{0xAB, 0xCD}
+	next := []byte{0xFF, 0xF8, 0xCD}
 	var got audiostream.Frame
 	n := 0
-	tr.deliver(rtp.Packet{Header: rtp.Header{Marker: true}, Payload: tail}, rtp.Update{Gap: 1}, time.Unix(1, 0), func(f audiostream.Frame) { got = copyFrame(&f); n++ })
+	tr.deliver(rtp.Packet{Header: rtp.Header{Marker: true}, Payload: next}, rtp.Update{Gap: 1}, time.Unix(1, 0), func(f audiostream.Frame) { got = copyFrame(&f); n++ })
 	if n != 1 {
 		t.Fatalf("delivered %d frames, want 1", n)
 	}
-	if !bytes.Equal(got.Data, tail) {
-		t.Errorf("Data = % x, want % x (partial reassembly not dropped on the gap)", got.Data, tail)
+	if !bytes.Equal(got.Data, next) {
+		t.Errorf("Data = % x, want % x (partial reassembly not dropped on the gap)", got.Data, next)
 	}
 }
 
@@ -103,13 +103,13 @@ func TestDeliverFLACTimestampMismatchRecovers(t *testing.T) {
 	t.Parallel()
 	tr := newFLACTrack()
 	// Frame A's opening fragment at timestamp 100.
-	tr.deliver(rtp.Packet{Header: rtp.Header{Timestamp: 100, Marker: false}, Payload: []byte{0x0A, 0x0A}}, rtp.Update{Timestamp: 100}, time.Unix(1, 0), func(audiostream.Frame) {
+	tr.deliver(rtp.Packet{Header: rtp.Header{Timestamp: 100, Marker: false}, Payload: []byte{0xFF, 0xF8, 0x0A}}, rtp.Update{Timestamp: 100}, time.Unix(1, 0), func(audiostream.Frame) {
 		t.Fatal("a buffering fragment must deliver no frame")
 	})
 	// Frame B's opening fragment at a different timestamp: it starts frame B, is
 	// not delivered yet, and is not counted malformed.
 	n := 0
-	tr.deliver(rtp.Packet{Header: rtp.Header{Timestamp: 200, Marker: false}, Payload: []byte{0x0B, 0x0B}}, rtp.Update{Timestamp: 200}, time.Unix(1, 0), func(audiostream.Frame) { n++ })
+	tr.deliver(rtp.Packet{Header: rtp.Header{Timestamp: 200, Marker: false}, Payload: []byte{0xFF, 0xF8, 0x0B}}, rtp.Update{Timestamp: 200}, time.Unix(1, 0), func(audiostream.Frame) { n++ })
 	if n != 0 {
 		t.Fatalf("delivered %d frames on the mismatched opening fragment, want 0", n)
 	}
@@ -122,7 +122,7 @@ func TestDeliverFLACTimestampMismatchRecovers(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("delivered %d frames, want 1", n)
 	}
-	if want := []byte{0x0B, 0x0B, 0x0C}; !bytes.Equal(got.Data, want) {
+	if want := []byte{0xFF, 0xF8, 0x0B, 0x0C}; !bytes.Equal(got.Data, want) {
 		t.Errorf("Data = % x, want % x (stale partial spliced or new frame start dropped)", got.Data, want)
 	}
 }
@@ -147,7 +147,7 @@ func TestDeliverFLACGapStrandedOnBufferingFragment(t *testing.T) {
 	t.Parallel()
 	tr := newFLACTrack()
 	// A buffering fragment carrying a gap: no frame, gap retained.
-	tr.deliver(rtp.Packet{Header: rtp.Header{Marker: false}, Payload: []byte{0x01}}, rtp.Update{Gap: 3}, time.Unix(1, 0), func(audiostream.Frame) {
+	tr.deliver(rtp.Packet{Header: rtp.Header{Marker: false}, Payload: []byte{0xFF, 0xF8}}, rtp.Update{Gap: 3}, time.Unix(1, 0), func(audiostream.Frame) {
 		t.Fatal("a buffering fragment must deliver no frame")
 	})
 	var got audiostream.Frame

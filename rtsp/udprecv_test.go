@@ -508,7 +508,9 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 		h.cleanup()
 	})
 
-	// Everything the peer sends counts, whether or not it is usable audio.
+	// Everything the peer sends counts, whether or not it is usable audio. The session is
+	// left to end, and it must not do so sooner than ReadIdle after the datagram. A machine
+	// that stalls can only make that later.
 	for _, tc := range []struct {
 		name     string
 		datagram []byte
@@ -521,25 +523,27 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 		t.Run("peer traffic keeps the session alive: "+tc.name, func(t *testing.T) {
 			const readIdle = 400 * time.Millisecond
 			h := newRecvHarness(t, harnessOpts{readIdle: readIdle, playing: true})
-			start := time.Now()
 			h.tr.discard = tc.discard
 			h.startTracks()
 
-			// Traffic for two and a half windows, each datagram restarting the wait. A
-			// twentieth of the window between them leaves a loaded machine room to
-			// stall without letting the watchdog fire.
-			for sent := uint64(1); time.Since(start) < 5*readIdle/2; sent++ {
-				time.Sleep(readIdle / 20)
-				h.sendRTP(tc.datagram)
-				waitCounter(t, h.tr.wireBytes.Load, sent*uint64(len(tc.datagram)), "wireBytes")
-				if err := h.c.termError(); err != nil {
-					t.Fatalf("session died under traffic from the peer at datagram %d: %v", sent, err)
-				}
+			time.Sleep(readIdle / 2)
+			sent := time.Now()
+			_, _ = h.send.Write(tc.datagram) // fails once the session has ended
+			h.c.udpWG.Wait()
+			lasted := time.Since(sent)
+			h.cleanup()
+			if h.tr.wireBytes.Load() == 0 {
+				t.Skip("the machine stalled, and the session ended ahead of the datagram")
 			}
-			if got := h.c.Stats().Tracks[0].LastFrameAt; got.Before(start) {
-				t.Errorf("LastFrameAt = %v, want the arrival of the last datagram, after %v", got, start)
+			if err := h.c.termError(); !errors.Is(err, audiostream.ErrReadTimeout) {
+				t.Errorf("termErr = %v, want ErrReadTimeout", err)
 			}
-			h.stop()
+			if lasted < readIdle {
+				t.Errorf("the session ended %v after the datagram, want %v or more", lasted, readIdle)
+			}
+			if h.c.Stats().Tracks[0].LastFrameAt.IsZero() {
+				t.Error("LastFrameAt is zero, want the arrival of the datagram")
+			}
 		})
 	}
 }

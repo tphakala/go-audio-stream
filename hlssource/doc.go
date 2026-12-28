@@ -45,7 +45,9 @@
 // encryption fails Open with ErrUnsupportedPlaylist; an encrypted or non-AAC fMP4
 // sample entry fails with ErrUnsupportedCodec; a first segment carrying no audio at
 // all (video-only) fails Open with ErrMalformedSegment. Later on such an MPEG-TS
-// segment delivers nothing and is no error.
+// segment delivers nothing and is no error, so a stream that turns to video only, or to
+// audio that is not AAC, MP3 or LATM, stays silent. One that turns to MP3 or LATM ends
+// with ErrUnsupportedCodec.
 //
 // Changing initialization segment. A live fMP4 playlist that scrolls in a new
 // EXT-X-MAP keeps playing: the replacement init segment is fetched, the demuxer
@@ -61,9 +63,10 @@
 // is no channel for the new configuration, so such a change ends the stream with
 // ErrUnsupportedPlaylist rather than decoding on with a stale one.
 //
-// The read-idle watchdog (Config.ReadIdle) answers "is new audio still
-// arriving": it is stamped on every successful playlist, initialization-segment,
-// or segment body read, and time spent inside a callback does not count.
+// The read-idle watchdog (Config.ReadIdle) answers "does the server still
+// deliver", with or without audio: it is stamped on every successful playlist,
+// initialization-segment, or segment body read, and time spent inside a callback does
+// not count.
 // For a live stream it must exceed the playlist target duration, since the
 // client is intentionally idle between reloads. Playlist and segment bodies are
 // bounded by Config.MaxPlaylistBytes and Config.MaxSegmentBytes so an untrusted

@@ -75,8 +75,9 @@ var (
 	// ErrUnsupportedCodec reports a segment whose audio is not AAC (the only audio
 	// this source demuxes today): an MP3 or LATM stream_type in an MPEG-TS
 	// PMT, or an encrypted or non-AAC sample entry in an fMP4 track. Once a PMT has
-	// named AAC audio, one that does not is ignored until segments are lost or an
-	// EXT-X-DISCONTINUITY comes.
+	// named AAC audio, one that names MP3 or LATM instead counts if it is the first one
+	// after lost segments or an EXT-X-DISCONTINUITY, or the second one in a row without
+	// an access unit in between.
 	ErrUnsupportedCodec = errors.New("hlssource: unsupported audio codec")
 	// ErrPlaylistTooLarge reports a playlist body exceeding Config.MaxPlaylistBytes.
 	ErrPlaylistTooLarge = errors.New("hlssource: playlist exceeds size limit")

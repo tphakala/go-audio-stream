@@ -29,6 +29,10 @@ var (
 	// ErrFrameOverflow is returned when a fragmented frame's accumulated size
 	// would exceed MaxFrameSize. The partial reassembly is discarded.
 	ErrFrameOverflow = errors.New("flac: fragment reassembly overflow")
+	// ErrNoFrameStart is returned when a payload has to begin a frame, because none is
+	// being reassembled, but does not start with the frame sync code. It is the rest of
+	// a frame whose beginning is missing.
+	ErrNoFrameStart = errors.New("flac: payload does not start with a frame")
 )
 
 // Depacketizer reassembles FLAC frames from RTP payloads. A FLAC-over-RTP
@@ -78,11 +82,12 @@ func New() *Depacketizer {
 // rather than relying solely on the caller resetting on a sequence gap.
 //
 // An empty payload returns ErrEmptyPayload; a fragmented frame whose accumulated
-// size would exceed MaxFrameSize returns ErrFrameOverflow. On any error the
-// partial reassembly is discarded so the next packet starts clean. The library
-// does not decode or validate the FLAC bitstream: framing is delimited by the
-// marker bit and the shared timestamp, and a sequence gap remains the caller's to
-// guard by calling Reset on a discontinuity.
+// size would exceed MaxFrameSize returns ErrFrameOverflow; a payload that has to
+// begin a frame but does not returns ErrNoFrameStart, and so does every later
+// fragment of that frame. On any error the partial reassembly is discarded so the
+// next packet starts clean. The library does not decode the FLAC bitstream: framing
+// is delimited by the marker bit and the shared timestamp, and a sequence gap
+// remains the caller's to guard by calling Reset on a discontinuity.
 func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) ([]byte, error) {
 	if len(payload) == 0 {
 		if d.fragActive {
@@ -92,6 +97,9 @@ func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) 
 	}
 
 	if !d.fragActive {
+		if !beginsFrame(payload, marker) {
+			return nil, ErrNoFrameStart
+		}
 		if marker {
 			// A complete frame in a single packet. Return it aliased without
 			// touching the buffer, so the common unfragmented path allocates
@@ -137,6 +145,16 @@ func (d *Depacketizer) Depacketize(payload []byte, marker bool, rtpTime uint32) 
 	// d.frag: the returned frame aliases it until the next call.
 	d.fragActive = false
 	return d.frag, nil
+}
+
+// beginsFrame reports whether payload starts with the 15-bit sync code of a FLAC frame (RFC
+// 9639 section 9.1). A payload of one byte that is not the last of its frame can only
+// hold the first half of it.
+func beginsFrame(payload []byte, marker bool) bool {
+	if len(payload) == 1 {
+		return payload[0] == 0xFF && !marker
+	}
+	return payload[0] == 0xFF && payload[1]&^1 == 0xF8
 }
 
 // Reset discards any partial fragment reassembly state. The caller invokes it ahead

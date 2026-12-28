@@ -77,6 +77,9 @@ func FuzzParseStreamMuxConfig(f *testing.F) {
 		if smc.numSubFrames+1 > MaxSubFrames {
 			t.Fatalf("numSubFrames+1 %d exceeds MaxSubFrames %d", smc.numSubFrames+1, MaxSubFrames)
 		}
+		if n := smc.otherDataBits; n < 0 || n > MaxMuxSlotBytes*8 {
+			t.Fatalf("otherDataBits = %d, want 0 to %d", n, MaxMuxSlotBytes*8)
+		}
 	})
 }
 

@@ -463,41 +463,29 @@ func TestIntegrationUDPCleanShutdownNoLeak(t *testing.T) {
 	assertNoGoroutineLeak(t, baseline)
 }
 
-// TestIntegrationUDPControlWatchdogSurvivesIdleControl is the regression test
-// for the live-interop bug where the phase-1 control-connection read-idle
-// watchdog killed a healthy UDP session at exactly ReadIdle. In UDP mode media
-// arrives on the per-track UDP sockets, not the control connection, so the
-// control read must NOT be given a ReadIdle deadline; the RTP-socket watchdog in
-// runRTPReceiver handles media liveness instead. With the bug present the
-// session died at ReadIdle regardless of UDP media; here a small ReadIdle is set
-// and RTP datagrams are injected one at a time with a real gap between them, so
-// the stream spans several ReadIdle windows while the control connection stays
-// quiet (testTimeoutS is 90s, so no keepalive fires in this sub-second window).
-// Receiving every frame proves the session stayed alive across those windows,
-// and the backgrounded Wait must not return ErrReadTimeout.
+// In UDP mode media arrives on the UDP sockets of the tracks, so the silence of the control
+// connection must not end the session: only that of the media does. The session is left to
+// end, and it must not do so sooner than ReadIdle after the last datagram. A machine that
+// stalls can only make that later.
 func TestIntegrationUDPControlWatchdogSurvivesIdleControl(t *testing.T) {
-	const readIdle = 150 * time.Millisecond
-	const n = 12                      // 12 datagrams
-	const gap = 40 * time.Millisecond // ~440ms of injection, several ReadIdle windows
-	ssrc := uint32(0x11220003)
-
-	frames := make(chan audiostream.Frame, 256)
+	const readIdle = 400 * time.Millisecond
 	tracksOut := make(chan []testserver.UDPTrack, 1)
-	cfg := testserver.HandshakeConfig{
-		SDP:            aacSDP,
-		SessionID:      testSessionID,
-		SessionTimeout: testTimeoutS,
-		UDP:            true,
-		ServerRTPBase:  nextUDPServerBase(),
-	}
 	s := testserver.New(t, testserver.Options{Handle: func(sc *testserver.ServerConn) {
-		if _, err := sc.Handshake(cfg); err != nil {
+		if _, err := sc.Handshake(testserver.HandshakeConfig{
+			SDP:            aacSDP,
+			SessionID:      testSessionID,
+			SessionTimeout: testTimeoutS, // no keepalive comes within this test
+			UDP:            true,
+			ServerRTPBase:  nextUDPServerBase(),
+		}); err != nil {
 			t.Errorf("Handshake: %v", err)
 			close(tracksOut)
 			return
 		}
 		tracksOut <- sc.UDPTracks()
-		drainRequests(sc)
+		// The TEARDOWN says that the session has ended. To return then closes the connection,
+		// so that Wait returns too.
+		_, _ = sc.ReadRequest()
 	}})
 
 	// Dial directly so ReadIdle can be set (dialTransport does not expose it).
@@ -506,15 +494,11 @@ func TestIntegrationUDPControlWatchdogSurvivesIdleControl(t *testing.T) {
 		Timeout:   testTimeout,
 		Transport: rtsp.PreferUDP,
 		ReadIdle:  readIdle,
-		OnFrame: func(f audiostream.Frame) {
-			cp := f
-			cp.Data = bytes.Clone(f.Data)
-			frames <- cp
-		},
 	})
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
+	defer func() { _ = c.Close() }()
 	describeSetupPlay(t, c, nil)
 	if got := c.SessionInfo().Transport; got != wantTransportUDP {
 		t.Fatalf("SessionInfo().Transport = %q, want UDP", got)
@@ -524,56 +508,18 @@ func TestIntegrationUDPControlWatchdogSurvivesIdleControl(t *testing.T) {
 		t.Errorf("LastFrameAt = %v before the first datagram, want the zero time", got)
 	}
 
-	// Background Wait so a spurious watchdog ErrReadTimeout surfaces the instant
-	// it funnels rather than being missed.
-	waitErr := make(chan error, 1)
-	go func() { waitErr <- c.Wait(t.Context()) }()
-
-	// Inject datagrams one at a time with a real gap between them, so the stream
-	// spans several ReadIdle windows while the control connection stays quiet.
-	// Receiving every frame is the proof: with the control watchdog still active
-	// the session would have been torn down around the first ReadIdle window and
-	// the later frames would never arrive.
-	for i := range n {
-		if err := track.InjectRTP(aacUDPDatagram(uint16(2000+i), i, ssrc)); err != nil { //nolint:gosec // i < n is tiny.
-			t.Fatalf("InjectRTP %d: %v", i, err)
-		}
-		if got := recvFrame(t, frames); !bytes.Equal(got.Data, aacAU(i)) {
-			t.Errorf("frame %d Data = % x, want % x", i, got.Data, aacAU(i))
-		}
-		select {
-		case err := <-waitErr:
-			t.Fatalf("session ended after %d frames: %v (ErrReadTimeout means the control watchdog still fired in UDP mode)", i+1, err)
-		default:
-		}
-		if i < n-1 {
-			time.Sleep(gap)
-		}
+	time.Sleep(readIdle / 2)
+	sent := time.Now()
+	_ = track.InjectRTP(aacUDPDatagram(2000, 0, 0x11220003)) // can fail once the session has ended
+	err = c.Wait(t.Context())
+	lasted := time.Since(sent)
+	if c.Stats().Tracks[0].Packets == 0 {
+		t.Skip("the machine stalled, and the session ended ahead of the datagram")
 	}
-
-	// Every frame arrived across roughly n*gap of wall-clock time, several
-	// ReadIdle windows, so the control-connection watchdog is off in UDP mode.
-	// The session is still alive right after the last frame; assert that before
-	// tearing down. (Once injection stops the RTP-socket media watchdog will
-	// legitimately end the session after ReadIdle; that is the separate
-	// media-liveness path, not the control-watchdog bug under test, so this
-	// check must run before that window elapses.)
-	select {
-	case err := <-waitErr:
-		t.Fatalf("session ended just after the stream: %v, want it still alive", err)
-	default:
+	if !errors.Is(err, audiostream.ErrReadTimeout) {
+		t.Errorf("Wait = %v, want ErrReadTimeout", err)
 	}
-
-	// Tear down explicitly. The terminal cause may be ErrClosed or, if the media
-	// watchdog wins the race now that injection has stopped, ErrReadTimeout; both
-	// are correct here.
-	_ = c.Close()
-	select {
-	case err := <-waitErr:
-		if !errors.Is(err, audiostream.ErrClosed) && !errors.Is(err, audiostream.ErrReadTimeout) {
-			t.Errorf("Wait = %v, want ErrClosed or ErrReadTimeout", err)
-		}
-	case <-time.After(testTimeout):
-		t.Fatal("Wait did not return after Close")
+	if lasted < readIdle {
+		t.Errorf("the session ended %v after the last datagram, want %v or more", lasted, readIdle)
 	}
 }

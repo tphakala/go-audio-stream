@@ -267,6 +267,11 @@ func TestTablesAfterLoss(t *testing.T) {
 			longPMT(0x1000, streamTypeMP3a)[tsPacketLen:], audio),
 		"/splice.ts": slices.Concat(tsAudioPacketsCC(0x0100, buildPES(es1), -1, 0),
 			buildPMT(0x1000, 0x0100, streamTypeMP3a), audio),
+		"/tomp3.ts": slices.Concat(buildPAT(0x1001), buildPMT(0x1001, 0x0100, streamTypeMP3a),
+			tsPESPackets(0x0100, buildPES(bytes.Repeat([]byte{0xFF, 0xFB, 0x90, 0x00}, 200)))),
+		"/around.ts": slices.Concat(buildPMT(0x1000, 0x0100, streamTypeMP3a), buildPMT(0x1000, 0x0100, streamTypeAAC),
+			buildPMT(0x1000, 0x0100, streamTypeMP3a), audio),
+		"/onlyvideo.ts": slices.Concat(buildPAT(0x1000), buildPMT(0x1000, 0x0100, 0x1B)),
 	}
 	seg := func(name string) segSpec { return segSpec{uri: name + ".ts", duration: 1} }
 	gap, bare := seg("gap"), seg("bare")
@@ -292,6 +297,10 @@ func TestTablesAfterLoss(t *testing.T) {
 		{"PMT with video only", 1, []segSpec{gap, seg("video")}, before, ErrStreamEnded},
 		{"PMT with MP3 only", 1, []segSpec{gap, seg("mp3")}, before, ErrUnsupportedCodec},
 		{"PMT with MP3 only, nothing lost", 1, []segSpec{seg("mp3")}, both, ErrStreamEnded},
+		{"PMT with MP3 only, twice, no AAC", 1, []segSpec{seg("tomp3"), seg("tomp3")}, before, ErrUnsupportedCodec},
+		{"PMT with MP3 only, twice, AAC goes on", 1, []segSpec{seg("mp3"), seg("mp3")}, slices.Concat(both, after), ErrStreamEnded},
+		{"PMT with MP3 only, twice, around a good one", 1, []segSpec{seg("around")}, both, ErrStreamEnded},
+		{"PMT with video only, twice", 1, []segSpec{seg("onlyvideo"), seg("onlyvideo"), bare}, both, ErrStreamEnded},
 		{"PMT with MP3 only, second one after a gap", 1, []segSpec{gap, seg("tables"), seg("mp3")}, slices.Concat(both, after), ErrStreamEnded},
 		{"PMT with MP3 only, behind a break", 1, []segSpec{seg("break")}, slices.Concat(both, after, after), ErrStreamEnded},
 		{"PMT with MP3 only, behind a marked splice", 1, []segSpec{seg("splice")}, slices.Concat(both, after), ErrStreamEnded},

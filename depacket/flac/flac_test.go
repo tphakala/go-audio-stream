@@ -54,11 +54,11 @@ func TestFragmentedReassembly(t *testing.T) {
 // unfragmented packet is delivered whole rather than appended to the last frame.
 func TestReassemblyResetsAfterCompletion(t *testing.T) {
 	d := New()
-	_, _ = d.Depacketize([]byte{0x01, 0x02}, false, ts)
+	_, _ = d.Depacketize([]byte{0xFF, 0xF8}, false, ts)
 	if _, err := d.Depacketize([]byte{0x03}, true, ts); err != nil {
 		t.Fatalf("complete first frame: %v", err)
 	}
-	next := []byte{0xAA, 0xBB}
+	next := []byte{0xFF, 0xF8, 0xBB}
 	got, err := d.Depacketize(next, true, ts+1)
 	if err != nil {
 		t.Fatalf("second frame: %v", err)
@@ -76,13 +76,13 @@ func TestEmptyPayload(t *testing.T) {
 		t.Fatalf("empty payload err = %v, want ErrEmptyPayload", err)
 	}
 
-	_, _ = d.Depacketize([]byte{0x01, 0x02}, false, ts) // buffering
+	_, _ = d.Depacketize([]byte{0xFF, 0xF8, 0x02}, false, ts) // buffering
 	if _, err := d.Depacketize(nil, false, ts); !errors.Is(err, ErrEmptyPayload) {
 		t.Fatalf("empty mid-reassembly err = %v, want ErrEmptyPayload", err)
 	}
 	// The partial frame must have been dropped: a fresh unfragmented packet is
 	// delivered whole.
-	next := []byte{0x09, 0x08}
+	next := []byte{0xFF, 0xF8, 0x08}
 	got, err := d.Depacketize(next, true, ts)
 	if err != nil {
 		t.Fatalf("after empty reset: %v", err)
@@ -97,14 +97,16 @@ func TestEmptyPayload(t *testing.T) {
 func TestFragmentOverflow(t *testing.T) {
 	d := New()
 	// Start at the cap (allowed), then push one byte over it.
-	if _, err := d.Depacketize(make([]byte, MaxFrameSize), false, ts); err != nil {
+	first := make([]byte, MaxFrameSize)
+	first[0], first[1] = 0xFF, 0xF8
+	if _, err := d.Depacketize(first, false, ts); err != nil {
 		t.Fatalf("cap-sized first fragment: %v", err)
 	}
 	if _, err := d.Depacketize([]byte{0x00}, false, ts); !errors.Is(err, ErrFrameOverflow) {
 		t.Fatalf("overflow err = %v, want ErrFrameOverflow", err)
 	}
 	// Reassembly was reset, so a normal frame works again.
-	if _, err := d.Depacketize([]byte{0x01}, true, ts); err != nil {
+	if _, err := d.Depacketize([]byte{0xFF, 0xF8}, true, ts); err != nil {
 		t.Fatalf("after overflow reset: %v", err)
 	}
 }
@@ -112,7 +114,9 @@ func TestFragmentOverflow(t *testing.T) {
 // A single payload larger than the cap cannot even start reassembly.
 func TestOversizeFirstFragment(t *testing.T) {
 	d := New()
-	if _, err := d.Depacketize(make([]byte, MaxFrameSize+1), false, ts); !errors.Is(err, ErrFrameOverflow) {
+	first := make([]byte, MaxFrameSize+1)
+	first[0], first[1] = 0xFF, 0xF8
+	if _, err := d.Depacketize(first, false, ts); !errors.Is(err, ErrFrameOverflow) {
 		t.Fatalf("oversize first fragment err = %v, want ErrFrameOverflow", err)
 	}
 }
@@ -125,12 +129,12 @@ func TestOversizeFirstFragment(t *testing.T) {
 func TestTimestampMismatchDropsPartialAndRecovers(t *testing.T) {
 	d := New()
 	// Buffer the start of frame A at timestamp ts.
-	if _, err := d.Depacketize([]byte{0x0A, 0x0A}, false, ts); err != nil {
+	if _, err := d.Depacketize([]byte{0xFF, 0xF8, 0x0A}, false, ts); err != nil {
 		t.Fatalf("frame A fragment: %v", err)
 	}
 	// Frame B's first fragment arrives at a different timestamp (A's boundary was
 	// lost). It must START frame B (buffering), not error and not drop it.
-	if got, err := d.Depacketize([]byte{0x0B, 0x0B}, false, ts+1); got != nil || err != nil {
+	if got, err := d.Depacketize([]byte{0xFF, 0xF8, 0x0B}, false, ts+1); got != nil || err != nil {
 		t.Fatalf("mismatched fragment: got %x, %v; want nil, nil (buffering the new frame)", got, err)
 	}
 	got, err := d.Depacketize([]byte{0x0C}, true, ts+1)
@@ -139,7 +143,7 @@ func TestTimestampMismatchDropsPartialAndRecovers(t *testing.T) {
 	}
 	// Frame B only; frame A's 0x0A bytes must not be spliced in, and frame B's
 	// opening 0x0B fragment must not be lost.
-	if want := []byte{0x0B, 0x0B, 0x0C}; !bytes.Equal(got, want) {
+	if want := []byte{0xFF, 0xF8, 0x0B, 0x0C}; !bytes.Equal(got, want) {
 		t.Fatalf("frame = %x, want %x (stale partial spliced, or new frame's start dropped)", got, want)
 	}
 }
@@ -148,14 +152,14 @@ func TestTimestampMismatchDropsPartialAndRecovers(t *testing.T) {
 // is delivered as that frame, not dropped.
 func TestTimestampMismatchCompleteFrameRecovered(t *testing.T) {
 	d := New()
-	if _, err := d.Depacketize([]byte{0x0A, 0x0A}, false, ts); err != nil {
+	if _, err := d.Depacketize([]byte{0xFF, 0xF8, 0x0A}, false, ts); err != nil {
 		t.Fatalf("frame A fragment: %v", err)
 	}
-	got, err := d.Depacketize([]byte{0x0B, 0x0C}, true, ts+1)
+	got, err := d.Depacketize([]byte{0xFF, 0xF8, 0x0C}, true, ts+1)
 	if err != nil {
 		t.Fatalf("mismatched complete frame: %v", err)
 	}
-	if want := []byte{0x0B, 0x0C}; !bytes.Equal(got, want) {
+	if want := []byte{0xFF, 0xF8, 0x0C}; !bytes.Equal(got, want) {
 		t.Fatalf("frame = %x, want %x (complete frame lost on mismatch)", got, want)
 	}
 }
@@ -163,15 +167,37 @@ func TestTimestampMismatchCompleteFrameRecovered(t *testing.T) {
 // Reset mid-reassembly drops the partial frame.
 func TestResetDropsPartial(t *testing.T) {
 	d := New()
-	_, _ = d.Depacketize([]byte{0x01, 0x02, 0x03}, false, ts)
+	_, _ = d.Depacketize([]byte{0xFF, 0xF8, 0x03}, false, ts)
 	d.Reset()
-	tail := []byte{0xEE, 0xFF}
-	got, err := d.Depacketize(tail, true, ts+1)
+	next := []byte{0xFF, 0xF8, 0xEE}
+	got, err := d.Depacketize(next, true, ts+1)
 	if err != nil {
 		t.Fatalf("after reset: %v", err)
 	}
-	if !bytes.Equal(got, tail) {
-		t.Fatalf("frame = %x, want %x (Reset did not drop the partial frame)", got, tail)
+	if !bytes.Equal(got, next) {
+		t.Fatalf("frame = %x, want %x (Reset did not drop the partial frame)", got, next)
+	}
+}
+
+// Without a frame in progress a payload has to begin one. What begins with anything else is
+// the rest of a frame whose first fragment is missing, and none of it is delivered.
+func TestPayloadWithoutFrameStart(t *testing.T) {
+	d := New()
+	for _, tc := range []struct {
+		payload []byte
+		marker  bool
+		err     error
+	}{
+		{[]byte{0x12, 0xF8, 0x01}, false, ErrNoFrameStart}, // the second of three fragments
+		{[]byte{0xFF, 0xFA, 0x01}, true, ErrNoFrameStart},  // the sync code has 15 bits
+		{[]byte{0xFF}, true, ErrNoFrameStart},              // a whole frame has more than one byte
+		{[]byte{0x12}, false, ErrNoFrameStart},
+		{[]byte{0xFF, 0xF9, 0x01}, true, nil}, // variable block size
+	} {
+		got, err := d.Depacketize(tc.payload, tc.marker, ts)
+		if !errors.Is(err, tc.err) || (err == nil) != (got != nil) {
+			t.Errorf("payload %x, marker %v: got %x, %v, want %v", tc.payload, tc.marker, got, err, tc.err)
+		}
 	}
 }
 
@@ -181,19 +207,21 @@ func FuzzDepacketize(f *testing.F) {
 	f.Add([]byte{0xFF, 0xF8, 0x01}, true, uint32(1))
 	f.Add([]byte{}, false, uint32(0))
 	f.Add([]byte{0x00}, false, uint32(7))
+	f.Add([]byte{0xFF}, false, uint32(7))
 	f.Fuzz(func(t *testing.T, payload []byte, marker bool, rtpTime uint32) {
 		d := New()
 		// Feed the same payload a few times with alternating markers to exercise
 		// the reassembly state machine.
 		for i := range 4 {
 			_, err := d.Depacketize(payload, marker || i == 3, rtpTime)
-			if err != nil && !errors.Is(err, ErrEmptyPayload) && !errors.Is(err, ErrFrameOverflow) {
+			if err != nil && !errors.Is(err, ErrEmptyPayload) && !errors.Is(err, ErrFrameOverflow) && !errors.Is(err, ErrNoFrameStart) {
 				t.Fatalf("unexpected error value: %v", err)
 			}
 		}
 		// Success-path invariant: a fresh depacketizer fed one non-empty marker
-		// packet returns exactly that payload as the completed frame.
-		if len(payload) > 0 {
+		// packet that begins with the sync code returns exactly that payload as the
+		// completed frame.
+		if len(payload) > 1 && payload[0] == 0xFF && payload[1]&^1 == 0xF8 {
 			frame, err := New().Depacketize(payload, true, rtpTime)
 			if err != nil {
 				t.Fatalf("unfragmented marker packet errored: %v", err)

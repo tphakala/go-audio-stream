@@ -200,6 +200,9 @@ var ascOnlyConfigs = []struct {
 	{"ends within a later field", "400024103f", "", ErrTruncated},
 	{"ends within the sync extension", "40002620adcb", "", ErrTruncated},
 	{"other data follows", "400024104f", "", ErrUnsupportedMux},
+	{"ends within the length of the other data", "400024103fe0", "", ErrTruncated},
+	{"AAC Scalable, layerNr 5", "4000642147f8", "3210a0", nil},
+	{"AAC Scalable ends within layerNr", "40006421", "", ErrTruncated},
 	{"HE-AAC", "400056231000", "2b118800", nil},
 	{"HE-AAC v2", "4001d6131000", "eb098800", nil},
 	{"HE-AAC, complete", "40005623101fe0", "2b118800", nil},
@@ -282,6 +285,9 @@ func TestParseStreamMuxConfigRejects(t *testing.T) {
 		// ASC; set bit 33 (byte4 0x3F -> 0x7F) -> frameLengthType 1. The ASC
 		// bytes are untouched, so skipASC still succeeds before the reject.
 		{"frameLengthType", []byte{0x40, 0x00, 0x24, 0x20, 0x7F, 0xC0}},
+		// otherDataPresent is bit 42; the length behind it is one more than an element
+		// of MaxMuxSlotBytes holds.
+		{"otherDataLenBits", []byte{0x40, 0x00, 0x24, 0x20, 0x3F, 0xF0, 0x88, 0x00, 0x04}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
