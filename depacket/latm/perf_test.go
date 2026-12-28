@@ -154,6 +154,46 @@ func TestInBandResendConfigZeroAlloc(t *testing.T) {
 	}
 }
 
+// Putting an element together from its packets allocates nothing once the buffers have
+// grown. The unit is small because appendBits allocates a longer one under the race
+// detector, which turns off the optimization it relies on. Not parallel, for the reason
+// above.
+func TestSplitElementZeroAlloc(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cfg    Config
+		header func(*bitWriter)
+	}{
+		{"out-of-band", Config{StreamMuxConfig: v1}, nil},
+		{"in-band", Config{MuxConfigPresent: true}, writeV1HeaderInBand},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := New(tc.cfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			packets := split(element(tc.header, auBytes(1, 20)), 10, 1, nil)
+			run := func() {
+				var aus []AU
+				for _, p := range packets {
+					if aus, err = d.Depacketize(p.payload, p.marker, p.time); err != nil {
+						t.Fatalf("Depacketize: %v", err)
+					}
+				}
+				if len(aus) != 1 {
+					t.Fatalf("delivered %d units, want 1", len(aus))
+				}
+			}
+			for range 3 {
+				run()
+			}
+			if got := testing.AllocsPerRun(100, run); got != 0 {
+				t.Errorf("allocs per element = %v, want 0", got)
+			}
+		})
+	}
+}
+
 // BenchmarkDepacketizeInBandResendConfig measures the useSameStreamMux 0
 // path, where every AudioMuxElement re-carries the full StreamMuxConfig and
 // the ASC is re-extracted each packet.

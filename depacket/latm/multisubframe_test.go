@@ -223,30 +223,6 @@ func writeV1HeaderInBand(w *bitWriter) {
 	w.write(0, 1)    // crcCheckPresent
 }
 
-// buildInBandLengthEscape packs a single-subframe in-band AudioMuxElement whose
-// PayloadLengthInfo uses the 0xFF continuation byte-sum to declare payloadLen
-// payload bytes: floor(payloadLen/255) bytes of 0xFF, then payloadLen mod 255
-// as the terminating byte, then payloadLen payload bytes 00 01 02 ... A
-// payloadLen >= 255 forces at least one 0xFF continuation.
-func buildInBandLengthEscape(payloadLen int) []byte {
-	w := &bitWriter{}
-	writeV1HeaderInBand(w)
-	for rem := payloadLen; ; {
-		if rem >= 255 {
-			w.write(0xFF, 8)
-			rem -= 255
-			continue
-		}
-		w.write(uint64(rem), 8)
-		break
-	}
-	for i := range payloadLen {
-		w.write(uint64(i&0xFF), 8)
-	}
-	w.byteAlign()
-	return w.bytes()
-}
-
 // buildInBandTruncatedLength packs a single-subframe in-band AudioMuxElement
 // whose PayloadLengthInfo ends on a 0xFF continuation byte with nothing after
 // it, so the byte-sum read runs off the end of the element mid-length.
@@ -260,26 +236,18 @@ func buildInBandTruncatedLength() []byte {
 
 func TestInBandLengthEscape(t *testing.T) {
 	t.Parallel()
-	const payloadLen = 300 // > 255, so PayloadLengthInfo needs a 0xFF continuation.
+	want := auBytes(1, 300) // > 255, so PayloadLengthInfo needs a 0xFF continuation.
 	d, err := New(Config{MuxConfigPresent: true})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
-	aus, err := d.Depacketize(buildInBandLengthEscape(payloadLen), true, 0)
+	aus, err := d.Depacketize(element(writeV1HeaderInBand, want), true, 0)
 	if err != nil {
 		t.Fatalf("Depacketize: %v", err)
 	}
-	if len(aus) != 1 {
-		t.Fatalf("AU count = %d, want 1", len(aus))
-	}
-	if len(aus[0].Data) != payloadLen {
-		t.Fatalf("AU length = %d, want %d (0xFF length-escape byte-sum)", len(aus[0].Data), payloadLen)
-	}
-	for i := range aus[0].Data {
-		if want := byte(i & 0xFF); aus[0].Data[i] != want {
-			t.Fatalf("AU byte %d = %#x, want %#x", i, aus[0].Data[i], want)
-		}
+	if len(aus) != 1 || !bytes.Equal(aus[0].Data, want) {
+		t.Fatalf("delivered %d units, want the one of %d bytes", len(aus), len(want))
 	}
 }
 

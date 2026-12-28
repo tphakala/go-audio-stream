@@ -102,8 +102,9 @@ func New(cfg Config) (*Depacketizer, error) {
 }
 
 // Reset discards any partial fragment reassembly state. The caller
-// invokes it on an RTP sequence discontinuity (SeqGap > 0) so a lost
-// final fragment cannot corrupt the next access unit.
+// invokes it ahead of every packet that does not directly follow the one
+// before it (after a loss, or when it is repeated or late), and on an SSRC
+// change, so such a fragment cannot corrupt an access unit.
 func (d *Depacketizer) Reset() {
 	d.fragActive = false
 	d.fragTotalSize = 0

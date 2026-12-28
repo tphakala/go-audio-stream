@@ -363,9 +363,9 @@ func (c *Client) handleInterleaved(f InterleavedFrame) bool {
 // frames. It is the single shared per-packet processing point, called by both
 // the TCP interleaved reader (handleInterleaved) and the UDP RTP receive loop
 // (runRTPReceiver), so the two transports run byte-for-byte identical payload-
-// type acceptance, SSRC-reset handling, baseline seeding, the
-// depacketizer reset at a gap or a restart, delivery, counters, and Receiver Report
-// state. The caller guarantees single-goroutine ownership of tr for the call's duration:
+// type acceptance, SSRC-reset handling, baseline seeding, the depacketizer reset
+// between packets that do not follow each other, delivery, counters, and Receiver
+// Report state. The caller guarantees single-goroutine ownership of tr for the call's duration:
 // the one reader goroutine in TCP mode, the per-track RTP receive goroutine in
 // UDP mode.
 //
@@ -413,12 +413,14 @@ func (c *Client) process(tr *track, pkt rtp.Packet, now time.Time) bool {
 	// SSRC and sends no Sender Report. Before delivery, because a report can fall
 	// due during the new source's first callback.
 	tr.publishReception(pkt.Header, up.ClockStep, now)
-	// A restart resets at its first packet, which is delivered here: a reset at the
-	// second one would drop the part of a unit that the first one brought.
-	if up.Gap > 0 || up.Restart && up.Duplicate {
-		tr.seqGaps.Add(up.Gap)
+	tr.seqGaps.Add(up.Gap)
+	// A unit goes on only in the packet that directly follows. After a gap, for a
+	// repeated or late packet, which only TCP lets through, and for the first packet of
+	// a restart, what the depacketizer holds is not the beginning of this one.
+	if pkt.Header.SequenceNumber != tr.nextSeq {
 		tr.resetDepacketizer(false)
 	}
+	tr.nextSeq = pkt.Header.SequenceNumber + 1
 
 	// LATM is routed around the generic dispatcher rather than through it,
 	// because it is the one codec whose delivery needs a second Client-level
