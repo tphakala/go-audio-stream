@@ -46,9 +46,9 @@ var (
 	// EXT-X-GAP when the media is temporarily unavailable, and a later reload can
 	// bring playable segments, so this is an open-phase transient rather than a
 	// permanent defect. It is kept distinct from ErrMalformedPlaylist (a
-	// structurally broken body) precisely so a consumer can treat malformed bodies
-	// as permanent in its own Config.Retryable without abandoning a recoverable
-	// all-gap live stream. A VOD playlist (EXT-X-ENDLIST) with no playable segment
+	// structurally broken body) so that a consumer that treats malformed bodies as
+	// permanent in its own Config.Retryable does not abandon a recoverable all-gap
+	// live stream. A VOD playlist (EXT-X-ENDLIST) with no playable segment
 	// is terminal, not transient, and reports ErrMalformedPlaylist instead: no
 	// reload will ever add a segment, so it must not be retried forever.
 	ErrNoPlayableSegment = errors.New("hlssource: playlist has no playable segment")
@@ -98,8 +98,9 @@ var (
 // ErrMalformedPlaylist signals a structurally broken body (a missing #EXTM3U
 // header, no target duration, an unparseable EXTINF, and the like), and also a
 // completed VOD playlist (EXT-X-ENDLIST) that carries no playable segment, which
-// no reload can ever fix. Either case is terminal, so a consumer MAY classify it
-// as permanent in its own Config.Retryable. The
+// no reload can ever fix. The body of a live playlist can be broken for a moment only,
+// such as when it is read while the origin rewrites it, so a consumer that classifies
+// this error as permanent in its own Config.Retryable gives up on that too. The
 // well-formed live playlist whose segments are all currently EXT-X-GAP ("no
 // playable segment") is reported as the distinct ErrNoPlayableSegment, which RFC
 // 8216 permits and a later reload can recover, so it must stay retryable: it is
