@@ -510,9 +510,8 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 
 	// Everything the peer sends counts, whether or not it is usable audio. The session is
 	// left to end, and it must not do so sooner than ReadIdle after the last datagram. A
-	// machine that stalls can only make that later, or have the first datagram read behind
-	// the pause or a datagram not at all, which says nothing. Then another session has to
-	// show it.
+	// machine that stalls can only make that later, or have a datagram read too late or not
+	// at all. Such a session shows nothing, and another one has to.
 	for _, tc := range []struct {
 		name     string
 		datagram []byte
@@ -526,14 +525,15 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 			const readIdle = 400 * time.Millisecond
 			var h *recvHarness
 			var lasted time.Duration
-			var firstAt int64 // LastFrameAt ahead of the second datagram
+			var firstAt int64 // LastFrameAt well ahead of the second datagram
 			for attempt := 1; ; attempt++ {
 				h = newRecvHarness(t, harnessOpts{readIdle: readIdle, playing: true})
 				h.tr.discard = tc.discard
 				h.startTracks()
 				_, _ = h.send.Write(tc.datagram) // fails once the session has ended
-				time.Sleep(readIdle / 2)
+				time.Sleep(readIdle / 4)
 				firstAt = h.tr.lastFrameUnixNano.Load()
+				time.Sleep(readIdle / 4)
 				sent := time.Now()
 				_, _ = h.send.Write(tc.datagram) // late for the Reorderer, if it gets there
 				h.c.udpWG.Wait()
@@ -543,7 +543,7 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 					break
 				}
 				if attempt == 5 {
-					t.Fatal("no session of 5 counted both datagrams, the first one ahead of the pause")
+					t.Fatalf("no session of 5 read both datagrams in time: in the last one LastFrameAt was %d ahead of the second, and %d bytes counted in all", firstAt, h.tr.wireBytes.Load())
 				}
 			}
 			if err := h.c.termError(); !errors.Is(err, audiostream.ErrReadTimeout) {
