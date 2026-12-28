@@ -2,6 +2,7 @@ package rtsp
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -68,9 +69,8 @@ func (c *Client) Play(ctx context.Context) error {
 		// discipline wg.Add(1) uses: termErr is nil here, so shutdown has not
 		// begun and closing is not yet closed, so the reader is still in its
 		// framing loop and teardownAndJoin's udpWG.Wait() is not yet reachable.
-		// Counting the two goroutines per track (an RTP and an RTCP receiver, or
-		// two discard drains) before any launch means a launch can never race
-		// the join.
+		// Counting the two goroutines per track (an RTP and an RTCP receiver)
+		// before any launch means a launch can never race the join.
 		c.udpWG.Add(2 * len(tracks))
 	}
 	c.mu.Unlock()
@@ -92,15 +92,15 @@ func (c *Client) Play(ctx context.Context) error {
 	return nil
 }
 
-// startUDPReceivers launches each set-up track's UDP receive goroutines: an RTP
-// and an RTCP receiver for a normal track, or two discard drains (one per
-// socket) for a discard track. Play calls it only when the session is UDP-
+// startUDPReceivers launches each set-up track's UDP receive goroutines, one for
+// the RTP and one for the RTCP socket. Play calls it only when the session is UDP-
 // pinned, after reserving 2*len(tracks) on udpWG under mu. It snapshots the
 // socket map under mediaMu, a leaf lock never held across the goroutine
 // launches, so a receiver whose first read fails and funnels through
 // initiateShutdown (which also takes mediaMu) cannot deadlock against it.
 func (c *Client) startUDPReceivers(tracks []*track) {
 	media := c.snapshotMedia()
+	delivering := slices.ContainsFunc(tracks, func(tr *track) bool { return !tr.discard })
 
 	for _, tr := range tracks {
 		m := media[tr.id]
@@ -113,11 +113,10 @@ func (c *Client) startUDPReceivers(tracks []*track) {
 			continue
 		}
 		if tr.discard {
-			go c.runDiscardReceiver(tr, m.rtpConn, m.rtpPeer.IP, false)
-			go c.runDiscardReceiver(tr, m.rtcpConn, m.rtcpPeer.IP, true)
-			continue
+			go c.runDiscardReceiver(tr, m, !delivering)
+		} else {
+			go c.runRTPReceiver(tr, m)
 		}
-		go c.runRTPReceiver(tr, m)
 		go c.runRTCPReceiver(tr, m)
 	}
 }
