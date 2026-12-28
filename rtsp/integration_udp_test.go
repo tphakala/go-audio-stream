@@ -465,10 +465,31 @@ func TestIntegrationUDPCleanShutdownNoLeak(t *testing.T) {
 
 // In UDP mode media arrives on the UDP sockets of the tracks, so the silence of the control
 // connection must not end the session: only that of the media does. The session is left to
-// end, and it must not do so sooner than ReadIdle after the last datagram. A machine that
-// stalls can only make that later.
+// end, and it must not do so sooner than ReadIdle after the datagram. A machine that stalls
+// can only make that later, or end the session ahead of the datagram, which says nothing.
+// Then another session has to show it.
 func TestIntegrationUDPControlWatchdogSurvivesIdleControl(t *testing.T) {
 	const readIdle = 400 * time.Millisecond
+	packets, lasted, err := sessionWithOneDatagram(t, readIdle)
+	for attempt := 2; packets == 0; attempt++ {
+		if attempt > 5 {
+			t.Fatalf("no session of 5 counted the datagram, the last one ended with %v", err)
+		}
+		packets, lasted, err = sessionWithOneDatagram(t, readIdle)
+	}
+	if !errors.Is(err, audiostream.ErrReadTimeout) {
+		t.Errorf("Wait = %v, want ErrReadTimeout", err)
+	}
+	if lasted < readIdle {
+		t.Errorf("the session ended %v after the datagram, want %v or more", lasted, readIdle)
+	}
+}
+
+// sessionWithOneDatagram plays a UDP session that gets one RTP datagram, half of readIdle
+// after PLAY, and nothing else. It returns how many packets counted, how long the session
+// lasted after that datagram, and what Wait returned.
+func sessionWithOneDatagram(t *testing.T, readIdle time.Duration) (packets uint64, lasted time.Duration, err error) {
+	t.Helper()
 	tracksOut := make(chan []testserver.UDPTrack, 1)
 	s := testserver.New(t, testserver.Options{Handle: func(sc *testserver.ServerConn) {
 		if _, err := sc.Handshake(testserver.HandshakeConfig{
@@ -512,14 +533,5 @@ func TestIntegrationUDPControlWatchdogSurvivesIdleControl(t *testing.T) {
 	sent := time.Now()
 	_ = track.InjectRTP(aacUDPDatagram(2000, 0, 0x11220003)) // can fail once the session has ended
 	err = c.Wait(t.Context())
-	lasted := time.Since(sent)
-	if c.Stats().Tracks[0].Packets == 0 {
-		t.Skip("the machine stalled, and the session ended ahead of the datagram")
-	}
-	if !errors.Is(err, audiostream.ErrReadTimeout) {
-		t.Errorf("Wait = %v, want ErrReadTimeout", err)
-	}
-	if lasted < readIdle {
-		t.Errorf("the session ended %v after the last datagram, want %v or more", lasted, readIdle)
-	}
+	return c.Stats().Tracks[0].Packets, time.Since(sent), err
 }

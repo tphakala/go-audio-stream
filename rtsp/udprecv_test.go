@@ -509,8 +509,9 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 	})
 
 	// Everything the peer sends counts, whether or not it is usable audio. The session is
-	// left to end, and it must not do so sooner than ReadIdle after the datagram. A machine
-	// that stalls can only make that later.
+	// left to end, and it must not do so sooner than ReadIdle after the last datagram. A
+	// machine that stalls can only make that later, or end the session ahead of a datagram,
+	// which says nothing. Then another session has to show it.
 	for _, tc := range []struct {
 		name     string
 		datagram []byte
@@ -522,27 +523,36 @@ func TestUDPRecvWatchdogAnchorsToAcceptedTraffic(t *testing.T) {
 	} {
 		t.Run("peer traffic keeps the session alive: "+tc.name, func(t *testing.T) {
 			const readIdle = 400 * time.Millisecond
-			h := newRecvHarness(t, harnessOpts{readIdle: readIdle, playing: true})
-			h.tr.discard = tc.discard
-			h.startTracks()
-
-			time.Sleep(readIdle / 2)
-			sent := time.Now()
-			_, _ = h.send.Write(tc.datagram) // fails once the session has ended
-			h.c.udpWG.Wait()
-			lasted := time.Since(sent)
-			h.cleanup()
-			if h.tr.wireBytes.Load() == 0 {
-				t.Skip("the machine stalled, and the session ended ahead of the datagram")
+			var h *recvHarness
+			var lasted time.Duration
+			var firstAt int64 // LastFrameAt ahead of the second datagram
+			for attempt := 1; ; attempt++ {
+				h = newRecvHarness(t, harnessOpts{readIdle: readIdle, playing: true})
+				h.tr.discard = tc.discard
+				h.startTracks()
+				_, _ = h.send.Write(tc.datagram) // fails once the session has ended
+				time.Sleep(readIdle / 2)
+				firstAt = h.tr.lastFrameUnixNano.Load()
+				sent := time.Now()
+				_, _ = h.send.Write(tc.datagram) // the Reorderer drops this one as late, where there is one
+				h.c.udpWG.Wait()
+				lasted = time.Since(sent)
+				h.cleanup()
+				if h.tr.wireBytes.Load() == 2*uint64(len(tc.datagram)) {
+					break
+				}
+				if attempt == 5 {
+					t.Fatal("no session of 5 counted both datagrams")
+				}
 			}
 			if err := h.c.termError(); !errors.Is(err, audiostream.ErrReadTimeout) {
 				t.Errorf("termErr = %v, want ErrReadTimeout", err)
 			}
 			if lasted < readIdle {
-				t.Errorf("the session ended %v after the datagram, want %v or more", lasted, readIdle)
+				t.Errorf("the session ended %v after the last datagram, want %v or more", lasted, readIdle)
 			}
-			if h.c.Stats().Tracks[0].LastFrameAt.IsZero() {
-				t.Error("LastFrameAt is zero, want the arrival of the datagram")
+			if h.tr.lastFrameUnixNano.Load() == firstAt {
+				t.Error("LastFrameAt is the arrival of the first datagram, want that of the last one")
 			}
 		})
 	}
