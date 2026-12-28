@@ -89,10 +89,11 @@ var (
 //
 // ErrUnsupportedPlaylist, ErrUnsupportedCodec and ErrPlaylistTooLarge report
 // conditions that the next attempt normally finds again: an encrypted,
-// container-switching, or over-cap playlist, or non-AAC audio. On a live stream the
-// first two can still be temporary, because what causes them can leave the playlist:
-// an insert that is encrypted or has other audio, a change of container or
-// configuration, or a damaged PMT where a single one counts (see ErrUnsupportedCodec).
+// container-switching, or over-cap playlist, or non-AAC audio. On a live stream they
+// can still be temporary, because the playlist changes: an insert that is encrypted or
+// has other audio, a change of container or configuration, a playlist over the cap that
+// the origin trims later, or a damaged PMT where a single one counts (see
+// ErrUnsupportedCodec).
 //
 // ErrMalformedPlaylist signals a structurally broken body (a missing #EXTM3U
 // header, no target duration, an unparseable EXTINF, and the like), and also a
